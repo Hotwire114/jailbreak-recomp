@@ -8,6 +8,8 @@
 #include <utility>
 #include "mod_plugins.h"
 #include "rider_enhancements.h"
+#include "solo_modes.h"
+#include "route_test.h"
 #include "native_ui.h"
 #include "taunt_voices.h"
 #include "controls_screen.h"
@@ -22,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <cstdio>
 #include <cwchar>
 #include <cmath>
 extern "C" void __real_func_8002CDC8(CPUState*);
@@ -236,6 +239,10 @@ extern "C" void gl_renderer_restage_vram_after_savestate(void);
 // Palette rows and texture pages are only ever uploaded: read from gpu.c's array, no renderer sync (gpu_geometry.py VRAM_PEEK_CPU).
 extern "C" uint16_t gpu_vram_peek_cpu(int,int);
 static unsigned race_mode(){uint32_t c=word(0x8005B2F8);return range(c,8)?byte_at(c+4):0;}
+// A cop race (Five-O 1, Cops & Robbers 17). The game tests mode bit 1, which Jail Break's mode 33
+// (Catch Petrovich, Rescue Spaz) has too; those are Jail Break races, so the YOU rider keeps their
+// look there (owner, 30 Nov: in them the riders went back to Switch / Chops).
+static bool cop_race(unsigned m){return (m&1)&&!(m&0x20);}
 static uint32_t seat_record(unsigned seat){
     uint32_t base=word(0x8005B3A0);if(!range(base,16*0x448))return 0;
     for(unsigned i=0;i<16;i++)if((uint16_t)half(base+i*0x448+0xAC)==seat)return base+i*0x448;
@@ -470,6 +477,10 @@ static void unblink_draw(uint32_t pc){
     for(unsigned seat=0;seat<2;seat++){const uint32_t rec=seat_record(seat);if(rec&&(obj==rec||obj==word(rec+0x38))){psx_mod_write_word(obj+0x24,f&~0x800u);psx_mod_counter_add("rr.rider.unblinked",1);return;}}
 }
 static void random_page();
+static void captains_apply(unsigned players);   // Everyone's a captain (cheat)
+static void police_apply(unsigned players);     // Wanted: the AI riders as police
+static void police_bikes(uint32_t base,unsigned players);   // Wanted: on the police bike
+static uint64_t series_seed;   // Championship: one Random riders field for the series (solo_modes.cpp)
 void rrpc::look_tick(){
     if(rrpc::netplay())return;
     load_options();
@@ -481,8 +492,10 @@ void rrpc::look_guest_tick(){load_options();look_apply();}
 static void random_riders_apply(unsigned players);
 static void look_apply(){
     if(!race())return;uint32_t cfg=word(0x8005B2F8);unsigned players=word(cfg+0x30),mode=race_mode();
-    if(players<1||players>2||(mode&1))return;
-    if(mode==4&&options.random_riders&&!rrpc::netplay()&&rrpc::showroom_seat()<0)random_riders_apply(players);
+    if(players<1||players>2||cop_race(mode))return;
+    if(mode==4&&(options.random_riders||series_seed)&&!rrpc::wanted_police()&&!rrpc::netplay()&&rrpc::showroom_seat()<0)random_riders_apply(players);   // never in Wanted (owner, 24 Nov)
+    if(rrpc::showroom_seat()<0)captains_apply(players);   // Everyone's a captain (cheat): after the random field's dressing
+    if(mode==4&&rrpc::wanted_police())police_apply(players);   // Wanted (solo_modes.cpp): every AI rider is police
     // The showroom (showroom.cpp) is a one-player race: its rider wears the look
     // of the seat whose row is selected, and steps back to Original too.
     const int shown=rrpc::showroom_seat();
@@ -528,6 +541,11 @@ static void random_page(){
     if(word(0x8009C5C8)==RO_PAGE){
         // The frontend reloaded the page (stock table again) while ours was up.
         if(ro_ours&&word(RO_PAGE+0x10)==RO_STOCK&&(uint16_t)half(RO_PAGE+8)==RO_STOCK_RECS){ro_ours=false;psx_mod_counter_add("rr.random.page_reloaded",1);}
+        // The page still on our table with our row in it while this side has let go of it (owner,
+        // 22 Nov: after a race the row "still appears but now you can't switch it on"): taken
+        // back as it is, so Left / Right switch it again.
+        if(!ro_ours&&word(RO_PAGE+0x10)==RO_TABLE&&(uint16_t)half(RO_PAGE+8)==RO_RECS&&!std::memcmp(block+10*RO_REC,"Random riders",14)){
+            std::memcpy(ro_written,block,sizeof ro_written);ro_ours=true;psx_mod_counter_add("rr.random.taken_back",1);return;}
         if(ro_ours||!ro_stock_ok())return;
         // Our own last copy still in the block (its text tail): free to take again.
         const bool mine=ro_written[10*RO_REC]&&!std::memcmp(block+10*RO_REC,ro_written+10*RO_REC,sizeof ro_written-10*RO_REC);
@@ -577,12 +595,20 @@ uint16_t rrpc::random_pad(uint16_t buttons){
 }
 // The picks, new for each race (the race clock starts again from 0).
 struct RandomPick{uint8_t name,outfit;int8_t scheme,colour;};static RandomPick picks[16];
-static bool random_active(){return options.random_riders&&!rrpc::netplay()&&rrpc::showroom_seat()<0&&race_mode()==4;}
+// Championship (solo_modes.cpp): one seed for the whole series, so every round has the same field.
+static void make_picks(uint64_t seed);static void random_dress(unsigned players,uint32_t base);
+void rrpc::random_series(uint64_t seed){series_seed=seed;if(seed)make_picks(seed);}
+int rrpc::random_seat_name(unsigned seat){return seat<16?picks[seat].name:0;}
+static bool random_active(){return (options.random_riders||series_seed)&&!rrpc::wanted_police()&&!rrpc::netplay()&&rrpc::showroom_seat()<0&&race_mode()==4;}
 static void random_riders_apply(unsigned players){
     const uint32_t base=word(0x8005B3A0),cfg=word(0x8005B2F8);if(!range(base,16*0x448)||!range(cfg,0x40))return;
-    static uint32_t last_clock=~0u;static uint64_t rng;const uint32_t clock=word(cfg+0xC);
-    if(last_clock==~0u||clock<last_clock){
-        rng=(GetTickCount64()+1)*0x9E3779B97F4A7C15ull^base;auto next=[]{rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;return rng;};
+    static uint32_t last_clock=~0u;const uint32_t clock=word(cfg+0xC);
+    if(last_clock==~0u||clock<last_clock){make_picks(series_seed?series_seed:(GetTickCount64()+1)*0x9E3779B97F4A7C15ull^base);psx_mod_counter_add("rr.random.races",1);}
+    last_clock=clock;
+    random_dress(players,base);
+}
+static void make_picks(uint64_t seed){
+    {   static uint64_t rng;rng=seed|1;auto next=[]{rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;return rng;};
         uint8_t names[32];for(unsigned i=0;i<32;i++)names[i]=(uint8_t)(34+i);
         for(unsigned i=31;i>0;i--){unsigned j=(unsigned)(next()%(i+1));uint8_t s=names[i];names[i]=names[j];names[j]=s;}
         static const int8_t schemes[]={-1,0,1,2,3,13,27};const int outfits=rr_look_count(RR_LOOK_OUTFIT);
@@ -592,9 +618,9 @@ static void random_riders_apply(unsigned players){
         int8_t colours[32];unsigned ncol=0;colours[ncol++]=-1;
         for(int v=1;v<rr_look_count(RR_LOOK_COLOUR)&&ncol<32;v++){const int s=rr_colour_slot(v);if(s>=0&&s<28)colours[ncol++]=(int8_t)s;}
         for(unsigned i=0;i<16;i++)picks[i]={names[i],(uint8_t)(1+next()%(unsigned)(outfits-1)),schemes[next()%7],colours[next()%ncol]};
-        psx_mod_counter_add("rr.random.races",1);
     }
-    last_clock=clock;
+}
+static void random_dress(unsigned players,uint32_t base){
     const unsigned char*spaz_tex=nullptr;const uint16_t*spaz_pal=nullptr;rr_spaz_look(disc_path(),&spaz_tex,&spaz_pal);
     for(unsigned i=0;i<16;i++){
         const uint32_t rec=base+i*0x448;const unsigned seat=(uint16_t)half(rec+0xAC);if(seat<players||seat>=16)continue;
@@ -617,6 +643,111 @@ static void random_riders_apply(unsigned players){
         if(changed)psx_mod_counter_add("rr.random.dressed",1);
     }
 }
+// Everyone's a captain (cheat, owner 22 Nov): every AI rider wears their gang's Captain texture
+// set (DeSades / Kaffe, by the rider's body model) in their own palette slot, so their colours
+// stay theirs; Spaz, police and anyone already a captain keep theirs. Not in Five-O. Names get "Cp "
+// (captain_name). The look only: physics and AI are untouched.
+namespace rrpc{int cheat_count();const char*cheat_name(int);bool cheat_on(int);}
+static bool captains_on(){
+    static int index=-2;if(index==-2){index=-1;for(int i=0;i<rrpc::cheat_count();i++)if(!std::strcmp(rrpc::cheat_name(i),"Everyone's a captain"))index=i;}
+    return index>=0&&rrpc::cheat_on(index)&&!rrpc::netplay();
+}
+static void captains_apply(unsigned players){
+    if(!captains_on()||cop_race(race_mode()))return;
+    static int cap_set[2]={-1,-1},cap_model[2]={-1,-1};
+    if(cap_set[0]<0)for(int v=1;v<rr_look_count(RR_LOOK_OUTFIT);v++){const char*n=rr_look_name(RR_LOOK_OUTFIT,v);if(!n)continue;
+        const int g=!std::strcmp(n,"DeSades Captain")?0:!std::strcmp(n,"Kaffe Captain")?1:-1;int model=0,set=0,slot=-1,profile=0;
+        if(g>=0&&rr_outfit_look(v,&model,&set,&slot,&profile)){cap_set[g]=set;cap_model[g]=model;}}
+    if(cap_set[0]<0||cap_set[1]<0)return;
+    const uint32_t base=word(0x8005B3A0);if(!range(base,16*0x448))return;const int spaz=spaz_set();
+    for(unsigned i=0;i<16;i++){
+        const uint32_t rec=base+i*0x448;const unsigned seat=(uint16_t)half(rec+0xAC);if(seat<players||seat>=16)continue;
+        const uint32_t rider=word(rec+0x38);if(!range(rider,0x64))continue;if(!(word(rider+0x24)&0x400))continue;
+        const uint32_t desc=word(rider+0x60);int model=-1;for(int m=0;m<8;m++)if(desc==0x800CE1B0u+16u*(unsigned)m)model=m;
+        const int set=(uint16_t)half(rider+0x4A);if(model<0||set==spaz||set==14)continue;   // 14: the police set
+        const int g=model==cap_model[0]?0:model==cap_model[1]?1:-1;if(g<0||set==cap_set[g])continue;
+        psx_mod_write_half(rider+0x4A,(uint16_t)cap_set[g]);psx_mod_counter_add("rr.captains.dressed",1);
+    }
+}
+// Wanted (solo_modes.cpp): every AI rider wears the Police outfit (owner_assets.c: body model 3,
+// texture set 14, palette slot 12), the build of a rider already on that body. Names get
+// "Officer " (captain_name). The look only; the bust rule and their strength are solo_modes.cpp's.
+static void police_apply(unsigned players){
+    static int p_model=-1,p_set=-1,p_slot=-1;
+    if(p_set<0)for(int v=1;v<rr_look_count(RR_LOOK_OUTFIT);v++){const char*n=rr_look_name(RR_LOOK_OUTFIT,v);if(!n||std::strcmp(n,"Police"))continue;
+        int model=0,set=0,slot=-1,profile=0;if(rr_outfit_look(v,&model,&set,&slot,&profile)){p_model=model;p_set=set;p_slot=slot;}}
+    if(p_set<0)return;
+    const uint32_t base=word(0x8005B3A0);if(!range(base,16*0x448))return;
+    const uint32_t desc=0x800CE1B0u+16u*(unsigned)p_model;if(!range(desc,16)||(word(desc)&0xFFFF)!=(p_model==3?0x96u:0x9Fu))return;
+    uint32_t build=0;for(unsigned i=0;i<16&&!build;i++){const uint32_t o=word(base+i*0x448+0x38);if(range(o,0x64)&&word(o+0x60)==desc)build=word(o+0x4C);}
+    for(unsigned i=0;i<16;i++){
+        const uint32_t rec=base+i*0x448;const unsigned seat=(uint16_t)half(rec+0xAC);if(seat<players||seat>=16)continue;
+        const uint32_t rider=word(rec+0x38);if(!range(rider,0x64))continue;const uint32_t r24=word(rider+0x24);if(!(r24&0x400))continue;
+        bool changed=false;
+        if(word(rider+0x60)!=desc){psx_mod_write_word(rider+0x60,desc);psx_mod_write_byte(rider+8,0xFF);changed=true;}
+        if((uint16_t)half(rider+0x4A)!=(uint16_t)p_set){psx_mod_write_half(rider+0x4A,(uint16_t)p_set);changed=true;}
+        if(build&&word(rider+0x4C)!=build){psx_mod_write_word(rider+0x4C,build);changed=true;}
+        if(p_slot>=0&&p_slot<64&&(r24>>12&63)!=(unsigned)p_slot){psx_mod_write_word(rider+0x24,(r24&~0x3F000u)|(uint32_t)p_slot<<12);changed=true;}
+        if(changed)psx_mod_counter_add("rr.police.dressed",1);
+    }
+    police_bikes(base,players);
+}
+// The police bike (owner, 24 Nov: "The other officers are not on cop bikes"). The game's own cops
+// (seats 16 / 17) ride model 2 of the model table 0x800CE1B0 (id 0x76) in texture set 7, palette
+// slot 13. Each AI rider's bike (the actor itself: +0x60 the model, +0x4A the texture set, +0x24
+// bits 12-17 the palette slot, +8 the level of detail shown) takes the values of a cop's bike in
+// this race, and +8 = 0xFF has the game's own LOD switch (0x8001298C) load the new mesh next frame.
+// That switch copies the mesh's part list (+0x18 the count) into the object's part buffer (+4),
+// which the object builder (0x8002FDEC) sized for its first model's most detailed mesh (parts x 24
+// bytes): so the bike is swapped only when no level of the police bike has more parts than that.
+static uint32_t lod_parts(uint32_t desc,unsigned lod){
+    const uint32_t t=word(desc+8);if(!range(t,12*(lod+1)))return ~0u;const uint32_t m=word(t+12*lod);
+    return range(m,0x1C)?(uint16_t)half(m+0x18):~0u;
+}
+static bool model_entry(uint32_t d){return d>=0x800CE1B0u&&d<0x800CE1B0u+16u*16u&&!((d-0x800CE1B0u)%16u)&&range(d,16);}
+static void police_bikes(uint32_t base,unsigned players){
+    if(!range(base,18*0x448))return;
+    uint32_t cop=0;
+    for(unsigned i=0;i<18&&!cop;i++){const uint32_t a=base+i*0x448;const unsigned seat=(uint16_t)half(a+0xAC);
+        if((seat==16||seat==17)&&model_entry(word(a+0x60))&&(word(word(a+0x60))&0xFFFF)==0x76u)cop=a;}
+    if(!cop)return;   // no game cop in this race: nothing to copy
+    const uint32_t cdesc=word(cop+0x60);const uint16_t cset=(uint16_t)half(cop+0x4A);const uint32_t cslot=word(cop+0x24)&0x3F000u;
+    const unsigned clods=memory_get_ram_ptr()[(cdesc+4)&0x1fffff];
+    uint32_t cparts=0;for(unsigned l=0;l<clods&&l<8;l++)cparts=std::max(cparts,lod_parts(cdesc,l));
+    for(unsigned i=0;i<16;i++){
+        const uint32_t a=base+i*0x448;const unsigned seat=(uint16_t)half(a+0xAC);if(seat<players||seat>=16)continue;
+        const uint32_t own=word(a+0x60);if(!model_entry(own)||!range(word(a+4),24))continue;
+        bool changed=false;
+        if(own!=cdesc){
+            const uint32_t room=lod_parts(own,0);
+            if(cparts==~0u||room==~0u||cparts>room){static bool told=false;if(!told){told=true;std::printf("rr-police: bike not swapped (police bike %u parts, room %u)\n",cparts,room);std::fflush(stdout);}
+                psx_mod_counter_add("rr.police.bike_no_room",1);continue;}
+            psx_mod_write_word(a+0x60,cdesc);psx_mod_write_byte(a+8,0xFF);changed=true;}
+        if((uint16_t)half(a+0x4A)!=cset){psx_mod_write_half(a+0x4A,cset);changed=true;}
+        const uint32_t w=word(a+0x24);if((w&0x3F000u)!=cslot){psx_mod_write_word(a+0x24,(w&~0x3F000u)|cslot);changed=true;}
+        if(changed)psx_mod_counter_add("rr.police.bike",1);
+    }
+}
+// "Cp " in front of an AI rider's name where the race names it (the same two draws as
+// random_name), in a 24-byte slot per seat at 0x801FB000 (above the race heap, below the frontend's
+// YOU table, which is unused in races).
+static void captain_name(CPUState*c,uint32_t origin){
+    const bool police=rrpc::wanted_police()&&race_mode()==4;
+    if((!captains_on()&&!police)||cop_race(race_mode())||!range(c->gpr[5],1))return;
+    const uint32_t cfg=word(0x8005B2F8);const unsigned players=range(cfg,0x34)?word(cfg+0x30):1;unsigned seat=99;
+    // Under the health bars the player's name is drawn from 0x80061EE4 and the nearest opponent's
+    // (right-hand panel) from 0x80061F50, with no rider index: one-player races only. Results rows by seat.
+    if(origin==0x80061F50){if(players!=1)return;seat=1;}
+    else if(origin==0x800C5FDC){const uint32_t rider=word(c->gpr[29]+40);if(range(rider,0x448))seat=(uint16_t)half(rider+0xAC);}
+    if(seat<players||seat>=16)return;
+    char name[24];unsigned n=0;for(;n<19&&range(c->gpr[5]+n,1)&&byte_at(c->gpr[5]+n);n++)name[n]=(char)byte_at(c->gpr[5]+n);name[n]=0;
+    if(!n||!std::strncmp(name,"Cp ",3)||!std::strncmp(name,"Officer ",8))return;
+    const char*bare=std::strncmp(name,"Lt ",3)?name:name+3;   // a lieutenant is promoted
+    char out[24];std::snprintf(out,sizeof out,police?"Officer %s":"Cp %s",bare);
+    const uint32_t slot=0x801FB000u+24u*(origin==0x80061F50?0u:seat);   // slot 0: the opponent panel
+    for(unsigned k=0;k<sizeof out;k++){const uint8_t b=(uint8_t)(k<=std::strlen(out)?out[k]:0);if(byte_at(slot+k)!=b)psx_mod_write_byte(slot+k,b);}
+    c->gpr[5]=slot;psx_mod_counter_add("rr.captains.name_draws",1);
+}
 // A random rider's name where the race names an AI rider: the opponent's name
 // under the health bars (0x80061EE4, rider index in s0) and the standings rows
 // (0x800C5FDC, rider at the caller's sp+40).
@@ -634,7 +765,7 @@ static bool random_name(CPUState*c,uint32_t origin,uint32_t table){
 static const char* text_screen(){
     if(frontend_overlay())return "Menus";
     if(!race_overlay())return "Other";
-    if(race_mode()&1)return nullptr;
+    if(cop_race(race_mode()))return nullptr;
     uint32_t cfg=word(0x8005B2F8);unsigned flag=range(cfg,4)?byte_at(cfg):0;
     return flag==1?"Race":flag==6?"Results":"Race screens";
 }
@@ -661,10 +792,12 @@ extern "C" void __wrap_func_8002CDC8(CPUState*c){
     rrpc::demo_text(c);
     rrpc::jail_text(c);   // Jail Break: the YOU entry's panel and Weapon row
     rrpc::random_text(c);   // Time Trials > Race Options: the Random riders row
+    rrpc::solo_text(c);   // Solo: the Championship and Wanted rows (solo_modes.cpp)
     const uint32_t game_string=c->gpr[5];   // the PC menu may point a1 at its own text
     if(rrpc::rider_menu_font(c))return;
     uint32_t origin=text_origin(c),table=word(c->gpr[28]+0x8b8);bool named=false;
     if(race_overlay()&&random_name(c,origin,table))named=true;   // Time Trial's random riders
+    if(race_overlay())captain_name(c,origin);   // Everyone's a captain (cheat)
     if(options.names){
         int seat=named_seat(c,origin,table);
         if(seat>=0&&seat<2&&options.name[seat][0]){named=true;
@@ -731,10 +864,29 @@ static void fair_grid(uint32_t seed0){
     }
     if(changed)psx_mod_counter_add("rr.grid.shuffled",changed);
 }
+// Wanted (owner, 23 Nov: "you driving away from a loaf of police"; it had started "like a normal
+// race", Player 1 behind the pack as Time Trial has him): Player 1 (rider 16) goes to the front, between
+// the two lanes and four and a half rows ahead of the AI (the police), so the whole pack is behind him.
+// Every copy of the record is arranged the same way (as fair_grid); doing it again changes nothing.
+static void wanted_grid(){
+    if(!rrpc::wanted_police()||race_mode()!=4)return;auto*r=memory_get_ram_ptr();if(r[0x0D5D68]!=1)return;
+    int changed=0;
+    for(uint32_t a=0x10000;a+292<=0x200000;a+=4){
+        const int n=grid_record(r,a);if(!n)continue;
+        int p1=-1;int32_t front=INT32_MIN;int64_t lats=0;int ai=0;
+        for(int e=0;e<n;e++){int32_t idx,lat,lon;std::memcpy(&idx,r+a+4+12*e,4);std::memcpy(&lat,r+a+8+12*e,4);std::memcpy(&lon,r+a+12+12*e,4);
+            if(idx==16)p1=e;else if(idx>=1&&idx<=15){front=std::max(front,lon);lats+=lat;ai++;}}
+        if(p1>=0&&ai){const int32_t lon=front+(72<<16),lat=(int32_t)(lats/ai);int32_t now[2];std::memcpy(now,r+a+8+12*p1,8);
+            if(now[0]!=lat||now[1]!=lon){psx_mod_write_word(0x80000000u+a+8+12*p1,(uint32_t)lat);psx_mod_write_word(0x80000000u+a+12+12*p1,(uint32_t)lon);changed++;}}
+        a+=288;
+    }
+    if(changed)psx_mod_counter_add("rr.grid.wanted",changed);
+}
 void rrpc::grid_tick(){
     const uint32_t cfg=word(0x8005B2F8);if(!range(cfg,0x40))return;const uint8_t state=memory_get_ram_ptr()[cfg&0x1fffff];
     if(state!=3){grid_done=0;return;}             // not loading: the next load is a new race
     if(!grid_done){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(0x8005B46C&0x1fffff),4);grid_done=v*2654435761u^0x9E3779B9u;if(!grid_done)grid_done=1;}   // this load's seed
+    wanted_grid();
     fair_grid(grid_done);
 }
 extern "C" void __wrap_debug_server_cyc_observe(uint32_t pc){
@@ -745,6 +897,8 @@ extern "C" void __wrap_debug_server_cyc_observe(uint32_t pc){
     if((pc==0x80067AC4u||pc==0x80068438u)&&debug_cpu_ptr)rrpc::draw_observe(pc,debug_cpu_ptr->gpr[4],debug_cpu_ptr->gpr[5]);   // teleported riders
     rrpc::voice_observe(pc);
     rrpc::demo_observe(pc);
+    rrpc::solo_observe(pc,debug_cpu_ptr);         // Wanted: no finish line
+    rrpc::route_test_observe(pc,debug_cpu_ptr);   // RR_ROUTE_TEST=1 only: no finish line
     // Enlarge first: the widescreen HUD tag guards the label's final vertices.
     enlarge_race_text(pc);
     tag_colour(pc);
@@ -792,7 +946,7 @@ static void tag_colour(uint32_t pc){
     if(pc!=0x8002CDC8&&pc!=0x8002D058&&pc!=0x8002D078)return;
     CPUState*c=debug_cpu_ptr;if(!c)return;
     if(pc==0x8002CDC8){
-        load_options();if(!race_overlay()||rrpc::rider_menu_drawing()||(race_mode()&1))return;
+        load_options();if(!race_overlay()||rrpc::rider_menu_drawing()||cop_race(race_mode()))return;
         uint32_t origin=text_origin(c);if(origin!=0x80061EE4&&origin!=0x8005FB3C)return;
         int seat=named_seat(c,origin,word(c->gpr[28]+0x8b8));uint32_t rgb=seat==0||seat==1?rr_tag_rgb(options.tag[seat]):0,arena=word(0x8005B470);
         if(!rgb||!range(arena,0x110))return;

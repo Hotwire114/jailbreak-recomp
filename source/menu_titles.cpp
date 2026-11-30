@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 extern "C" uint8_t*memory_get_ram_ptr(void);
+namespace rrpc{const char*solo_title();}   // solo_modes.cpp: the More Modes pages
 namespace {
 constexpr uint32_t PICDIR=0x8009E3C8,MENU=0x8009C5C8,VBLANKS=0x8005AC8C+0x7E0;
 constexpr int SX=512,SY=480,SW=336,SH=32,NDIR=48;
@@ -223,7 +224,8 @@ void menu_titles_tick(){
  const int b=page_banner();if(b<0)return;
  const int page=pc_page.load();
  std::string spec;const char*text=nullptr;int pic=-1;
- if(page>=0&&b==6){if((text=pc_title(page)))spec=text;else{pic=6;spec="OPTN";}}
+ if(const char*st=rrpc::solo_title()){text=st;spec=st;}   // More Modes: MORE MODES:, CHAMPIONSHIP:, WANTED:
+ else if(page>=0&&b==6){if((text=pc_title(page)))spec=text;else{pic=6;spec="OPTN";}}
  else if(b==6){text="GAME OPTIONS:";spec=text;}   // the game's own options page, under our Options
  else{pic=b;spec=banners[b].name;}
  if(spec!=want.spec||!want.ok){

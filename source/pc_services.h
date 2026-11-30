@@ -5,7 +5,11 @@ struct GraphicsOptions { int resolution=1, filter=0, fullscreen=0,aspect=0,detai
     int motion=0;   // motion: Frame rate 0 Original, 1 60 FPS, 2 120 FPS
     int aa=0, scanlines=0, draw=0;   // steps of gfx_options.h: anti-aliasing, scanlines, draw distance
     int post[4]={0,0,0,0};           // post effects (gfx_options.h rr_post_*): bloom, sharpen, colour, vignette
-    int shadow=0; };                 // Shadow smoothing (gfx_options.h rr_shadow_*)
+    int shadow=0;                    // Shadow smoothing (gfx_options.h rr_shadow_*)
+    int performance=0; };            // [system] performance: 0 off, 1 FPS + frame times, 2 + graph (stall_hunter.cpp)
+bool cycle_performance();
+void big_world_tick();   // more road loaded ahead ([display] road_ahead), every VBlank
+const wchar_t* settings_file();   // launcher.ini (solo_modes.cpp keeps [solo] there)
 GraphicsOptions& graphics_options();
 // Model detail steps ([display] model_detail): LOD switch distance in percent
 // of the original game's. Shared with the launcher (launcher_skin.h).

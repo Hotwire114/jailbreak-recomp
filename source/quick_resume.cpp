@@ -77,9 +77,13 @@ const Info&slot_info(int slot){
     std::fclose(f);return i;
 }
 bool busy(){return staged!=NONE||running!=NONE||savestate_pending();}
+}
+namespace rrpc{bool wanted_police();}
+namespace {
 const char*refusal(){
     if(!setup()||savestate_title_blocked())return "NOT AVAILABLE";
     if(psx_netplay_active())return "NOT IN ONLINE PLAY";
+    if(rrpc::wanted_police())return "NOT IN WANTED";   // its patches are in the game's RAM (solo_modes.cpp)
     if(busy())return "PLEASE WAIT";
     return nullptr;
 }

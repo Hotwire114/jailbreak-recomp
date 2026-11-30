@@ -44,6 +44,7 @@
  * entered again at each continuation inside one frame, so the takeover runs
  * only where the handler really returns (pc = its return address, sp back). */
 #include "netplay_session.h"
+#include "solo_modes.h"
 #include "cpu_state.h"
 #include "mod_plugins.h"
 #include <cstdint>
@@ -306,14 +307,15 @@ extern "C" void __wrap_func_80011C4C(CPUState*c){
 extern "C" void __wrap_func_8001CB3C(CPUState*c){
     if(!c->pc||c->pc==0x8001CB3Cu)handler_call={c->gpr[31],c->gpr[29],true};   // a fresh call (not a continuation)
     __real_func_8001CB3C(c);
-    if(handler_call.on&&c->pc==handler_call.ra&&c->gpr[29]==handler_call.sp){handler_call.on=false;drive(c);}
+    if(handler_call.on&&c->pc==handler_call.ra&&c->gpr[29]==handler_call.sp){handler_call.on=false;drive(c);rrpc::police_drive(c);}
 }
 // Rider activity range (0x80039F68, a0 = rider+0xAC): a taken-over rider always rides.
 extern "C" void __wrap_func_80039F68(CPUState*c){
     if(!c->pc||c->pc==0x80039F68u){range_call={c->gpr[31],c->gpr[29],true};range_a0=c->gpr[4];}
     __real_func_80039F68(c);
     if(range_call.on&&c->pc==range_call.ra&&c->gpr[29]==range_call.sp){range_call.on=false;
-        for(int s=2;s<MAX_SEATS;s++)if((taken[s]&&taken[s]+0xAC==range_a0)||(seat_rider[s]&&seat_rider[s]+0xAC==range_a0)){c->gpr[2]=1;break;}}
+        for(int s=2;s<MAX_SEATS;s++)if((taken[s]&&taken[s]+0xAC==range_a0)||(seat_rider[s]&&seat_rider[s]+0xAC==range_a0)){c->gpr[2]=1;break;}
+        if(rrpc::police_keep(range_a0))c->gpr[2]=1;}
 }
 
 // SPU key on/off (0x80050678): sound the frame's code would start or stop. Inside the own-view
@@ -322,4 +324,4 @@ extern "C" void __wrap_func_80039F68(CPUState*c){
 extern "C" void __wrap_func_80050678(CPUState*c){
     if(psx_mod_local_view_scope()&&(!c->pc||c->pc==0x80050678u)){c->gpr[2]=0;c->pc=c->gpr[31];return;}
     __real_func_80050678(c);
-}
+}

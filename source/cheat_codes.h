@@ -71,7 +71,9 @@ static const RcCheat rc_cheats[]={
  {"jb_courses","Jail Break: all courses",NULL,0x01,"Choose any course in Jail Break: Solo > Jail Break > Continue, highlight Course, L1 / R1.\nThe game's own code KLFSDA."},
  {"fiveo_courses","Five-O: all courses",NULL,0x02,"Choose any course in Five-O: Solo > Five-O > Race, L1 / R1.\nThe game's own code BDK."},
  {"sidecar_courses","Side Car: all courses",NULL,0x04,"Choose any course in Side Car: Multiplayer > Side Car (Co-op) > Race, L1 / R1.\nThe game's own code CMB."},
- {"jb_nitros","Jail Break: four nitros",NULL,0x20,"Start Jail Break races with four nitros (Down + X twice).\nThe game's own code FDMFG."}};
+ {"jb_nitros","Jail Break: four nitros",NULL,0x20,"Start Jail Break races with four nitros (Down + X twice).\nThe game's own code FDMFG."},
+ /* PC cheat (no codes, no unlock flag): rider_enhancements.cpp captains_apply / captain_name. */
+ {"captains","Everyone's a captain",NULL,0,"Every other rider wears their gang's Captain look in their own colours, and gets Cp in front of their name.\nThe look and names only: they ride as before. Not in Five-O."}};
 #define RC_CHEATS ((int)(sizeof rc_cheats/sizeof rc_cheats[0]))
 #define RC_RACE_CHEATS 6
 

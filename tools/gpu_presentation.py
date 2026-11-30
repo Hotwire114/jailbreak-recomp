@@ -24,10 +24,12 @@ def extend(source, query_reads=False):
     new=old+'''
         { int ww=0,wh=0,w=0,h=0,x=0,y=0,dw=0,dh=0;const uint32_t*px=0;
           SDL_GL_GetDrawableSize(s_win,&ww,&wh);
-          if(rr_ui_preview(ww,wh,&px,&w,&h,&x,&y,&dw,&dh))gl_draw_osd_image(px,w,h,dw,dh,x,y,ww,wh); }
+          if(rr_ui_preview(ww,wh,&px,&w,&h,&x,&y,&dw,&dh))gl_draw_osd_image(px,w,h,dw,dh,x,y,ww,wh);
+          if(rr_perf_overlay(ww,wh,&px,&w,&h,&x,&y,&dw,&dh))gl_draw_osd_image(px,w,h,dw,dh,x,y,ww,wh); }   /* stall_hunter.cpp */
     '''
     if source.count(old)!=1:raise ValueError('Native preview interface changed')
-    source='extern int rr_ui_preview(int,int,const unsigned int**,int*,int*,int*,int*,int*,int*);\n'+source.replace(old,new)
+    source=('extern int rr_ui_preview(int,int,const unsigned int**,int*,int*,int*,int*,int*,int*);\n'
+            'extern int rr_perf_overlay(int,int,const unsigned int**,int*,int*,int*,int*,int*,int*);\n')+source.replace(old,new)
     # A retained real composition is not an actual present. The debug ring
     # must observe the owned direct swap, including generated/held-real frames,
     # rather than capturing the composition that fg_keep_real defers.
@@ -139,6 +141,8 @@ def record_trim(source):
 # stale; the next use rehashes the page and rebuilds only if it changed. Pages
 # whose CLUT is not a level ramp fall back to the HD UI mode. The slot rides in
 # the primitive's filter bits 5-6, so text from several pages shares a batch.
+# Builds run on a worker thread from a copy of VRAM and finished atlases are kept by page content
+# (23 Nov: a build on the render thread was a 50-500 ms hitch); see rr_sdf_slot.
 RR_TEXT_SDF = r'''
 extern int rr_text_sdf_build(const uint16_t *vram, int px, int py, int cx, int cy, uint8_t *out, int k);
 extern int rr_text_hd_apply(const uint16_t *vram, int px, int py, int cx, int cy, uint8_t *out, int k,
@@ -223,8 +227,74 @@ static void rr_sdf_hd(RrSdfSlot *s) {
     if (rr_text_hd_apply(s_vram, s->x, s->y, s->cx, s->cy, s->buf, RR_SDF_K, &s->hd, r))
         rr_sdf_upload((int)(s - s_rr_sdf), s->buf, r[0], r[1], r[2], r[3]);
 }
+/* Atlas builds run on a worker thread (owner, 23 Nov: "no stutters"). Built on the render thread
+ * a page took it 50-500 ms (stall hunter: "waiting for graphics" with rr.text.sdf_builds), a hitch
+ * each time a font page was first drawn or came back after another page had taken its slot. The
+ * worker builds from a copy of VRAM, HD glyphs included; until it is done that text keeps the HD
+ * UI mode (-1 here), as a page that isn't a font does. Finished atlases are kept by page content
+ * (RR_SDF_KEEP of them), so a page coming back costs a copy and an upload, not a build. */
+enum { RR_SDF_KEEP = 6 };
+typedef struct { int used, ok, x, y, cx, cy; uint64_t hash; uint32_t last, hd; uint8_t *buf; } RrSdfKept;
+static RrSdfKept s_rr_kept[RR_SDF_KEEP];
+/* state: 0 idle, 1 building, 2 done (the worker's fields are the render thread's again) */
+static struct { SDL_AtomicInt state; int x, y, cx, cy, ok; uint64_t hash; uint32_t hd; uint16_t *snap; uint8_t *buf; } s_rr_job;
+static int SDLCALL rr_sdf_worker(void *unused) {
+    (void)unused;
+    s_rr_job.hd = 0;
+    s_rr_job.ok = rr_text_sdf_build(s_rr_job.snap, s_rr_job.x, s_rr_job.y, s_rr_job.cx, s_rr_job.cy, s_rr_job.buf, RR_SDF_K);
+    if (s_rr_job.ok) {
+        int r[4];
+        rr_text_hd_apply(s_rr_job.snap, s_rr_job.x, s_rr_job.y, s_rr_job.cx, s_rr_job.cy, s_rr_job.buf, RR_SDF_K, &s_rr_job.hd, r);
+    }
+    SDL_SetAtomicInt(&s_rr_job.state, 2);
+    return 0;
+}
+static RrSdfKept *rr_sdf_kept(uint64_t h, int x, int y, int cx, int cy) {
+    for (int i = 0; i < RR_SDF_KEEP; i++) {
+        RrSdfKept *k = &s_rr_kept[i];
+        if (k->used && k->hash == h && k->x == x && k->y == y && k->cx == cx && k->cy == cy) return k;
+    }
+    return NULL;
+}
+/* A finished build into the store (the least recently used entry gives way). */
+static void rr_sdf_collect(void) {
+    if (SDL_GetAtomicInt(&s_rr_job.state) != 2) return;
+    RrSdfKept *k = rr_sdf_kept(s_rr_job.hash, s_rr_job.x, s_rr_job.y, s_rr_job.cx, s_rr_job.cy);
+    if (!k) {
+        k = &s_rr_kept[0];
+        for (int i = 0; i < RR_SDF_KEEP; i++) {
+            RrSdfKept *t = &s_rr_kept[i];
+            if (!t->used) { k = t; break; }
+            if (t->last < k->last) k = t;
+        }
+    }
+    if (!k->buf) k->buf = (uint8_t *)malloc((size_t)RR_SDF_W * RR_SDF_W * 4);
+    if (k->buf) {
+        memcpy(k->buf, s_rr_job.buf, (size_t)RR_SDF_W * RR_SDF_W * 4);
+        k->used = 1; k->ok = s_rr_job.ok; k->x = s_rr_job.x; k->y = s_rr_job.y; k->cx = s_rr_job.cx; k->cy = s_rr_job.cy;
+        k->hash = s_rr_job.hash; k->hd = s_rr_job.hd; k->last = ++s_rr_sdf_clock;
+    }
+    psx_mod_counter_add(s_rr_job.ok ? "rr.text.sdf_builds" : "rr.text.sdf_rejected", 1);
+    SDL_SetAtomicInt(&s_rr_job.state, 0);
+}
+/* Starts a build of this page unless one is running (the caller asks again next draw). */
+static void rr_sdf_start(uint64_t h, int x, int y, int cx, int cy) {
+    if (SDL_GetAtomicInt(&s_rr_job.state) != 0) return;
+    if (!s_rr_job.snap) s_rr_job.snap = (uint16_t *)malloc((size_t)VRAM_W * 512 * 2);
+    if (!s_rr_job.buf) s_rr_job.buf = (uint8_t *)malloc((size_t)RR_SDF_W * RR_SDF_W * 4);
+    if (!s_rr_job.snap || !s_rr_job.buf) return;
+    memcpy(s_rr_job.snap, s_vram, (size_t)VRAM_W * 512 * 2);
+    s_rr_job.x = x; s_rr_job.y = y; s_rr_job.cx = cx; s_rr_job.cy = cy; s_rr_job.hash = h;
+    SDL_SetAtomicInt(&s_rr_job.state, 1);
+    SDL_Thread *t = SDL_CreateThread(rr_sdf_worker, "rr-sdf", NULL);
+    if (t) SDL_DetachThread(t);
+    else rr_sdf_worker(NULL);   /* no thread: build here, as before */
+    if (getenv("RR_SDF_TRACE"))
+        fprintf(stderr, "rr text sdf: build page %d,%d clut %d,%d on the worker\n", x, y, cx, cy);
+}
 static int rr_sdf_slot(int x, int y, int cx, int cy) {
     RrSdfSlot *s = NULL, *victim = NULL;
+    rr_sdf_collect();
     for (int i = 0; i < RR_SDF_SLOTS; i++) {
         RrSdfSlot *t = &s_rr_sdf[i];
         if (t->used && t->x == x && t->y == y && t->cx == cx && t->cy == cy) { s = t; break; }
@@ -235,23 +305,18 @@ static int rr_sdf_slot(int x, int y, int cx, int cy) {
     if (!rr_sdf_ready()) return -1;
     const uint64_t h = rr_sdf_hash(x, y, cx, cy);
     if (s && s->hash == h) { s->stale = 0; s->last = now; rr_sdf_hd(s); return s->ok ? (int)(s - s_rr_sdf) : -1; }
+    RrSdfKept *k = rr_sdf_kept(h, x, y, cx, cy);
+    if (!k) { rr_sdf_start(h, x, y, cx, cy); return -1; }
     if (!s) s = victim;
     if (!s->buf && !(s->buf = (uint8_t *)malloc((size_t)RR_SDF_W * RR_SDF_W * 4))) return -1;
     const int slot = (int)(s - s_rr_sdf);
-    const uint64_t t0 = SDL_GetPerformanceCounter();
-    const int ok = rr_text_sdf_build(s_vram, x, y, cx, cy, s->buf, RR_SDF_K);
-    s->used = 1; s->ok = ok; s->stale = 0; s->x = x; s->y = y; s->cx = cx; s->cy = cy; s->hash = h; s->last = now;
-    s->hd = 0;
-    if (ok) {
-        int r[4];
-        rr_text_hd_apply(s_vram, x, y, cx, cy, s->buf, RR_SDF_K, &s->hd, r);
-        rr_sdf_upload(slot, s->buf, 0, 0, RR_SDF_W, RR_SDF_W);
-    }
-    psx_mod_counter_add(ok ? "rr.text.sdf_builds" : "rr.text.sdf_rejected", 1);
-    if (getenv("RR_SDF_TRACE"))
-        fprintf(stderr, "rr text sdf: page %d,%d clut %d,%d slot %d ok %d %.2f ms\n", x, y, cx, cy, slot, ok,
-                (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency());
-    return ok ? slot : -1;
+    k->last = now;
+    memcpy(s->buf, k->buf, (size_t)RR_SDF_W * RR_SDF_W * 4);
+    s->used = 1; s->ok = k->ok; s->stale = 0; s->x = x; s->y = y; s->cx = cx; s->cy = cy; s->hash = h; s->last = now;
+    s->hd = k->hd;
+    if (s->ok) { rr_sdf_upload(slot, s->buf, 0, 0, RR_SDF_W, RR_SDF_W); rr_sdf_hd(s); }
+    psx_mod_counter_add("rr.text.sdf_installs", 1);
+    return s->ok ? slot : -1;
 }
 /* Lettering drawn outside the text routine (the menus' "Select / Help" line):
  * a 4-bit primitive whose texel box native_ui has already paired with a

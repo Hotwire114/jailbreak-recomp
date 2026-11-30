@@ -47,13 +47,17 @@ import pathlib, re, shutil
 # the race overlay's object draw 0x80067AC4 and its return block 0x80068438 (the
 # other riders hidden), view draw 0x800C8B24 (camera),
 # its HUD draw 0x800C8CD4.
+# Finish line (route_test.cpp / Wanted): the race overlay's per-player done check 0x800B9574 (v0 = this
+# human's done bit: race record +0x28 finished, or status +0x27 >= 248 out) feeds the end check 0x800B95AC.
+# Wanted's race HUD (solo_modes.cpp hud_enter): the race HUD's entry 0x8005E848.
 WATCHED_PCS = [0x8001A0C0, 0x8001AD30, 0x8001F174, 0x8001F2D4, 0x8002CDC8, 0x8002D058, 0x8002D078, 0x800627BC, 0x80062824,
                0x80062AB0, 0x80062C00, 0x80065174, 0x800656A8, 0x800645AC, 0x80064834, 0x80064B74, 0x80064ED8,
                0x80064588, 0x800647F0,
                0x8001B700, 0x80019990, 0x8001B818, 0x8001B840, 0x8001CD5C, 0x8008AB00, 0x80012594, 0x8001C44C,
                0x8001C454, 0x8001C3F4,
                0x80060468, 0x80060470, 0x8006056C, 0x80063824, 0x80063888,
-               0x80067AC4, 0x80068438, 0x800C8B24, 0x800C8CD4]
+               0x80067AC4, 0x80068438, 0x800C8B24, 0x800C8CD4, 0x800B95AC, 0x800B9574,
+               0x8005E848]
 
 def _sub(src, old, new, name):
     if src.count(old) != 1:

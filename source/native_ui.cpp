@@ -1,6 +1,8 @@
 /* Preserve the owner's original UI font, bars, colours and draw timing.
  * Edge-directed magnification runs in the native GPU texture shader. No host
  * text replacement or time-expiring font overlay. LGPL-2.1-or-later. */
+#include "route_test.h"
+#include "solo_modes.h"
 #include "native_ui.h"
 #include "controls_screen.h"
 #include "showroom.h"
@@ -802,6 +804,8 @@ extern "C" int rr_ui_preview(int ww,int wh,const uint32_t**pixels,int*w,int*h,in
  if(rrpc::online_overlay(ww,wh,pixels,w,h,x,y,dw,dh))return 1;     // the Online screens (online_screen.cpp)
  if(rrpc::showroom_overlay(ww,wh,pixels,w,h,x,y,dw,dh))return 1;   // Rider look showroom: its panel or loading cover
  if(rrpc::controls_overlay(ww,wh,pixels,w,h,x,y,dw,dh))return 1;   // PC bindings on the Controllers screen
+ if(rrpc::solo_overlay(ww,wh,pixels,w,h,x,y,dw,dh))return 1;
+ if(rrpc::route_test_overlay(ww,wh,pixels,w,h,x,y,dw,dh))return 1;   // RR_ROUTE_TEST=1 only   // Championship / Wanted on the Time Trial page (solo_modes.cpp)
  const auto*pic=slot_picture();if(!frontend.load()||!pic||ww<=0||wh<=0)return 0;
  double ratio=aspect.load()==2?21.0/9:aspect.load()==1?16.0/9:4.0/3;int vw=ww,vh=(int)(ww/ratio);if(vh>wh){vh=wh;vw=(int)(wh*ratio);}int ox=(ww-vw)/2,oy=(wh-vh)/2;
  // Exactly the game's picture slot (230,111 256x112, inside the backdrop's
@@ -1220,4 +1224,5 @@ extern "C" int rr_ui_panel(int y0,int y1,uint32_t src,int*rx0,int*ry0,int*rx1,in
 }
 // Online also the PC layer's game-state ticks (netplay_session.cpp): the
 // emulated VBlank is the same guest moment on both PCs.
-extern "C" void __wrap_gpu_vblank_tick(){menu_uncap();__real_gpu_vblank_tick();rrpc::net_guest_tick();rrpc::demo_tick();rrpc::jail_tick();rrpc::unblink_players();rrpc::grid_tick();}
+namespace rrpc{void big_world_tick();}   // pc_services.cpp: more road loaded ahead
+extern "C" void __wrap_gpu_vblank_tick(){menu_uncap();__real_gpu_vblank_tick();rrpc::net_guest_tick();rrpc::demo_tick();rrpc::jail_tick();rrpc::unblink_players();rrpc::grid_tick();rrpc::big_world_tick();}

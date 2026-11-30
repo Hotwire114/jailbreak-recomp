@@ -23,7 +23,10 @@ def _sub(src, old, new):
 FAST_HOLD = r'''
 /* ---- RR fast linked-list hold (RoadRashJailbreak/tools/dma_fast.py) ---- */
 extern int g_rr_fast_lean;   /* race_timing.py */
+#include "psx_sdl.h"
+uint64_t g_rr_walk_ticks;   /* the fast walks' host time (stall_hunter.cpp: per-frame draw-list cost) */
 static uint32_t rr_hold_fast_walk(void) {
+    const uint64_t rr_t0 = SDL_GetPerformanceCounter();
     uint32_t steps = 0u;
     uint64_t charge = 0u;
     while (gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) && channel_enabled(2) &&
@@ -43,6 +46,7 @@ static uint32_t rr_hold_fast_walk(void) {
         if (gpu_linked_list.active && gpu_linked_list.total_words == moved &&
             dma_gpu_ll_cycles_to_event(&gpu_linked_list) == c) break;   /* no progress */
     }
+    g_rr_walk_ticks += SDL_GetPerformanceCounter() - rr_t0;
     while (charge) {   /* the guest time the walk took, then one device catch-up */
         const uint32_t n = charge > 0x40000000u ? 0x40000000u : (uint32_t)charge;
         psx_advance_cycles(n);

@@ -43,6 +43,7 @@ std::atomic<bool> in_menu{false},over_row{false};
 std::atomic<uint64_t> last_move{0};
 
 // The game's own menu record, while a frontend menu is steady (state 2).
+constexpr uint32_t kSoloRows=0x801FA800u;   // solo_modes.cpp TABLE
 bool record_rows(rrpc::MouseRows&m,int nw,int nh){
     if(word(0x80069D98)!=0x25058C84u)return false;   // the frontend overlay (as rider_enhancements.cpp)
     const uint32_t cfg=word(CFG);if(!ram(cfg,4)||byte(cfg)!=2)return false;
@@ -52,7 +53,9 @@ bool record_rows(rrpc::MouseRows&m,int nw,int nh){
     if(count<1||count>40||!ram(rows,120u*count))return true;
     for(int i=0;i<count&&m.count<16;i++){
         const uint32_t r=rows+120u*i;const int type=byte(r+8),lit=half(r+18),x=half(r+36)-17,y=half(r+38)-4;   // the bar around the label
-        if((type!=12&&type!=13)||lit<0||i>last||x<0||x>=nw||y<0||y>=nh)continue;   // +18 < 0: a hidden row
+        // +6 is the stock list's last row: the Solo page's More Modes row (solo_modes.cpp, its rows at
+        // 0x801FA800) is row 10, past it (owner, 29 Nov: the mouse could not point at it).
+        if((type!=12&&type!=13)||lit<0||(i>last&&rows!=kSoloRows)||x<0||x>=nw||y<0||y>=nh)continue;   // +18 < 0: a hidden row
         m.row[m.count++]={x,y,164,18,i};
     }
     return true;

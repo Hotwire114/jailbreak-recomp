@@ -566,7 +566,24 @@ def extend_main(src):
         "            else if (RR_DEBUG_KEYS && key == SDLK_c && (mod & KMOD_CTRL)) {\n")
     src = ("#ifdef RR_PUBLIC_RELEASE\n#define RR_DEBUG_KEYS 0   /* race_timing.py: no debug keys for players */\n"
            "#else\n#define RR_DEBUG_KEYS 1\n#endif\n") + src
-    return src
+    # Closing never hangs (owner, 27 Nov: "I can't close these linux sessions... when I try to task
+    # manager it, it comes back"). After the guest stopped (PC=0) the process stuck in shutdown with
+    # nothing pumping window events, so the close button did nothing; on Linux Task Manager only ends
+    # the window bridge, and WSLg reopens it while the process lives. Every exit path runs
+    # shutdown_runtime (memory cards are flushed first, within it): from there the process is ended
+    # after 8 s whatever the teardown still waits on.
+    src = _sub(src,
+        "static void shutdown_runtime(void) {\n"
+        "    psx_local_mouse_clear();\n",
+        "static void shutdown_runtime(void) {\n"
+        "    { static std::atomic<bool> rr_exit_armed{false};   /* race_timing.py: exit can't hang */\n"
+        "      if (!rr_exit_armed.exchange(true))\n"
+        "          std::thread([] { std::this_thread::sleep_for(std::chrono::seconds(8));\n"
+        "              std::fprintf(stderr, \"rr: shutdown still waiting after 8 s, closing now\\n\");\n"
+        "              std::fflush(stderr); std::fflush(stdout); std::_Exit(0); }).detach(); }\n"
+        "    psx_local_mouse_clear();\n")
+    import stall_hunter   # frame-time hook for the stall hunter (source/stall_hunter.cpp)
+    return stall_hunter.extend_main(src)
 
 if __name__ == '__main__':
     import pathlib, sys

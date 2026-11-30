@@ -1,6 +1,9 @@
 /* Built-in PC graphics, local achievements and optional presence.
  * LGPL-2.1-or-later. No original game code or assets. */
 #include "pc_services.h"
+#include "cpu_state.h"
+extern "C" int psx_ram_8mb_active(void);
+extern "C" int psx_netplay_active(void);
 #include "model_detail.h"
 #include "gfx_options.h"
 #include "discord_presence.h"
@@ -33,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 extern "C" uint8_t*memory_get_ram_ptr(void);
+extern "C" void rr_stall_set_mode(int mode);   // stall_hunter.cpp
 #include <cwchar>
 #include <ctime>
 extern "C" void gte_geometry_correction_set(int);
@@ -88,6 +92,8 @@ void load(){
     options.filter=GetPrivateProfileIntW(L"display",L"filter",0,settings);if(options.filter<0||options.filter>=rr_filter_steps)options.filter=0;   // Sharp, Smooth, xBR
     options.fullscreen=GetPrivateProfileIntW(L"display",L"fullscreen",0,settings)!=0;
     options.discord=GetPrivateProfileIntW(L"discord",L"enabled",0,settings)!=0;
+    options.performance=GetPrivateProfileIntW(L"system",L"performance",0,settings);if(options.performance<0||options.performance>2)options.performance=0;
+    rr_stall_set_mode(options.performance);
     // Native 60 FPS races (real frames from the game, not interpolation). New key:
     // the old smooth_motion setting meant frame generation and defaulted Off.
     // 0 Original, 1 60 FPS, 2 120 FPS (older builds read 2 as 60).
@@ -145,12 +151,20 @@ void award_counts(){
 // results screen; a finish is a results screen after racing. Mode (0x800D5D38
 // +4: bit 0x20 Jail Break, else 1 Five-O, 4 Time Trial, 8 / 24 Side Car, 16
 // Skull-to-Skull, 17 Cops & Robbers), human players (+0x30) and Player 1's
-// place (0x800D5C47, riders ahead of Player 1; one-player races only) are the
-// last values seen while racing.
+// place (Player 1's race record, actor *0x8005B3A0 +0x43C, +0x27: his place,
+// 0-based, while under 248) are the last values seen while racing; the place
+// stops at the line (record +0x28, the finish time, set): after it the riders
+// still racing ride past the coasting bike (owner, 23 Nov: a Championship round
+// read 12th; the old read, 0x800D5C47, was another rider's record).
 void race_results(){
     auto*r=memory_get_ram_ptr();uint32_t p;std::memcpy(&p,r+(0x8005B2F8&0x1fffff),4);if((p&0xffe00000)!=0x80000000)return;
     static bool raced;static int mode,players,place;const int flag=r[p&0x1fffff];
-    if(flag==1){raced=true;mode=r[0x0D5D3C];players=r[0x0D5D68];place=r[0x0D5C47];return;}
+    if(flag==1){if(!raced)place=0;raced=true;mode=r[0x0D5D3C];players=r[0x0D5D68];
+        uint32_t base,rec,crossed;std::memcpy(&base,r+(0x8005B3A0&0x1fffff),4);
+        if((base&0xffe00000)==0x80000000&&(base&0x1fffff)<0x1ff000){std::memcpy(&rec,r+((base+0x43C)&0x1fffff),4);
+            if((rec&0xffe00000)==0x80000000&&(rec&0x1fffff)<0x1ff000){std::memcpy(&crossed,r+((rec+0x28)&0x1fffff),4);
+                const int pl=r[(rec+0x27)&0x1fffff];if(!crossed&&pl<248)place=pl;}}
+        return;}
     if(flag!=6||!raced)return;raced=false;
     // Player 1's race record (0x800D5758) +0x27: 0xFF wrecked, 0xFE busted
     // (race_end.py); those results screens are not a finish.
@@ -355,8 +369,15 @@ void apply_detail(){
 // frozen riders (~21,600, hide_frozen below). Traffic keeps the full scale.
 constexpr uint32_t cull_table=0x800CC6A4;constexpr int cull_words=7;constexpr int32_t kRiderCullMax=18000;
 const int32_t cull_stock[cull_words]={7680,7680,7680,12480,7680,7680,6400};
+// Scenery and roadside objects (types 0, 4, 5) follow the same step (26 Nov): their models within
+// twice the stock cull are already streamed in with the stock pool (measured: the same ~1,500 far
+// scenery objects offered in 25 s with a 32- or 64-slot pool), and the cull only decides whether the
+// draw skips them; their level of detail (0x80054160 / 0x800541B8, left alone: full detail is not
+// resident far out) is unchanged, so far scenery keeps its low-detail models. RR_SCENERY_STOCK=1 (tests)
+// keeps them at the stock cull.
+bool scenery_stock(){static const bool s=[]{const char*e=std::getenv("RR_SCENERY_STOCK");return e&&e[0]=='1';}();return s;}
 void cull_scaled(int percent,int32_t*out){for(int i=0;i<cull_words;i++){
-    out[i]=i>=1&&i<=3?cull_stock[i]*percent/100:cull_stock[i];
+    out[i]=(i>=1&&i<=3)||((i==0||i==4||i==5)&&!scenery_stock())?cull_stock[i]*percent/100:cull_stock[i];
     if((i==1||i==2)&&out[i]>kRiderCullMax)out[i]=kRiderCullMax;}}
 int draw_percent(){static int env=[]{const char*e=std::getenv("RR_DRAW_SCALE");int p=e?std::atoi(e):0;return p>=100&&p<=1000?p:0;}();
     return env?env:rr_draw_percent(options.draw);}
@@ -451,7 +472,7 @@ void apply_draw(){
     auto*r=memory_get_ram_ptr()+(cull_table&0x1fffff);int32_t now[cull_words];std::memcpy(now,r,sizeof now);
     if(!std::memcmp(now,target,sizeof now)){if(p>100)hide_frozen();return;}
     // Stock values or another menu step (e.g. a savestate made with another setting).
-    bool ours=false;for(int s=0;s<rr_draw_steps&&!ours;s++){int32_t check[cull_words];cull_scaled(rr_draw_percent(s),check);ours=!std::memcmp(now,check,sizeof now);}
+    bool ours=!std::memcmp(now,cull_stock,sizeof now);for(int s=0;s<rr_draw_steps&&!ours;s++){int32_t check[cull_words];cull_scaled(rr_draw_percent(s),check);ours=!std::memcmp(now,check,sizeof now);}
     if(!ours)return;   // not the race overlay's table (menus, another revision, a mod)
     std::memcpy(r,target,sizeof target);psx_mod_counter_add("rr.draw.applied",1);
 }
@@ -462,6 +483,10 @@ int model_detail_percent(int step){return rr_detail_percent[step>=0&&step<rr_det
 void draw_observe(uint32_t pc,uint32_t a0,uint32_t a1){
     if(pc!=0x80067AC4u&&pc!=0x80068438u)return;
     if(pc==0x80068438u||ram_word(0x80067AC4)!=0x27BDFF88u||ram_word(0x80068438)!=0x8FBF0074u){leap_unhide();return;}
+    // RR_WORLD_PROBE=1 (tests): scenery / roadside objects (types 0, 4, 5) offered for drawing past the stock cull.
+    {static const bool probe=[]{const char*e=std::getenv("RR_WORLD_PROBE");return e&&e[0]=='1';}();
+     if(probe&&a1==0&&ram_ptr(a0)){const int t=object_type(a0);if(t==0||t==4||t==5){const int32_t d=(int32_t)ram_word(a0+0x2C);
+         if(d>7680&&d<=15360)psx_mod_counter_add("rr.world.scenery_7680_15360",1);else if(d<=7680)psx_mod_counter_add("rr.world.scenery_near",1);}}}
     leap_draw(a0,a1);
 }
 GraphicsOptions& graphics_options(){load();return options;}
@@ -677,6 +702,8 @@ bool reset_achievements(){
 unsigned racing_seconds(){load();return (unsigned)(race_ms/1000);}
 bool discord_configured(){load();return app_id[0]!=0;}
 const char* discord_status(){load();return !app_id[0]?"Needs application ID":presence_status();}
+const wchar_t* settings_file(){load();return settings;}
+bool cycle_performance(){load();int next=(options.performance+1)%3;if(!write_int(L"system",L"performance",next,settings))return false;options.performance=next;rr_stall_set_mode(next);return true;}
 bool toggle_discord(){load();if(!app_id[0])return false;bool next=!options.discord;if(!write_int(L"discord",L"enabled",next,settings))return false;
     if(next&&!presence_start(app_id)){write_int(L"discord",L"enabled",0,settings);return false;}if(!next)presence_stop();options.discord=next;return true;}
 }
@@ -685,6 +712,69 @@ extern "C" SDL_Window*SDLCALL __real_SDL_CreateWindow(const char*,int,int,SDL_Wi
 extern "C" SDL_Window*SDLCALL __wrap_SDL_CreateWindow(const char*title,int width,int height,SDL_WindowFlags flags){
  if(rrpc::rider_options().menu){int a=rrpc::graphics_options().aspect;const unsigned n[]={4,16,21},d[]={3,9,9};psx_mod_set_fixed_display_aspect(n[a],d[a]);height=width*d[a]/n[a];}
  return __real_SDL_CreateWindow(title,width,height,flags);
+}
+// ---- More road loaded ahead (owner, 25 Nov: draw distance and detail at their best "without a loss in
+// performance ... we wouldn't be limiting ourselves to ps1 limitations") ----
+// The game streams the world (STREAM*.STR, 16 KB blocks) into a pool of 16 KB slots and reads the road
+// ahead until the pool is full: the pool's size is the only limit on how far ahead the road is loaded
+// (work/private/claude/streaming-research/static.md, live.md). The pool manager is a static struct
+// (*0x8005ACBC = 0x800CE5B8): +0xA38 the pool's base, +0xA58 the slot count, 36-byte slot records from
+// +0x2C (room for 64), and per race (RASHCDI 0x8005D410) the ranges: one player 0-29 (+0xA40 / +0xA44)
+// with the music streamer on 30-31 (+0xA50 / +0xA54), two players 0-15 and 16-31 (+0xA48 / +0xA4C).
+// The pool (32 slots, 512 KB) is taken once, at boot, from the game's heap (RASHCDI 0x8005D368, malloc
+// 0x8001447C); a race has about 11 KB of that heap free.
+// [display] road_ahead=1 (or RR_ROAD_AHEAD=1), offline: the runtime's 8 MB main RAM is switched on at
+// boot (as the PS1 dev kits had; retail is 2 MB mirrored), the pool's allocation is served at
+// 0x80200000 above the retail 2 MB (64 slots, 1 MB: the game's own heap keeps the 512 KB it no longer
+// gives the pool), and at each race's start the game's 32-slot ranges become 64: one player 0-61 with
+// the music on 62-63, two players 0-31 and 32-63. The new slots' records are made as the game's own
+// builder (RASHCDI 0x8005D38C) makes them. Online never (both PCs must match).
+namespace {
+constexpr uint32_t kPoolMgrPtr=0x8005ACBC,kBigPool=0x80200000u,kPoolCallRet=0x8005D370u;constexpr int kBigSlots=64;
+int road_ahead_setting(){
+    static const int on=[]{const char*e=std::getenv("RR_ROAD_AHEAD");if(e)return e[0]=='1'?1:0;
+        wchar_t path[32768],ini[32768];DWORD n=GetModuleFileNameW(nullptr,path,32768);if(!n||n>=32768)return 0;
+        auto*slash=std::wcsrchr(path,L'\\');if(!slash)return 0;std::wcscpy(slash+1,L"..\\launcher.ini");GetFullPathNameW(path,32768,ini,nullptr);
+        return GetPrivateProfileIntW(L"display",L"road_ahead",0,ini)==1?1:0;}();
+    return on;
+}
+uint32_t mem_word(uint32_t a){uint32_t v=0;const uint32_t o=a&0x7fffff;if(psx_ram_8mb_active()||o<0x200000)std::memcpy(&v,memory_get_ram_ptr()+o,4);return v;}
+}
+extern "C" void __real_psx_ram_apply_size_request(void);
+extern "C" void __wrap_psx_ram_apply_size_request(void){
+    if(road_ahead_setting()&&!psx_netplay_active()){psx_mod_set_main_ram_8mb(1);std::printf("rr-world: 8 MB main RAM (more road loaded ahead)\n");std::fflush(stdout);}
+    __real_psx_ram_apply_size_request();
+}
+// The game's malloc: the pool's one allocation (from RASHCDI 0x8005D368) is served above 2 MB.
+extern "C" void __real_func_8001447C(CPUState*);
+extern "C" void __wrap_func_8001447C(CPUState*c){
+    if((!c->pc||c->pc==0x8001447Cu)&&c->gpr[31]==kPoolCallRet&&psx_ram_8mb_active()&&c->gpr[4]<=(uint32_t)kBigSlots<<14){
+        c->gpr[2]=kBigPool;c->pc=c->gpr[31];psx_mod_counter_add("rr.world.pool_high",1);
+        std::printf("rr-world: stream pool at 0x%08X (%u slots of 16 KB)\n",kBigPool,(unsigned)kBigSlots);std::fflush(stdout);return;}
+    __real_func_8001447C(c);
+}
+// The game's free: our pool is never handed to its heap.
+extern "C" void __real_func_800144B8(CPUState*);
+extern "C" void __wrap_func_800144B8(CPUState*c){
+    if((!c->pc||c->pc==0x800144B8u)&&c->gpr[4]>=kBigPool&&c->gpr[4]<kBigPool+((uint32_t)kBigSlots<<14)){c->pc=c->gpr[31];return;}
+    __real_func_800144B8(c);
+}
+namespace rrpc {
+// Every VBlank: a race's fresh 32-slot ranges become 64 (only with the pool at kBigPool).
+void big_world_tick(){
+    if(!psx_ram_8mb_active())return;
+    const uint32_t m=mem_word(kPoolMgrPtr);if(m<0x80010000u||m>=0x801FF000u)return;
+    if(mem_word(m+0xA38)!=kBigPool||mem_word(m+0xA58)!=32)return;
+    const uint32_t a40=mem_word(m+0xA40),a44=mem_word(m+0xA44),a48=mem_word(m+0xA48),a4c=mem_word(m+0xA4C),a50=mem_word(m+0xA50),a54=mem_word(m+0xA54);
+    const bool one=a40==0&&a44==29&&a50==30&&a54==31,two=a40==0&&a44==15&&a48==16&&a4c==31&&a50==0&&a54==0;
+    if(!one&&!two)return;
+    for(int i=32;i<kBigSlots;i++){const uint32_t e=m+0x2C+36u*(uint32_t)i;
+        psx_mod_write_word(e,0);psx_mod_write_word(e+4,(uint32_t)i);psx_mod_write_word(e+0x0C,kBigPool+((uint32_t)i<<14));
+        psx_mod_write_word(e+0x10,0);psx_mod_write_word(e+0x14,0);psx_mod_write_word(e+0x18,0);psx_mod_write_word(e+0x20,0);}
+    if(one){psx_mod_write_word(m+0xA44,kBigSlots-3);psx_mod_write_word(m+0xA50,kBigSlots-2);psx_mod_write_word(m+0xA54,kBigSlots-1);}
+    else{psx_mod_write_word(m+0xA44,kBigSlots/2-1);psx_mod_write_word(m+0xA48,kBigSlots/2);psx_mod_write_word(m+0xA4C,kBigSlots-1);}
+    psx_mod_write_word(m+0xA58,kBigSlots);psx_mod_counter_add(one?"rr.world.pool_64_1p":"rr.world.pool_64_2p",1);
+}
 }
 // Cheats (GameShark codes, unlock flags); cheats_tick runs from pc_tick.
 #include "cheats_runtime.h"

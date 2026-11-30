@@ -4,6 +4,8 @@
  * normally. No game instructions, glyphs or assets are included. SDL and pad
  * adapters consume editing input while the original menu remains active.
  */
+#include "route_test.h"
+#include "solo_modes.h"
 #include "rider_enhancements.h"
 #include "pc_services.h"
 #include "gfx_options.h"
@@ -127,7 +129,7 @@ bool layout(bool flat){
 int ach_index,ach_top;bool ach_confirm;
 // Display (7) groups the launcher's way: Screen (17), Picture (15), the draw
 // distance (Detail) and Effects (16).
-int page_count(){return page_kind==13?5:page_kind==0||page_kind==8||page_kind==7||page_kind==17?4:page_kind==5||page_kind==14?8:page_kind==11?2:page_kind==15?6:page_kind==16?5:3;}
+int page_count(){return page_kind==13?5:page_kind==0||page_kind==8||page_kind==7||page_kind==17?4:page_kind==5||page_kind==14?8:page_kind==11?3:page_kind==15?6:page_kind==16?5:3;}
 int parent_kind(int k){return k==1||k==10||k==5||k==14?8:k==2?2:k==15||k==16||k==17?7:0;}
 int row_in_parent(int k){return k==10||k==8||k==15?1:k==14||k==6?2:k==11||k==5||k==16?3:0;}
 // change_graphics items (pc_services.h) of the Display rows; -1: HD UI / HUD labels
@@ -276,7 +278,7 @@ void accept(){if(!editing){
     else if(page_kind==5){if(ach_index<rrpc::achievement_count())return;if(!ach_confirm){ach_confirm=true;return;}
         ach_confirm=false;std::strcpy(message,rrpc::reset_achievements()?"ACHIEVEMENTS RESET":"RESET FAILED");}
     else if(page_kind==14){auto next=rrpc::rider_options();if(row<8)look_value(next,row)=look_step(row,look_value(next,row),1);persist(next);}
-    else if(page_kind==11){if(row==0){if(!rrpc::toggle_discord())std::strcpy(message,rrpc::discord_configured()?"COULD NOT SAVE":"DISCORD NEEDS AN APP ID");}else {close();main_hold=true;if(main_context())psx_mod_write_half(0x800990B8,4);bypass_until=SDL_GetTicks()+1000;}}
+    else if(page_kind==11){if(row==2){if(!rrpc::cycle_performance())std::strcpy(message,"COULD NOT SAVE");}else if(row==0){if(!rrpc::toggle_discord())std::strcpy(message,rrpc::discord_configured()?"COULD NOT SAVE":"DISCORD NEEDS AN APP ID");}else {close();main_hold=true;if(main_context())psx_mod_write_half(0x800990B8,4);bypass_until=SDL_GetTicks()+1000;}}
     else if(page_kind==10){if(row<2){auto next=rrpc::rider_options();next.voice[row]=rrpc::voice_next(next.voice[row],1,row);if(persist(next))rrpc::voice_preview(next.voice[row],row);}else {auto next=rrpc::rider_options();next.voice[0]=next.voice[1]=0;persist(next);}}
     // Quick resume closes the PC menu first: the game's own pause-menu text is
     // back in RAM (and on screen) before the snapshot is taken.
@@ -357,7 +359,7 @@ void page(){
         for(int r=0;r<8;r++)std::snprintf(labels[r],32,"P%d %s: %s",r%2+1,what[r/2],rr_look_name(r/2,look_value(o,r)));
         const char*l1[]={"Your bike's colour.","Your race name's colour.","Gang and rank, or police.","Your rider's colours."},*l2[]={"Left/Right: choose.","Left/Right: choose.","Not in Jail Break.","Not in Jail Break."};
         std::strcpy(description[0],l1[(row/2)&3]);std::strcpy(description[1],l2[(row/2)&3]);std::strcpy(description[2],"Not in Five-O races.");
-    }else if(page_kind==11){std::snprintf(labels[0],32,"Discord: %s",rrpc::graphics_options().discord?"On":"Off");std::strcpy(labels[1],"Game options");std::strcpy(description[0],row?"Original game settings.":"Optional playing status.");std::strcpy(description[1],row?"Saves, sound and controls.":rrpc::discord_status());
+    }else if(page_kind==11){std::snprintf(labels[0],32,"Discord: %s",rrpc::graphics_options().discord?"On":"Off");std::strcpy(labels[1],"Game options");{const char*perf[]={"Off","FPS","Graph"};std::snprintf(labels[2],32,"Performance: %s",perf[rrpc::graphics_options().performance]);}std::strcpy(description[0],row==2?"Frame rate and frame times,":row?"Original game settings.":"Optional playing status.");std::strcpy(description[1],row==2?"top left. Graph: red = stall.":row?"Saves, sound and controls.":rrpc::discord_status());
     }else if(page_kind==10){for(int i=0;i<2;i++)std::snprintf(labels[i],32,"Player %d: %s",i+1,rrpc::voice_name(rrpc::rider_options().voice[i]));std::strcpy(labels[2],"Reset voices");
         std::strcpy(description[0],row==2?"Both players back to":"Taunts in a rider's voice.");std::strcpy(description[1],row==2?"their own voices.":"Left/Right: choose a voice.");
     }else if(page_kind==6){
@@ -411,7 +413,7 @@ void page(){
         rrpc::NativeMenuView view{};view.open=true;view.page=page_kind;view.count=page_count();view.selected=row;
         const char*title=quit?"MAIN MENU":page_kind==0?"OPTIONS":page_kind==7||page_kind==15||page_kind==16||page_kind==17?"DISPLAY":page_kind==8?"USER SETTINGS":page_kind==11?"SYSTEM":page_kind==10?"TAUNT VOICES":page_kind==14?"RIDER LOOK":page_kind==6?"AUDIO":page_kind==5?"ACHIEVEMENTS":"RIDER NAMES";
         std::snprintf(view.title,sizeof view.title,"%s",title);rrpc::menu_text(view.title,sizeof view.title,where);for(int i=0;i<view.count;i++)std::strcpy(view.labels[i],labels[i]);for(int i=0;i<4;i++)std::strcpy(view.help[i],description[i]);
-        view.art=quit?7:page_kind==5?3:page_kind==14?rrpc::look_preview_art(rrpc::rider_options().outfit[row<8?row%2:0],rrpc::rider_options().colour[row<8?row%2:0],rrpc::rider_options().paint[row<8?row%2:0]):page_kind==1||page_kind==10||page_kind==14?2:page_kind==11?(row?4:2):page_kind==6?6:page_kind==8?(row==3?3:2):page_kind==0?([](int n){const int p[]={7,2,6,4};return p[n];})(row):page_kind==7||page_kind==15||page_kind==16||page_kind==17?7:row==1||row==3?4:row==5?2:7;
+        view.art=quit?7:page_kind==5?3:page_kind==14?rrpc::look_preview_art(rrpc::rider_options().outfit[row<8?row%2:0],rrpc::rider_options().colour[row<8?row%2:0],rrpc::rider_options().paint[row<8?row%2:0]):page_kind==1||page_kind==10||page_kind==14?2:page_kind==11?(row==1?4:2):page_kind==6?6:page_kind==8?(row==3?3:2):page_kind==0?([](int n){const int p[]={7,2,6,4};return p[n];})(row):page_kind==7||page_kind==15||page_kind==16||page_kind==17?7:row==1||row==3?4:row==5?2:7;
         rrpc::native_ui_menu(view);
     }
     psx_mod_counter_add("rr.menu.draw",1);
@@ -518,7 +520,7 @@ static bool pc_key(const SDL_Event*event,const char*name){
     return sc!=SDL_SCANCODE_UNKNOWN&&event->key.scancode==sc;
 }
 extern "C" bool SDLCALL __wrap_SDL_PollEvent(SDL_Event*event){
-    if(rrpc::rider_options().menu){rrpc::pc_tick(racing(),paused());rrpc::quick_tick();rrpc::look_tick();}
+    if(rrpc::rider_options().menu){rrpc::pc_tick(racing(),paused());rrpc::quick_tick();rrpc::look_tick();rrpc::solo_tick();rrpc::route_test_tick();}
     // Original game options: an opt-in frame rate (the same race timing as
     // Enhanced's Display > Frame rate), set once; Esc closes the game.
     else{static bool rate_set;const int rate=rrpc::rider_options().original_rate;if(rate&&!rate_set){rate_set=true;rr_fast_set_mode(1);rr_fps120_set(rate==2);}}
@@ -535,6 +537,7 @@ extern "C" bool SDLCALL __wrap_SDL_PollEvent(SDL_Event*event){
         rrpc::mouse_event(*event);
         if(rrpc::online_event(*event))continue;
         if(rrpc::showroom_event(*event))continue;
+        if(rrpc::route_test_event(*event))continue;   // RR_ROUTE_TEST=1 only (route_test.cpp)
         if(rrpc::rider_options().original_quit&&event->type==SDL_EVENT_KEY_DOWN&&!event->key.repeat&&event->key.key==SDLK_ESCAPE){event->type=SDL_EVENT_QUIT;return true;}
         if(open&&!available())close();
         if(!open&&rrpc::rider_options().menu&&!rrpc::netplay()&&jukebox_context()&&event->type==SDL_EVENT_KEY_DOWN&&!event->key.repeat&&pc_key(event,rrpc::rider_options().music_key)){rrpc::music_import();continue;}
@@ -580,6 +583,7 @@ extern "C" void __wrap_sio_set_pad_state_slot(int slot,uint16_t buttons){
     {uint16_t out;if(rrpc::showroom_pad(slot,buttons,out)){if(slot==0)last_buttons=buttons;__real_sio_set_pad_state_slot(slot,out);return;}}
     if(slot==0)buttons=rrpc::jail_pad(buttons);   // Jail Break's Weapon row (jailbreak_you.cpp)
     if(slot==0)buttons=rrpc::random_pad(buttons);   // Time Trials > Race Options: Random riders (rider_enhancements.cpp)
+    if(slot==0)buttons=rrpc::solo_pad(buttons);   // Solo: Championship / Wanted rows (solo_modes.cpp)
     if(slot==1&&rrpc::rider_options().menu&&(open||SDL_GetTicks()<bypass_until)){__real_sio_set_pad_state_slot(slot,0xffff);return;}
     if(slot==1){
         // Pad 2 moves the root menu too: its Cross / Start leaves on the game's own tables.

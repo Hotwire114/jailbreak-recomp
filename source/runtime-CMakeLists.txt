@@ -97,7 +97,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/memory_release.c"
 target_sources(rr-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/memory_release.c")
 
 target_sources(rr-game PRIVATE "${RR_PRIVATE_ROOT}/stage2/guard/dirty_ram_interp_guarded.c"
- native_guard.c native_kernel.c rider_enhancements.cpp rider_menu.cpp pc_services.cpp discord_presence.cpp custom_music.cpp native_ui.cpp taunt_voices.cpp mod_assets.cpp quick_resume.cpp menu_titles.cpp controls_screen.cpp netplay_session.cpp game_editor.cpp hud_editor.cpp gameplay_editor.cpp demo_courses.cpp jailbreak_you.cpp showroom.cpp mouse_menus.cpp online_screen.cpp owner_assets.c
+ native_guard.c native_kernel.c rider_enhancements.cpp rider_menu.cpp pc_services.cpp discord_presence.cpp custom_music.cpp native_ui.cpp taunt_voices.cpp mod_assets.cpp quick_resume.cpp menu_titles.cpp controls_screen.cpp netplay_session.cpp game_editor.cpp hud_editor.cpp gameplay_editor.cpp demo_courses.cpp jailbreak_you.cpp showroom.cpp stall_hunter.cpp solo_modes.cpp route_test.cpp mouse_menus.cpp online_screen.cpp owner_assets.c
  "${RR_PRIVATE_ROOT}/stage2/kernel-native/rr_kernel_code_bios.c"
  "${RR_PRIVATE_ROOT}/stage2/kernel-native/rr_kernel_code_redirect.c"
  "${RR_PRIVATE_ROOT}/stage2/kernel-native/rr_kernel_code_sdk.c")
@@ -119,6 +119,7 @@ if(RR_NETPLAY)
   target_sources(rr-game PRIVATE rider_takeover.cpp)
   set_source_files_properties(netplay_session.cpp PROPERTIES COMPILE_DEFINITIONS "RR_BUILD_FINGERPRINT=\"${RR_BUILD_FINGERPRINT}\"")
   target_link_options(rr-game PRIVATE "-Wl,--wrap=func_80011C4C" "-Wl,--wrap=func_8001CB3C" "-Wl,--wrap=func_80039F68" "-Wl,--wrap=func_80050678")
+  target_compile_definitions(rr-game PRIVATE RR_TAKEOVER_LINKED=1)
   # The online libraries are built without relpath_cc.py; libjuice's log lines carry __FILE__.
   # Map the data folder (build, sources and toolkit all live in it) as relpath_cc.py does.
   get_filename_component(_rr_data "${CMAKE_BINARY_DIR}" DIRECTORY)
@@ -127,6 +128,9 @@ if(RR_NETPLAY)
       target_compile_options(${_t} PRIVATE "-ffile-prefix-map=${_rr_data}=data")
     endif()
   endforeach()
+else()
+  # Wanted's chase (solo_modes.cpp) rides the police after the input handler and keeps them active.
+  target_link_options(rr-game PRIVATE "-Wl,--wrap=func_8001CB3C" "-Wl,--wrap=func_80039F68")
 endif()
 # Reproducible builds: the same disc gives every player a byte-identical game,
 # whatever their install folder (no paths, no link time stamp), so antivirus
@@ -251,12 +255,12 @@ endif()
 # Windows: GDI (launcher-shared text drawing), BCrypt (SHA-256), AlphaBlend. Linux: shm_open
 # (librt on older glibc) and threads.
 if(WIN32)
-target_link_options(rr-game PRIVATE "-Wl,--wrap=func_8002CDC8" "-Wl,--wrap=func_8002D718" "-Wl,--wrap=debug_server_cyc_observe"
+target_link_options(rr-game PRIVATE "-Wl,--wrap=func_8002CDC8" "-Wl,--wrap=func_8002D718" "-Wl,--wrap=func_8002CA5C" "-Wl,--wrap=func_8001447C" "-Wl,--wrap=func_8003C590" "-Wl,--wrap=psx_mod_write_word" "-Wl,--wrap=psx_mod_write_half" "-Wl,--wrap=psx_mod_write_byte" "-Wl,--wrap=func_800144B8" "-Wl,--wrap=psx_ram_apply_size_request" "-Wl,--wrap=debug_server_cyc_observe"
  "-Wl,--wrap=SDL_GL_SwapWindow" "-Wl,--wrap=gpu_vblank_tick" "-Wl,--wrap=spu_write"
  "-Wl,--wrap=SDL_CreateWindow" "-lgdi32" "-lbcrypt" "-lmsimg32"
  "-Wl,--wrap=SDL_PollEvent" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=gl_renderer_init_context")
 else()
-target_link_options(rr-game PRIVATE "-Wl,--wrap=func_8002CDC8" "-Wl,--wrap=func_8002D718" "-Wl,--wrap=debug_server_cyc_observe"
+target_link_options(rr-game PRIVATE "-Wl,--wrap=func_8002CDC8" "-Wl,--wrap=func_8002D718" "-Wl,--wrap=func_8002CA5C" "-Wl,--wrap=func_8001447C" "-Wl,--wrap=func_8003C590" "-Wl,--wrap=psx_mod_write_word" "-Wl,--wrap=psx_mod_write_half" "-Wl,--wrap=psx_mod_write_byte" "-Wl,--wrap=func_800144B8" "-Wl,--wrap=psx_ram_apply_size_request" "-Wl,--wrap=debug_server_cyc_observe"
  "-Wl,--wrap=SDL_GL_SwapWindow" "-Wl,--wrap=gpu_vblank_tick" "-Wl,--wrap=spu_write"
  "-Wl,--wrap=SDL_CreateWindow"
  "-Wl,--wrap=SDL_PollEvent" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=gl_renderer_init_context")
