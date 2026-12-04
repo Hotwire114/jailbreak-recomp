@@ -49,7 +49,7 @@ set(_generated ${_sources})
 list(FILTER _generated INCLUDE REGEX "framework-generated[/\\]|overlays_static")
 list(FILTER _sources EXCLUDE REGEX "framework-generated[/\\]|overlays_static")
 # Framework units replaced by recipes below.
-foreach(_unit dirty_ram_interp spu gpu_gl_renderer gpu psx_cycles interrupts memory dma render_thread)
+foreach(_unit dirty_ram_interp spu gpu_gl_renderer gpu psx_cycles interrupts memory dma render_thread cdrom)
   list(FILTER _sources EXCLUDE REGEX "[/\\]${_unit}[.]c$")
 endforeach()
 list(FILTER _sources EXCLUDE REGEX "[/\\]duckstation_texture_pack[.]cpp$")
@@ -85,6 +85,8 @@ rr_recipe(texture_pack_speed.py duckstation_texture_pack.cpp texture_pack_speed.
 # debug_server.c: no localhost debug port when RR_PUBLIC_RELEASE is defined (the release build).
 rr_recipe(debug_server_release.py debug_server.c debug_server_release.c)
 rr_recipe(dma_fast.py dma.c dma_fast.c)
+# cdrom.c: no "due now" deadline for an already-raised CD interrupt (cdrom_fast.py).
+rr_recipe(cdrom_fast.py cdrom.c cdrom_fast.c)
 rr_recipe(render_fast.py render_thread.c render_fast.c)
 # memory.c (fast race stores) in release mode: debugger-only per-store trace
 # rings off, main-RAM load fast paths on. No struct layout depends on

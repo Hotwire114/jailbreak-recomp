@@ -23,10 +23,19 @@ extern "C" int psx_netplay_active(void);
 #include "game_icon.h"
 #include "netplay_session.h"
 #include "showroom.h"
+#include "solo_modes.h"
 #include <SDL3/SDL.h>
 #include <windows.h>
 // A char string in a wide format: "%hs" on Windows; glibc takes "%s" (ISO C).
 #ifdef _WIN32
+// Laptops with two GPUs (NVIDIA Optimus, AMD switchable graphics) run a program on the built-in
+// graphics unless it asks for the fast one; the drivers look for these two exports in the exe.
+// Without them an RTX laptop could draw the game on its integrated chip (a player, 2 Dec: an RTX 3070
+// laptop falling to the 20s on the docks).
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement=1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance=1;
+}
 #define RR_WFMT_CHARS L"%hs"
 #else
 #define RR_WFMT_CHARS L"%s"
@@ -156,6 +165,43 @@ void award_counts(){
 // stops at the line (record +0x28, the finish time, set): after it the riders
 // still racing ride past the coasting bike (owner, 23 Nov: a Championship round
 // read 12th; the old read, 0x800D5C47, was another rider's record).
+// Race feats (owner, 3 Dec 2026), checked every frame while racing (flag 1), Player 1 = rider
+// *0x8005B3A0 (actor), its bike +0x354, its record +0x43C (solo_modes.cpp has the same reads):
+//  * a KO: the game's takedown count 0x800D81F1 goes up;
+//  * a steal: a new bit in the record's carried weapons +0x2C (one bit per weapon 0-8), after
+//    the race's first 2 s (the race fills the record as it starts); all nine = The Collector.
+//    Not in Wanted (its rewards give weapons);
+//  * attacking: Player 1 (actor or bike) as the attacker in a new entry of the game's hit table
+//    0x800CD548 (4 x {attacker, victim, clock}; every hit is noted there for the knock-off count);
+//  * falling off: Player 1's bike state +0x25C reaching 3 (down) before 600 ticks of the race
+//    clock (cfg +0x10, 60 a second);
+//  * the race's rank: the frontend rank 0x800D80DC (0/2/4: Grunt, Lieutenant, Captain).
+// Nice Guys Finish First is decided with the result (race_results).
+bool feat_attacked;int feat_rank;
+void race_feats(){
+    auto*r=memory_get_ram_ptr();
+    auto ok=[](uint32_t a,uint32_t n){return (a&0xffe00000)==0x80000000&&(a&0x1fffff)+n<=0x1ff000;};
+    auto w32=[&](uint32_t a){uint32_t v;std::memcpy(&v,r+(a&0x1fffff),4);return v;};
+    static bool on;static uint8_t kos;static uint16_t weapons;static uint32_t hits[12];
+    const uint32_t cfg=w32(0x8005B2F8);if(!ok(cfg,0x44)){on=false;return;}
+    if(r[cfg&0x1fffff]!=1){on=false;return;}
+    const uint32_t p1=w32(0x8005B3A0);if(!ok(p1,0x448))return;
+    const uint32_t bike=w32(p1+0x354),rec=w32(p1+0x43C),clock=w32(cfg+0x10);
+    const bool wanted=rrpc::wanted_police();
+    uint16_t carried=ok(rec,0x30)?(uint16_t)(r[(rec+0x2C)&0x1fffff]|r[(rec+0x2D)&0x1fffff]<<8)&0x1FF:0;
+    if(!on){on=true;feat_attacked=false;feat_rank=r[0x0D80DC];kos=r[0x0D81F1];weapons=carried;
+        std::memcpy(hits,r+(0x800CD548&0x1fffff),sizeof hits);return;}
+    {const uint8_t ko=r[0x0D81F1],d=(uint8_t)(ko-kos);kos=ko;if(d>0&&d<8)award(RR_A_FIRST_KO);}
+    if(ok(rec,0x30)){
+        if(clock>=120&&!wanted&&(carried&~weapons))award(RR_A_STEAL);
+        if(clock>=120&&!wanted&&carried==0x1FF)award(RR_A_COLLECTOR);
+        weapons=carried;}
+    {uint32_t now_[12];std::memcpy(now_,r+(0x800CD548&0x1fffff),sizeof now_);
+     for(int e=0;e<4;e++){const uint32_t*n=now_+3*e,*o=hits+3*e;
+         if((n[0]!=o[0]||n[1]!=o[1]||n[2]!=o[2])&&(n[0]==p1||(bike&&n[0]==bike))){feat_attacked=true;psx_mod_counter_add("rr.achievement.attack_seen",1);}}
+     std::memcpy(hits,now_,sizeof hits);}
+    if(ok(bike,0x260)&&w32(bike+0x25C)==3&&clock<600)award(RR_A_FLYING_START);
+}
 void race_results(){
     auto*r=memory_get_ram_ptr();uint32_t p;std::memcpy(&p,r+(0x8005B2F8&0x1fffff),4);if((p&0xffe00000)!=0x80000000)return;
     static bool raced;static int mode,players,place;const int flag=r[p&0x1fffff];
@@ -173,6 +219,7 @@ void race_results(){
     const int m=mode&~2,bit=mode&0x20?RR_MODE_JAILBREAK:m==1?RR_MODE_FIVEO:m==4?RR_MODE_TRIAL:m==8||m==24?RR_MODE_SIDECAR:m==16?RR_MODE_SKULL:m==17?RR_MODE_COPS:0;
     finishes++;modes|=bit;dirty=true;psx_mod_counter_add("rr.achievement.finish",1);
     if(players==1&&bit!=RR_MODE_TRIAL&&place<=2){award(RR_A_PODIUM);if(place==0){wins++;psx_mod_counter_add("rr.achievement.win",1);}}
+    if(players==1&&bit==RR_MODE_JAILBREAK&&place==0&&feat_rank>=4&&!feat_attacked)award(RR_A_NICE_GUYS);
     if(bit==RR_MODE_JAILBREAK)award(RR_A_JAILBREAK);if(bit==RR_MODE_FIVEO)award(RR_A_FIVEO);if(bit==RR_MODE_SIDECAR)award(RR_A_SIDECAR);
     if(bit==RR_MODE_TRIAL)award(RR_A_TRIAL);if(bit==RR_MODE_SKULL)award(RR_A_SKULL);if(bit==RR_MODE_COPS)award(RR_A_COPS);
     if(players==2)award(RR_A_TWO_PLAYER);
@@ -195,6 +242,8 @@ void career_check(){
                 std::memcpy(&mode,s+0xDC,4);const int rank=s[0xE0]<6?s[0xE0]/2:0;
                 if(mode==32){if(rank>=1)award(RR_A_LIEUTENANT);if(rank>=2)award(RR_A_CAPTAIN);if(s[0xED]>=9)award(RR_A_ALL_QUALIFIED);}
                 if(mode==1&&rank>=2)award(RR_A_SERGEANT);
+                // Five-O ranks: Meter Maid, Patrolman, Sergeant; a rank's beats all cleared = the next rank.
+                if(mode==1&&rank>=1)award(RR_A_METER_MAID);if(mode==1&&rank>=2)award(RR_A_PATROLMAN);
             }
         }
     }
@@ -653,7 +702,7 @@ void pc_tick(bool racing,bool paused){
     last_tick=now;
     if(racing){award(RR_A_FIRST_RIDE);if(race_ms>=300000)award(RR_A_REGULAR);if(total_ms>=3600000)award(RR_A_HOUR1);if(total_ms>=18000000)award(RR_A_HOUR5);
         if(!paused&&options.motion==2)award(RR_A_FPS120);if(!paused&&options.aspect!=0)award(RR_A_WIDE);}
-    race_results();
+    race_feats();race_results();
     {static bool counted;if(!counted){counted=true;award_counts();}}   // earlier progress, also after an update
     if(now-last_flush>=15000){if(!racing)career_check();flush();last_flush=now;}
     presence_context(racing?(paused?2:1):0);
@@ -680,7 +729,9 @@ void pc_guest_start(){load();apply_loading();apply_motion(options.motion);apply_
 void pc_guest_tick(){load();apply_detail();apply_draw();}
 void personal_touch(){load();award(RR_A_NAME);}
 int achievement_count(){return RR_ACH_COUNT;}
-const char* achievement_name(int i){return i>=0&&i<RR_ACH_COUNT?rr_achievements[i].name:"";}
+const char* achievement_name(int i){
+    if(i<0||i>=RR_ACH_COUNT)return "";if(!rr_achievements[i].points)return rr_achievements[i].name;
+    static char named[RR_ACH_COUNT][40];if(!named[i][0])std::snprintf(named[i],sizeof named[i],"%s (%d)",rr_achievements[i].name,rr_achievements[i].points);return named[i];}
 const char* achievement_description(int i){return i>=0&&i<RR_ACH_COUNT?rr_achievements[i].help:"";}
 bool achievement_unlocked(int i){load();return i>=0&&i<RR_ACH_COUNT&&unlock[i]!=0;}
 int achievements_unlocked(){load();int n=0;for(int i=0;i<RR_ACH_COUNT;i++)n+=unlock[i]!=0;return n;}

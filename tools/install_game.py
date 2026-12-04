@@ -278,6 +278,7 @@ default_enabled=true
     shutil.copy2(package/'tools/relpath_ld.py',source/'relpath_ld.py')
     shutil.copy2(package/'tools/texture_pack_speed.py',source/'texture_pack_speed.py')
     shutil.copy2(package/'tools/dma_fast.py',source/'dma_fast.py')
+    shutil.copy2(package/'tools/cdrom_fast.py',source/'cdrom_fast.py')
     shutil.copy2(package/'tools/render_fast.py',source/'render_fast.py')
     # Ninja reruns CMake for ever ('build.ninja still dirty after 100 tries') when an input is dated
     # in the future: the release zip keeps the packaging PC's local times, so a player in an earlier
@@ -387,6 +388,7 @@ try:
     receipt['memory_fast_recipe_sha256']=digest(package/'tools/memory_fast.py')
     receipt['texture_pack_speed_recipe_sha256']=digest(package/'tools/texture_pack_speed.py')
     receipt['dma_fast_recipe_sha256']=digest(package/'tools/dma_fast.py')
+    receipt['cdrom_fast_recipe_sha256']=digest(package/'tools/cdrom_fast.py')
     receipt['render_fast_recipe_sha256']=digest(package/'tools/render_fast.py')
     receipt['spu_events_recipe_sha256']=digest(package/'tools/spu_events.py')
     receipt['native_guard_source_sha256']=digest(package/'source/native_guard.c')

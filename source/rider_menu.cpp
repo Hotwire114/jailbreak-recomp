@@ -264,9 +264,9 @@ bool persist(rrpc::RiderOptions next){if(!rrpc::save_rider_options(next)){std::s
 void begin_edit(){seat=row-1;cursor=0;std::memset(draft,' ',8);draft[8]=0;const char*name=rrpc::rider_options().name[seat];std::memcpy(draft,name,std::strlen(name));editing=true;message[0]=0;SDL_StartTextInput(text_window());}
 void accept(){if(!editing){
     if(page_kind==13){if(quit_yes)quit_game();else{close(true);quit_row=true;main_records();}return;}
-    // Options' fourth row, Game settings: the game's own options page (as the old System > Game options).
-    if(page_kind==0&&row==3){close();main_hold=true;if(main_context())psx_mod_write_half(0x800990B8,4);bypass_until=SDL_GetTicks()+1000;}
-    else if(page_kind==0){page_kind=([](int n){const int p[]={7,8,6,11};return p[n];})(row);row=0;if(page_kind==6)rrpc::music_preview(true);sync_selection();}
+    // Options' fourth row, Game settings, opens the System page: the game's own options, Discord and
+    // Performance. (It used to jump straight to the game's options, which left Performance unreachable.)
+    if(page_kind==0){page_kind=([](int n){const int p[]={7,8,6,11};return p[n];})(row);row=0;if(page_kind==6)rrpc::music_preview(true);sync_selection();}
     else if(page_kind==7&&row!=2){page_kind=row==0?17:row==1?15:16;row=0;message[0]=0;sync_selection();}   // Screen, Picture, Effects
     else if(page_kind==7||page_kind==15||page_kind==16||page_kind==17){int item=display_item(page_kind,row);
         if(item>=0){if(!rrpc::change_graphics(item))std::strcpy(message,"CHANGE FAILED");else message[0]=0;}
@@ -311,7 +311,7 @@ void page(){
         std::strcpy(description[0],"Close the game now?");std::strcpy(description[1],"Your saves, settings and");std::strcpy(description[2],"achievements are kept.");
     }else if(page_kind==0){
         const char*names[]={"Display","User settings","Audio","Game settings"};for(int i=0;i<4;i++)std::strcpy(labels[i],names[i]);
-        const char*help[]={"Screen, picture, effects.","Names, voices, looks.","Original or your own music.","Saves, sound and controls."};std::strcpy(description[0],help[row]);std::strcpy(description[1],row==3?"The game's own options.":"Select to open this category.");
+        const char*help[]={"Screen, picture, effects.","Names, voices, looks.","Original or your own music.","Game options, Performance."};std::strcpy(description[0],help[row]);std::strcpy(description[1],"Select to open this category.");
     }else if(page_kind==7){
         // Display: the launcher's groups (Screen, Picture, Detail, Effects). The
         // draw distance is Detail's only live setting, so it sits here as a value.

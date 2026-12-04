@@ -194,7 +194,7 @@ static int native_row(int item,wchar_t*label,wchar_t*value,size_t cap){
     case 6:if(item==0){wcsncpy(label,L"Custom names",cap);wcsncpy(value,on_off(rename_riders),cap);}else{swprintf(label,cap,L"Player %d name",item);wcsncpy(value,rider_names[item-1],cap);kind=ROW_ACTION;}break;
     case 7:{const wchar_t*names[]={L"Display",L"User settings",L"Audio",L"System"};wcsncpy(label,names[item],cap);kind=ROW_MENU;break;}
     case 8:{const wchar_t*names[]={L"Rider names",L"Taunt voices",L"Achievements",L"Rider look"};wcsncpy(label,names[item&3],cap);kind=ROW_MENU;break;}
-    case 10:if(item>=0&&item<RR_ACH_COUNT){swprintf(label,cap,L"%hs",rr_achievements[item].name);ach_value(item,value,cap);kind=ROW_INFO;}
+    case 10:if(item>=0&&item<RR_ACH_COUNT){if(rr_achievements[item].points)swprintf(label,cap,L"%hs (%d)",rr_achievements[item].name,rr_achievements[item].points);else swprintf(label,cap,L"%hs",rr_achievements[item].name);ach_value(item,value,cap);kind=ROW_INFO;}
         else{wcsncpy(label,L"Reset all achievements",cap);kind=ROW_ACTION;}break;
     case 11:if(item==0){wcsncpy(label,L"Discord presence",cap);wcsncpy(value,discord_app_id[0]?on_off(discord_enabled):L"Not set up",cap);}
         else if(item==1){wcsncpy(label,L"Loading speed",cap);wcsncpy(value,fast_loading?L"Fast":L"Original",cap);}
