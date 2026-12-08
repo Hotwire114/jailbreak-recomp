@@ -235,6 +235,10 @@ Never commit game files: disc images, extracted data, generated code, compiled g
 
 Most of the code in this repository was written by **Claude**, Anthropic's AI model, working in Claude Code. That covers the launcher, the PC adapters, the online play, the installer and the build tools. I directed the project: I chose what to build and how it should look and feel, play-tested every build, and decided what was ready to ship. The recompilation itself runs on the open-source [psxrecomp](https://github.com/RetroPortingToolKit/psxrecomp) framework, and the online play on recomp-net and rbengine, all by their own authors.
 
+## Code signing
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). What gets signed, who approves it and what the launcher connects to: [code signing policy](docs/CODE-SIGNING.md).
+
 ## Legal
 
 Jailbreak Recomp is an independent, non-commercial fan project. It is not affiliated with or endorsed by Electronic Arts. Road Rash is a trademark of its owner. You must own the game to use it.

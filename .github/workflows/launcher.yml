@@ -1,0 +1,91 @@
+# Builds the Windows launcher (RoadRashJailbreak.exe) from this repository's source and, once the
+# project's SignPath secrets are set, has it code-signed by SignPath Foundation.
+#
+# - Compiler: the pinned toolchain in recipe/toolkit.json (the same archive a player's first setup
+#   downloads), checked against its SHA-256 before use.
+# - Build: Build-Launcher.ps1, with RR_PUBLIC_RELEASE defined exactly as the release packager does.
+# - Output: the artifact "launcher-unsigned" always; "launcher-signed" when signing is set up.
+#   The release zip is then made with the signed exe (work/package_release_*.py --launcher).
+#
+# Signing needs, in the repository settings: secret SIGNPATH_API_TOKEN and variable
+# SIGNPATH_ORGANIZATION_ID (both from SignPath). Without them the signing steps are skipped.
+name: Launcher
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      SIGNING_READY: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download the pinned toolchain
+        shell: pwsh
+        run: |
+          $pin = (Get-Content recipe/toolkit.json -Raw | ConvertFrom-Json).toolchain
+          $zip = Join-Path $env:RUNNER_TEMP 'toolchain.zip'
+          curl.exe -fsSL --retry 3 -o $zip $pin.url
+          if ((Get-Item $zip).Length -ne $pin.size) { throw 'toolchain size differs from recipe/toolkit.json' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $pin.sha256.ToUpperInvariant()) { throw 'toolchain SHA-256 differs from recipe/toolkit.json' }
+          $dir = Join-Path $env:RUNNER_TEMP 'toolchain'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $dir   # Windows' own tar reads zip; Git's GNU tar does not
+          if (-not (Test-Path (Join-Path $dir 'bin/clang.exe'))) { throw 'clang.exe not found in the toolchain' }
+          "TOOLCHAIN_BIN=$(Join-Path $dir 'bin')" >> $env:GITHUB_ENV
+
+      - name: Build the launcher (public release build)
+        shell: pwsh
+        run: |
+          $script = Get-Content Build-Launcher.ps1 -Raw
+          if (([regex]::Matches($script, [regex]::Escape('-std=c11 -O2 '))).Count -ne 1) { throw 'Build-Launcher.ps1 compile line changed: review this workflow' }
+          $script.Replace('-std=c11 -O2 ', '-std=c11 -O2 -DRR_PUBLIC_RELEASE ') | Set-Content Build-Launcher-Release.ps1 -Encoding utf8
+          ./Build-Launcher-Release.ps1 -CompilerRoot $env:TOOLCHAIN_BIN -BuildDirectory (Join-Path $env:RUNNER_TEMP 'launcher-build')
+          New-Item -ItemType Directory -Path out | Out-Null
+          Move-Item RoadRashJailbreak.exe out/RoadRashJailbreak.exe
+          $v = (Get-Item out/RoadRashJailbreak.exe).VersionInfo
+          "Built RoadRashJailbreak.exe $($v.FileVersion), SHA-256 $((Get-FileHash out/RoadRashJailbreak.exe).Hash)"
+
+      - name: Upload the unsigned launcher
+        id: upload-unsigned
+        uses: actions/upload-artifact@v7
+        with:
+          name: launcher-unsigned
+          path: out/RoadRashJailbreak.exe
+          if-no-files-found: error
+
+      - name: Sign with SignPath
+        if: env.SIGNING_READY == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: jailbreak-recomp
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Check the signature
+        if: env.SIGNING_READY == 'true'
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature signed/RoadRashJailbreak.exe
+          if ($sig.Status -ne 'Valid') { throw "signature status: $($sig.Status) $($sig.StatusMessage)" }
+          "Signed by: $($sig.SignerCertificate.Subject)"
+
+      - name: Upload the signed launcher
+        if: env.SIGNING_READY == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: launcher-signed
+          path: signed/RoadRashJailbreak.exe
+          if-no-files-found: error
