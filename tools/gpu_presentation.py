@@ -731,10 +731,18 @@ vec4 rr_wd(vec4 a, vec4 b, vec4 c, vec4 d, vec4 e, vec4 f, vec4 g, vec4 h){
 vec4 rr_eq(vec4 a, vec4 b){ return vec4(lessThan(abs(a-b), vec4(15.0))); }
 vec4 rr_xbr2(vec2 uv, float dl, int E, out int stp){
   ivec2 p = ivec2(floor(uv)); vec2 fp = fract(uv);
+  int B = rr_t(p,0,-1), D = rr_t(p,-1,0), F = rr_t(p,1,0), H = rr_t(p,0,1);
+  /* Every corner below needs E to differ from both of its two edge neighbours
+   * (lv0); where none does, the result is E itself, so the other 16 texels are
+   * not read (exact; most of a magnified world texture, 6 Dec 2026). */
+  if ((E == F || E == H) && (E == B || E == F) && (E == D || E == B) && (E == H || E == D)) {
+    stp = (E >> 15) & 1;
+    return E == 0 ? vec4(0.0) : vec4(col5(E), 1.0);
+  }
   int A1 = rr_t(p,-1,-2), B1 = rr_t(p,0,-2), C1 = rr_t(p,1,-2);
-  int A0 = rr_t(p,-2,-1), A = rr_t(p,-1,-1), B = rr_t(p,0,-1), C = rr_t(p,1,-1), C4 = rr_t(p,2,-1);
-  int D0 = rr_t(p,-2,0),  D = rr_t(p,-1,0),                     F = rr_t(p,1,0),  F4 = rr_t(p,2,0);
-  int G0 = rr_t(p,-2,1),  G = rr_t(p,-1,1),  H = rr_t(p,0,1),  I = rr_t(p,1,1),  I4 = rr_t(p,2,1);
+  int A0 = rr_t(p,-2,-1), A = rr_t(p,-1,-1), C = rr_t(p,1,-1), C4 = rr_t(p,2,-1);
+  int D0 = rr_t(p,-2,0),  F4 = rr_t(p,2,0);
+  int G0 = rr_t(p,-2,1),  G = rr_t(p,-1,1),  I = rr_t(p,1,1),  I4 = rr_t(p,2,1);
   int G5 = rr_t(p,-1,2), H5 = rr_t(p,0,2), I5 = rr_t(p,1,2);
   vec4 b = vec4(rr_y(B), rr_y(D), rr_y(H), rr_y(F));
   vec4 c = vec4(rr_y(C), rr_y(A), rr_y(G), rr_y(I));
@@ -1578,7 +1586,10 @@ static uint32_t s_rr_fx_n;
 static uint64_t rr_fx_clock(int on) { if (!on) return 0; glFinish(); return SDL_GetPerformanceCounter(); }
 #endif
 static void rr_post_apply(int path, int dx, int dy, int w, int h, int lx, int ly, int lw, int lh) {
-    if (!s_rr_fx_on || path != GL_PRES_VRAM || !s_ctx || s_rr_fx_failed || !rr_ui_in_race()) return;
+    if (!s_rr_fx_on || path != GL_PRES_VRAM || !s_ctx || s_rr_fx_failed) return;
+    /* The programs are built before the race (menus, loading), not on its
+     * first frame, where building them stalled the picture and the sound. */
+    if (!rr_ui_in_race()) { if (!s_rr_fx_prog[2]) (void)rr_fx_ready(); return; }
     int ww = 0, wh = 0;
     SDL_GL_GetDrawableSize(s_win, &ww, &wh);
     if (w <= 0 || h <= 0 || lx < 0 || ly < 0 || lx + lw > ww || ly + lh > wh || lw < 16 || lh < 16) return;

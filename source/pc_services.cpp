@@ -275,7 +275,9 @@ void apply_correction(int c){
     if((g_rr_pgxp_full!=0)!=full)pgxp_invalidate_all();   // shadows the other step did or did not track
     g_rr_pgxp_full=full;
     pgxp_set_tolerance(full?-1.0f:0.5f);pgxp_set_position_fallback(!full);pgxp_set_preserve_projection(full);
-    pgxp_set_enabled(on);pgxp_set_cpu_mode(on);gte_geometry_correction_set(on);gpu_texture_correction_set(on);
+    // Memory tier (cpu mode off): the hooked copies only carry the hooks it reads (fast_timing.py
+    // rr_pgxp_alu_kept); measured as precise as cpu mode on (99.8% of triangles), 6 Dec 2026.
+    pgxp_set_enabled(on);pgxp_set_cpu_mode(0);gte_geometry_correction_set(on);gpu_texture_correction_set(on);
 }
 // Post effects (gpu_presentation.py post_effects): renderer state, next present.
 void apply_post(){gl_renderer_rr_post_set(options.post[0],options.post[1],options.post[2],options.post[3]);gl_renderer_rr_shadow_set(options.shadow);}
@@ -697,6 +699,10 @@ void pc_tick(bool racing,bool paused){
         if(!online){apply_aspect(options.aspect);apply_motion(options.motion);}   // online: pc_guest_start
         if(options.fullscreen)SDL_SetWindowFullscreen(window(),true);
         if(options.discord&&app_id[0])presence_start(app_id);applied=true;
+        // One line in runtime.log: the display settings this run started with (player reports, test lanes).
+        std::printf("rr-display: resolution %d, anti-aliasing %d, filter %d, precise vertices %d, draw distance %d, model detail %d, effects %d/%d/%d/%d, shadow %d, scanlines %d, frame rate %d\n",
+            options.resolution,options.aa,options.filter,options.texture_correction,options.draw,options.detail,
+            options.post[0],options.post[1],options.post[2],options.post[3],options.shadow,options.scanlines,options.motion);std::fflush(stdout);
     }
     if(last_tick&&racing&&!paused&&!cheats_active()&&!gameplay_active()){auto delta=now-last_tick;if(delta<=250){race_ms+=delta;if(race_ms>300000)race_ms=300000;total_ms+=delta;dirty=true;}}
     last_tick=now;

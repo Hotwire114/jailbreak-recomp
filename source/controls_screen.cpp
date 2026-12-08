@@ -390,6 +390,102 @@ uint16_t deliver_left(int slot, uint16_t out) {
     }
     return out;
 }
+
+// Menu keys (owner, 6 Dec 2026: a player racing on the arrow keys needed a
+// second set of keys for the menus). While a menu with rows is up - the game's
+// frontend menus or its pause menu - the keyboard has fixed menu keys: the
+// arrows are the D-pad, Enter / keypad Enter is Cross (select), Esc and
+// Backspace are Triangle (back). A race binding on one of those keys is held
+// back there; every other key keeps its binding. Screens without rows (title,
+// "Press START", results), races, our PC page, the showroom, photo mode and
+// the Online screens (which read the keys themselves) keep the bindings as
+// they are. A key held when the menu keys switch on or off counts again only
+// once released: Enter that paused the race does not also pick the pause
+// menu's first row, and Enter that started a race does not pause it.
+}
+namespace rrpc { bool rider_menu_is_open(); bool race_pause_menu(); bool online_open(); bool showroom_active(); bool photo_active(); }
+namespace {
+constexpr SDL_Scancode kMenuKeys[] = {SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
+                                      SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER, SDL_SCANCODE_ESCAPE, SDL_SCANCODE_BACKSPACE};
+constexpr int kMenuKeyCount = (int)(sizeof kMenuKeys / sizeof kMenuKeys[0]);
+constexpr int kMenuKeyBits[kMenuKeyCount] = {4, 6, 7, 5, 14, 14, 12, 12};   // pad bits: Up Down Left Right, Cross x2, Triangle x2
+// keybinds.ini names in pad-bit order (bit 0 Select ... bit 15 Square).
+const char* const kPadBitNames[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
+                                      "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
+std::string ini_string(const std::wstring& file, const wchar_t* section, const char* key);
+std::atomic<unsigned> menu_held{0};   // menu keys down (bit = index in kMenuKeys), from the event thread
+struct MenuKeys { bool loaded = false; int key_of_bit[16]; unsigned stale = 0; bool was_on = false; } menu_keys[2];
+int menu_key_index(SDL_Scancode sc) {
+    for (int k = 0; k < kMenuKeyCount; k++) if (kMenuKeys[k] == sc) return k;
+    return -1;
+}
+// A frontend menu with rows the cursor can be on (the rows the mouse can point at, mouse_menus.cpp).
+bool frontend_rows_up() {
+    if (word(0x80069D98) != 0x25058C84u) return false;   // the frontend overlay
+    const uint32_t cfg = word(0x8005B2F8);
+    if (cfg < 0x80000000u || cfg >= 0x80200000u || byte(cfg) != 2) return false;   // a steady menu
+    const uint32_t menu = word(kMenuPtr);
+    if (menu < 0x80000000u || menu >= 0x801FFFECu) return false;
+    const int count = (int16_t)half(menu + 8);
+    const uint32_t rows = word(menu + 0x10);
+    if (count < 1 || count > 40 || rows < 0x80000000u || rows + 120u * count > 0x80200000u) return false;
+    for (int i = 0; i < count; i++) {
+        const uint32_t r = rows + 120u * i;
+        if ((byte(r + 8) == 12 || byte(r + 8) == 13) && (int16_t)half(r + 18) >= 0) return true;
+    }
+    return false;
+}
+bool menu_keys_on() {
+    if (rrpc::rider_menu_is_open() || rrpc::online_open() || rrpc::showroom_active() || rrpc::photo_active()) return false;
+    return rrpc::race_pause_menu() || frontend_rows_up();
+}
+#ifndef RR_PUBLIC_RELEASE
+// Test keys (private builds only): RR_TEST_KEY_FILE names a file, read every 50 ms,
+// holding one hex number: menu keys held (bit = index in kMenuKeys).
+unsigned test_keys() {
+    static const char* file = std::getenv("RR_TEST_KEY_FILE");
+    static uint64_t next = 0; static unsigned held = 0;
+    if (!file) return 0;
+    const uint64_t now = SDL_GetTicks();
+    if (now >= next) {
+        next = now + 50;
+        if (FILE* f = std::fopen(file, "r")) { unsigned v = 0; if (std::fscanf(f, "%x", &v) == 1) held = v; std::fclose(f); }
+    }
+    return held;
+}
+#else
+unsigned test_keys() { return 0; }
+#endif
+uint16_t menu_keys_pad(int slot, uint16_t buttons) {
+    if (slot > 1) return buttons;
+    // The keyboard is Player 1's (a controller seat takes it too) unless Player 2 is the keyboard seat.
+    const Device d = seats[slot].device;
+    if (slot == 1 ? d != KEYBOARD : d == NONE || (d == GAMEPAD && seats[1].device == KEYBOARD)) return buttons;
+    MenuKeys& mk = menu_keys[slot];
+    if (!mk.loaded) {
+        mk.loaded = true;
+        for (int b = 0; b < 16; b++) {
+            const std::string name = ini_string(keybinds, slot ? L"player2" : L"player1", kPadBitNames[b]);
+            mk.key_of_bit[b] = name.empty() ? -1 : menu_key_index(SDL_GetScancodeFromName(name.c_str()));
+        }
+    }
+    const unsigned held = menu_held.load() | (slot == 0 ? test_keys() : 0);
+    const bool on = menu_keys_on();
+    if (on != mk.was_on) {
+        mk.was_on = on; mk.stale = held;
+        if (on && slot == 0) psx_mod_counter_add("rr.controls.menu_keys_on", 1);
+    }
+    mk.stale &= held;
+    uint16_t out = buttons;
+    for (int b = 0; b < 16; b++) {   // a race binding on a held menu key: held back in menus, and after a switch until released
+        const int k = mk.key_of_bit[b];
+        if (k >= 0 && (held >> k & 1) && (on || (mk.stale >> k & 1))) out |= (uint16_t)(1u << b);
+    }
+    if (on && slot == 0)
+        for (int k = 0; k < kMenuKeyCount; k++)
+            if ((held & ~mk.stale) >> k & 1) out &= (uint16_t)~(1u << kMenuKeyBits[k]);
+    return out;
+}
 }
 
 namespace rrpc {
@@ -397,6 +493,7 @@ uint16_t controls_pad(int slot, uint16_t buttons) {
     if (!ready) init();
     if (slot < 0 || slot >= kSeats) return buttons;
     if (slot == 0) test_pads_poll();
+    buttons = menu_keys_pad(slot, buttons);
     const uint16_t pressed = (uint16_t)(last[slot] & ~buttons);
     last[slot] = buttons;
     masked[slot] &= (uint16_t)~buttons;   // until released
@@ -975,6 +1072,11 @@ namespace rrpc {
 void controls_event(const void* e) {
     if (!e || !inited.load()) return;
     const SDL_Event& ev = *(const SDL_Event*)e;
+    // Menu keys held (menu_keys_pad): every key event, before any screen takes it.
+    if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP) {
+        const int k = menu_key_index(ev.key.scancode);
+        if (k >= 0) { if (ev.type == SDL_EVENT_KEY_DOWN) menu_held.fetch_or(1u << k); else menu_held.fetch_and(~(1u << k)); }
+    } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) menu_held.store(0);
     // The kind of pad each seat holds: on (un)plugging, and the pad last used.
     if (ev.type == SDL_EVENT_GAMEPAD_ADDED || ev.type == SDL_EVENT_GAMEPAD_REMOVED) { styles_from_list(); return; }
     if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) style_from_use(ev.gbutton.which);

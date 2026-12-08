@@ -29,6 +29,19 @@
 #include <cmath>
 #include <vector>
 #include <SDL3/SDL.h>
+#ifndef RR_PUBLIC_RELEASE   // the low-end lane's thread CPU clock
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+#endif
 #include "mod_plugins.h"
 #include "hd_draw.h"
 
@@ -99,10 +112,21 @@ void show_text(uint64_t now_ms,double budget){
     if(shown_mode==mode&&now_ms-last_draw<(mode==2?50u:250u))return;
     shown_mode=mode;last_draw=now_ms;
     const double s=std::clamp(window_h.load()/1080.0,0.5,3.0);
-    const int k=(panel_drawn+1)%3;Image&im=panels[k];im.w=(int)(640*s);im.h=(int)((mode==2?160:74)*s);im.px.assign((size_t)im.w*im.h,0xff081230u);
-    fill(im,0,0,im.w,(int)(3*s),0xffe0a020u);
-    text(im,REGULAR,line_a,14*s,14*s,20*s,0xffffffffu);
-    text(im,REGULAR,line_b,14*s,46*s,14*s,stalls?0xffffb0a0u:0xffb8c4e0u);
+    const int k=(panel_drawn+1)%3;Image&im=panels[k];
+    // Background, bar and the two text lines are rasterised only when the text, its colour, the
+    // mode or the scale change (the text changes 4 times a second; the graph redraws 20 times a
+    // second). The graph below is drawn over its own background, so the panel is pixel-identical.
+    // Before (6 Dec 2026): about 1.7% of the emulation thread with the graph shown, in bursts.
+    static Image text_cache;static char cache_key[256]={0};
+    char key[256];std::snprintf(key,sizeof key,"%d|%a|%d|%s|%s",mode,s,stalls?1:0,line_a,line_b);
+    if(std::strcmp(key,cache_key)!=0){
+        Image&tc=text_cache;tc.w=(int)(640*s);tc.h=(int)((mode==2?160:74)*s);tc.px.assign((size_t)tc.w*tc.h,0xff081230u);
+        fill(tc,0,0,tc.w,(int)(3*s),0xffe0a020u);
+        text(tc,REGULAR,line_a,14*s,14*s,20*s,0xffffffffu);
+        text(tc,REGULAR,line_b,14*s,46*s,14*s,stalls?0xffffb0a0u:0xffb8c4e0u);
+        std::memcpy(cache_key,key,sizeof key);
+    }
+    im.w=text_cache.w;im.h=text_cache.h;im.px.assign(text_cache.px.begin(),text_cache.px.end());
     if(mode==2){
         const int gx=(int)(14*s),gy=(int)(76*s),gw=im.w-2*gx,gh=(int)(72*s),n=filled;
         fill(im,gx,gy,gx+gw,gy+gh,0xff040818u);
@@ -116,9 +140,86 @@ void show_text(uint64_t now_ms,double budget){
 }
 }
 
+#ifndef RR_PUBLIC_RELEASE
+// ---- Low-end PC lane (private builds only; owner 6 Dec: "stable on a low end pc") ----
+// RR_CPU_SLOW=x (e.g. 2.5) makes this PC behave like one whose CPU is x times slower:
+// after each VBlank the emulation thread spins (x-1) times the game work it just did, and at
+// each swap the render thread spins (x-1) times the CPU time it used since the last swap (thread
+// CPU time: its waits on the GPU driver are not CPU work, and scaling its wall-clock busy time,
+// as this did before 6 Dec, made a slow CPU look GPU-bound too). Spins are taken out of the
+// next frame's measurement, so they never feed back. RR_CPU_SLOW=1 only measures.
+// In races, once a second: "rr-lowend:" frames shown (60 = full speed), frames over 1.2 budgets,
+// the worst frame, average / worst game work (spin included), waiting for graphics, graphics
+// sync, render thread busy (spin included), the renderer's GPU time per frame (frame_perf ring:
+// scene draws and present, GL timer queries), Player 1's position (actor *0x8005B3A0 +0x0C/+0x14)
+// and "cpu work": the emulation thread's own CPU time per frame less the slow-PC spin (thread
+// CPU clock: a lane that is descheduled or shares a core is not charged for it, so A/B runs
+// side by side compare better than with the wall-clock game time). RR_LOWEND_ALL=1 reports
+// outside races and in unpaced frames too (the attract demo plays the same every run: frame N
+// matches frame N; with debug-port turbo there is no pacing, presentation or spin to subtract).
+// RR_AB_DC=1 (speed tests): direct calls (direct_calls.py) switch on and off each reported second,
+// "ab dc=" says which, so one run compares the two on the same scenes and the same machine load.
+extern "C" int gl_renderer_perf_aggregate(int wide_filter,double out[18]);
+extern "C" int g_rr_dc_on;
+namespace {
+double low_slow=-1,last_spin_ms=0,game_raw=0;
+struct { uint64_t start=0;int frames=0,over=0;double worst=0,game=0,game_max=0,queue=0,sync=0,busy=0,cpu=0; } le;
+double thread_cpu_ms();
+double cpu_prev=-1;int lowend_all=-1,ab_dc=-1;
+void spin_ms(double ms){if(ms<=0)return;if(ms>250)ms=250;const uint64_t f=SDL_GetPerformanceFrequency(),t=SDL_GetPerformanceCounter()+(uint64_t)(ms*1e-3*(double)f);while(SDL_GetPerformanceCounter()<t){}}
+double slow_factor(){if(low_slow<0){const char*e=std::getenv("RR_CPU_SLOW");low_slow=e?std::atof(e):0;if(!(low_slow>=1&&low_slow<=8))low_slow=0;}return low_slow;}
+void low_end_tick(double dt,double wait,double queue,double sync,double busy,double budget,int unpaced,unsigned long long frame,uint64_t now_ms){
+    if(!slow_factor())return;
+    double game=dt-wait-queue-sync;if(game<0)game=0;
+    game_raw=std::max(0.0,game-last_spin_ms);
+    const double cpu_now=thread_cpu_ms(),cpu=cpu_prev<0?0:std::max(0.0,cpu_now-cpu_prev-last_spin_ms);cpu_prev=cpu_now;
+    if(lowend_all<0){const char*e=std::getenv("RR_LOWEND_ALL");lowend_all=e&&*e=='1';}
+    if(!lowend_all&&(unpaced||!racing())){le.start=0;return;}   // RR_LOWEND_ALL: unpaced frames too (debug-port turbo)
+    le.frames++;if(dt>budget*1.2)le.over++;if(dt>le.worst)le.worst=dt;le.game+=game;if(game>le.game_max)le.game_max=game;le.cpu+=cpu;
+    le.queue+=queue;le.sync+=sync;le.busy+=busy;
+    if(!le.start)le.start=now_ms;
+    if(now_ms-le.start<1000)return;
+    double g[18]={0};const int n=gl_renderer_perf_aggregate(-1,g);
+    int32_t x=0,z=0;auto*r=memory_get_ram_ptr();uint32_t a;std::memcpy(&a,r+(0x8005B3A0&0x1fffff),4);
+    if((a&0xffe00000u)==0x80000000u){std::memcpy(&x,r+((a+0x0C)&0x1fffff),4);std::memcpy(&z,r+((a+0x14)&0x1fffff),4);}
+    const double k=1.0/le.frames;
+    std::fprintf(stdout,"rr-lowend: frame %llu: %d frames, %d over budget, worst %.1f ms; cpu x%.1f: game avg %.1f max %.1f, waiting for graphics %.1f, sync %.1f, render busy %.1f ms; gpu scene %.2f max %.2f, present %.2f max %.2f ms (%d) prims %.0f; P1 at %d,%d; cpu work %.2f ms; ab dc=%d\n",
+        frame,le.frames,le.over,le.worst,low_slow,le.game*k,le.game_max,le.queue*k,le.sync*k,le.busy*k,g[5],g[6],g[7],g[8],n,g[9],(int)x,(int)z,le.cpu*k,g_rr_dc_on);
+    if(ab_dc<0){const char*e=std::getenv("RR_AB_DC");ab_dc=e&&*e=='1';}
+    if(ab_dc)g_rr_dc_on=!g_rr_dc_on;
+    std::fflush(stdout);
+    le.start=now_ms;le.frames=le.over=0;le.worst=le.game=le.game_max=le.queue=le.sync=le.busy=le.cpu=0;
+}
+void low_end_spin(int unpaced){
+    if(!slow_factor()||low_slow<=1.0||unpaced){last_spin_ms=0;return;}
+    const double ms=(low_slow-1.0)*game_raw;last_spin_ms=std::min(ms,250.0);spin_ms(last_spin_ms);
+}
+double thread_cpu_ms(){   // this thread's CPU time (user + kernel)
+#ifdef _WIN32
+    FILETIME c,e,k,u;if(!GetThreadTimes(GetCurrentThread(),&c,&e,&k,&u))return 0;   // 100 ns units, ~15.6 ms ticks
+    return (double)((((uint64_t)k.dwHighDateTime<<32)|k.dwLowDateTime)+(((uint64_t)u.dwHighDateTime<<32)|u.dwLowDateTime))*1e-4;
+#else
+    timespec ts;clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts);return (double)ts.tv_sec*1e3+(double)ts.tv_nsec*1e-6;
+#endif
+}
+// Render thread, at each swap: (x-1) times its CPU time since the last swap, less the last spin
+// (subtracted, not re-read, so a coarse thread clock cannot feed the spin back into itself).
+void rt_slow_spin(){
+    static double prev=-1,spun=0;
+    if(!slow_factor()||low_slow<=1.0){prev=-1;return;}
+    const double now=thread_cpu_ms();
+    if(prev>=0){const double work=std::max(0.0,now-prev-spun);spun=std::min((low_slow-1.0)*work,250.0);spin_ms(spun);}
+    prev=now;
+}
+}
+#endif
+
 extern "C" void rr_stall_set_mode(int m){mode=m<0||m>2?0:m;}
 // The render thread (gpu_presentation.py swap hook): the panel at the window's top left.
 extern "C" int rr_perf_overlay(int ww,int wh,const uint32_t**pixels,int*w,int*h,int*x,int*y,int*dw,int*dh){
+#ifndef RR_PUBLIC_RELEASE
+    rt_slow_spin();
+#endif
     if(wh>0)window_h.store(wh);
     const int k=panel_front.load();if(k<0||ww<=0||wh<=0)return 0;const Image&im=panels[k];if(im.px.empty())return 0;
     *pixels=im.px.data();*w=im.w;*h=im.h;*x=*y=std::max(8,wh/90);*dw=im.w;*dh=im.h;return 1;
@@ -162,8 +263,14 @@ extern "C" void rr_stall_tick(uint64_t now,uint64_t freq,uint64_t pacer,uint64_t
             min_stalls,min_worst,min_cause[0],min_cause[1],min_cause[2]);std::fputs(text,stdout);std::fflush(stdout);}
         min_start=now_ms;min_stalls=0;min_worst=0;min_cause[0]=min_cause[1]=min_cause[2]=0;
     }
+#ifndef RR_PUBLIC_RELEASE
+    low_end_tick(dt,wait,queue,sync,busy,budget,unpaced,frame,now_ms);
+#endif
     push_graph(dt,budget,flag);
     show_text(now_ms,budget);
     // Test only (RR_TEST_STALL_MS): one game-side stall of that length every 300 frames.
     if(test_stall&&ticks%300==0)SDL_Delay((uint32_t)test_stall);
+#ifndef RR_PUBLIC_RELEASE
+    low_end_spin(unpaced);
+#endif
 }

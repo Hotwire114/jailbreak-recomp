@@ -64,14 +64,14 @@ typedef struct RcCheat {const char *id,*name,*codes;unsigned unlock;const char *
 static const RcCheat rc_cheats[]={
  {"health","Infinite health","800D5766 5A5A",0,"Player 1's health stays full.\nGameShark 800D5766 5A5A (Player 1's race record)."},
  {"bike","Infinite bike damage","800D577C 4040",0,"Player 1's bike never wrecks: its condition stays full.\nGameShark 800D577C 4040."},
- {"nitro","Infinite nitro","300D81EC 000A",0,"Player 1 always has 10 nitros available (nitro bikes: Down + X twice).\nGameShark 300D81EC 000A."},
+ {"nitro","Infinite nitro","300D81EC 000A",0,"Player 1 always has 10 nitros available (hold Down, tap Accelerate twice).\nGameShark 300D81EC 000A."},
  {"win","Always win (stats screen)","800D577E 016E",0,"Player 1 is listed in first place on the race stats screen.\nGameShark 800D577E 016E."},
  {"timer","Stop timer","800D5D48 0000",0,"Holds the race clock at zero (both riders: the clock is shared). Timed events may not end.\nGameShark 800D5D48 0000."},
  {"weapons","All weapons","800D81E4 FFFF;800D81E6 FFFF",0,"Picking up your first weapon gives Player 1 every weapon.\nGameShark 800D81E4 FFFF + 800D81E6 FFFF."},
  {"jb_courses","Jail Break: all courses",NULL,0x01,"Choose any course in Jail Break: Solo > Jail Break > Continue, highlight Course, L1 / R1.\nThe game's own code KLFSDA."},
  {"fiveo_courses","Five-O: all courses",NULL,0x02,"Choose any course in Five-O: Solo > Five-O > Race, L1 / R1.\nThe game's own code BDK."},
  {"sidecar_courses","Side Car: all courses",NULL,0x04,"Choose any course in Side Car: Multiplayer > Side Car (Co-op) > Race, L1 / R1.\nThe game's own code CMB."},
- {"jb_nitros","Jail Break: four nitros",NULL,0x20,"Start Jail Break races with four nitros (Down + X twice).\nThe game's own code FDMFG."},
+ {"jb_nitros","Jail Break: four nitros",NULL,0x20,"Start Jail Break races with four nitros (hold Down, tap Accelerate twice).\nThe game's own code FDMFG."},
  /* PC cheat (no codes, no unlock flag): rider_enhancements.cpp captains_apply / captain_name. */
  {"captains","Everyone's a captain",NULL,0,"Every other rider wears their gang's Captain look in their own colours, and gets Cp in front of their name.\nThe look and names only: they ride as before. Not in Five-O."}};
 #define RC_CHEATS ((int)(sizeof rc_cheats/sizeof rc_cheats[0]))

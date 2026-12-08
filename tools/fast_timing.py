@@ -25,7 +25,9 @@ is Full (PGXP_GATED below). Devices (VBlank, timers, CD, SPU, DMA) always keep r
 Struct layouts are untouched, so these objects link with the normal
 debug-tools runtime.
 """
-import pathlib, re, shutil
+import pathlib, re, shutil, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import direct_calls   # calls between the game's compiled functions without the dispatcher
 
 # PCs the independent adapters observe through debug_server_cyc_observe
 # (taunt_voices.cpp voice_observe: taunt-block handler 0x8001A0C0, speech request,
@@ -165,6 +167,19 @@ def patch_psx_cyc(src):
 # SAME PC with no guest store or MMIO access in between, so those repeats (and
 # every 256th edge, for maintenance) still take the full path; everything else
 # returns inline. interrupt_edges.py exports the two interrupts.c flags.
+# LOOP_NOTE (6 Dec 2026): the idle detector (race_timing.c psx_idle_note_check)
+# needs one check per loop pass at the same PC. A one-branch poll loop gets that
+# from the same-PC rule above, but a wait loop with several branches never
+# repeats a PC from one edge to the next, so it was only seen at the 256th-edge
+# check, at a different PC each time. Road Rash's GPU packet allocator waits for
+# a free buffer in such a loop (0x80021D34, six branches a pass), about 13% of
+# the emulation thread at max settings. A back edge (target at or before the
+# branching block: pc <= the previous edge PC) whose pass changed no memory and
+# made no MMIO access now feeds the detector from the lean path itself
+# (rr_idle_note_lean), not through the full check, so the check pattern, and
+# with it guest timing, stays that of a skip-off run; a loop whose registers
+# progress gets 31 passes of cooldown (g_rr_loop_cool). The detector's
+# evidence is unchanged; the skip is exact (race_timing.py EXACT_SKIP).
 FAST_EDGE = r'''
 #if defined(RR_FAST_TIMING) && !defined(PSX_OVERLAY_DLL_BUILD)
 /* ---- RR fast block edge (RoadRashJailbreak/tools/fast_timing.py) ---- */
@@ -178,8 +193,24 @@ extern int      g_ls_suppress_record;
 extern uint64_t g_guest_store_count, g_mmio_access_count;
 extern uint32_t g_rr_edge_pc, g_rr_edge_budget;      /* race_timing.py */
 extern uint64_t g_rr_edge_stores, g_rr_edge_mmio;
+extern int      g_idle_skip_enabled;                 /* race_timing.c */
+extern uint64_t g_rr_store_changes;                  /* memory_fast.py */
+extern uint32_t g_rr_loop_pc, g_rr_loop_cool;        /* race_timing.py */
+extern uint64_t g_rr_loop_changes, g_rr_loop_mmio;
+extern void     rr_idle_note_lean(CPUState *cpu, uint32_t pc);   /* race_timing.py */
 static inline __attribute__((always_inline)) void rr_fast_check_interrupts_at(CPUState *cpu, uint32_t pc) {
     const uint64_t stores = g_guest_store_count, mmio = g_mmio_access_count;
+    int rr_loop_note = 0;
+    if (pc <= g_rr_edge_pc && g_idle_skip_enabled > 0) {
+        /* Loop back edge (target at or before the block that branches): if the
+         * last pass changed no memory and touched no MMIO, the idle detector
+         * sees this edge as one check per pass (LOOP_NOTE). */
+        const uint64_t changes = g_rr_store_changes;
+        if (pc == g_rr_loop_pc && changes == g_rr_loop_changes && mmio == g_rr_loop_mmio) {
+            if (g_rr_loop_cool != 0u) g_rr_loop_cool--; else rr_loop_note = 1;
+        }
+        g_rr_loop_pc = pc; g_rr_loop_changes = changes; g_rr_loop_mmio = mmio;
+    }
     if (__builtin_expect(g_rr_fast_lean, 1) && (i_stat & i_mask) == 0u &&
         (cpu->cop0[13] & cpu->cop0[12] & 0x300u) == 0u &&
         !*g_rr_in_exception && !*g_rr_defer_switch_pending &&
@@ -187,6 +218,7 @@ static inline __attribute__((always_inline)) void rr_fast_check_interrupts_at(CP
         (pc != g_rr_edge_pc || stores != g_rr_edge_stores || mmio != g_rr_edge_mmio) &&
         --g_rr_edge_budget != 0u) {
         g_rr_edge_pc = pc; g_rr_edge_stores = stores; g_rr_edge_mmio = mmio;
+        if (__builtin_expect(rr_loop_note, 0)) rr_idle_note_lean(cpu, pc);
         return;
     }
     g_rr_edge_budget = 256u;
@@ -199,7 +231,7 @@ static inline __attribute__((always_inline)) void rr_fast_check_interrupts_at(CP
 
 def patch_interrupts(src):
     tail = "#ifdef __cplusplus\n}\n#endif\n\n#endif /* PSXRECOMP_INTERRUPTS_H */"
-    return _sub(src, tail, FAST_EDGE + tail, 'interrupts.h')
+    return _sub(src, tail, FAST_EDGE + direct_calls.INLINE + tail, 'interrupts.h')
 
 def patch_icache(src):
     return _sub(src,
@@ -298,10 +330,31 @@ static inline __attribute__((always_inline)) int rr_pgxp_copy(const char *f, uns
     return 1;
 }
 #define RR_PGXP_GATE(call)                       (rr_pgxp_copy(__func__, sizeof(__func__)) ? (call) : (void)0)
-#define PGXP_LOAD(instr, addr, val)              RR_PGXP_GATE(psx_pgxp_load(cpu, (instr), (addr), (val)))
-#define PGXP_STORE(instr, addr, val)             RR_PGXP_GATE(psx_pgxp_store(cpu, (instr), (addr), (val)))
-#define PGXP_ALU(instr, res, s1, s2)             RR_PGXP_GATE(psx_pgxp_alu(cpu, (instr), (res), (s1), (s2)))
-#define PGXP_MULDIV(instr, hi, lo, s1, s2)       RR_PGXP_GATE(psx_pgxp_muldiv(cpu, (instr), (hi), (lo), (s1), (s2)))
+/* Memory tier only (6 Dec 2026, low-end PCs): the copies run the engine with cpu mode off
+ * (pc_services.cpp apply_correction), where a projected vertex travels only through GTE
+ * transfers, word / half loads and stores and register moves. Measured in a 16-rider race:
+ * cpu mode off kept 99.8% of triangles precise, the same as on, at the same cost: the cost is
+ * the call after every instruction. So only the move idioms keep an ALU hook; shifts, add /
+ * subtract, immediates, masks (AND/OR/XOR/NOR and their immediates: 99.85% precise without
+ * them, 12% less game work), LUI, compares, HI / LO moves, mult / div and byte loads / stores
+ * compile to nothing (~55% of the sites, most of the calls). A register or word they change
+ * keeps its old shadow, keyed by the old value: every use validates the shadow against the
+ * actual value (pgxp.cpp pv_validate), so it drops out there, as the skipped reset would have
+ * dropped it. Max settings, Jail Break race: game work 16 -> 9.3 ms (Linux test build).
+ * The test folds at compile time. */
+static inline __attribute__((always_inline)) int rr_pgxp_alu_kept(unsigned int w) {
+    const unsigned int op = w >> 26, fu = w & 63u, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u;
+    if (op == 0u) return ((fu == 0x20u || fu == 0x21u || fu == 0x25u) && (rs == 0u || rt == 0u))   /* move idioms  */
+                         || ((fu == 0x22u || fu == 0x23u) && rt == 0u);
+    return (op == 0x08u || op == 0x09u) && (w & 0xFFFFu) == 0u;                                /* ADDIU rt,rs,0 */
+}
+static inline __attribute__((always_inline)) int rr_pgxp_mem_kept(unsigned int w) {
+    const unsigned int op = w >> 26; return op != 0x20u && op != 0x24u && op != 0x28u;      /* not LB/LBU/SB */
+}
+#define PGXP_LOAD(instr, addr, val)              RR_PGXP_GATE(rr_pgxp_mem_kept(instr) ? psx_pgxp_load(cpu, (instr), (addr), (val)) : (void)0)
+#define PGXP_STORE(instr, addr, val)             RR_PGXP_GATE(rr_pgxp_mem_kept(instr) ? psx_pgxp_store(cpu, (instr), (addr), (val)) : (void)0)
+#define PGXP_ALU(instr, res, s1, s2)             RR_PGXP_GATE(rr_pgxp_alu_kept(instr) ? psx_pgxp_alu(cpu, (instr), (res), (s1), (s2)) : (void)0)
+#define PGXP_MULDIV(instr, hi, lo, s1, s2)       RR_PGXP_GATE(0 ? psx_pgxp_muldiv(cpu, (instr), (hi), (lo), (s1), (s2)) : (void)0)
 #define PGXP_COP2(instr, val, addr)              RR_PGXP_GATE(psx_pgxp_cop2(cpu, (instr), (val), (addr)))
 #else
 '''
@@ -314,6 +367,79 @@ def patch_pgxp_hooks(src):
 # Generated function definitions: "void NAME(CPUState* cpu)\n{\n" ... "\n}\n" at column 0
 # (bodies are indented; no static locals). NAME ends in the PS1 address.
 _DEF = re.compile(r'^(?:static )?void (\w*func_([0-9A-F]{8}))\(CPUState\* cpu\)\n\{\n', re.M)
+
+# Load hooks whose shadow is never read (6 Dec 2026, PROGRESS-0.15-lowend.md). A load hook
+# (psx_pgxp_load) only sets the loaded register's shadow, from a lookup in the 20-byte-per-word
+# RAM shadow table: a likely cache miss, on every hooked word / half load. When the register is
+# overwritten before anything reads its shadow (in the copies' hooks with cpu mode off: a kept
+# move, a word / half store, MTC2), that shadow is never used, so the hook is dropped. Only
+# straight-line code is followed: any branch, jump, call, unknown instruction or the end of the
+# copy keeps the hook. Address bases, branch operands, the ALU and mult / div operands whose
+# hooks are compiled out, byte stores and CTC2 (control registers keep shadows only in cpu mode,
+# pgxp.cpp psx_pgxp_cop2) do not read it. The register's old shadow then stays in place, keyed
+# by its old value, and every use validates it against the actual value (pv_validate), as
+# after the other compiled-out hooks.
+# Instruction words come from the generated comments; branches and jr carry none (they latch
+# _bc_/_jt_ and goto / return after the delay slot), so those, labels, calls and interrupt
+# checks are barriers in the text itself.
+_INSN = re.compile(r'PGXP_LOAD\(0x([0-9A-F]{8})u,|/\* 0x[0-9A-F]{8}: 0x([0-9A-F]{8}) \*/'
+                   r'|(\bgoto\b|\breturn\b|\b_bc_|\b_jt_|^block_\w+:|\bfunc_\w+\(|psx_dispatch|psx_check_interrupts)', re.M)
+
+def _mips_regs(w):
+    """(data uses, other uses, defs) of one instruction for the copies' hooks, or None for
+    anything that leaves straight-line code or is not decoded (a barrier)."""
+    op, rs, rt, rd, fu = w >> 26, (w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31, w & 63
+    if op == 0:
+        if fu in (0, 2, 3): return (), (rt,), (rd,)
+        if fu in (4, 6, 7): return (), (rs, rt), (rd,)
+        if fu in (0x10, 0x12): return (), (), (rd,)
+        if fu in (0x11, 0x13): return (), (rs,), ()
+        if 0x18 <= fu <= 0x1B: return (), (rs, rt), ()
+        if fu in (0x20, 0x21, 0x25) and (rs == 0 or rt == 0): return (rs, rt), (), (rd,)   # kept move
+        if fu in (0x22, 0x23) and rt == 0: return (rs,), (), (rd,)                         # kept move
+        if 0x20 <= fu <= 0x27 or fu in (0x2A, 0x2B): return (), (rs, rt), (rd,)
+        return None
+    if op in (8, 9): return ((rs,), (), (rt,)) if (w & 0xFFFF) == 0 else ((), (rs,), (rt,))   # ADDIU rt,rs,0 is a kept move
+    if 0x0A <= op <= 0x0E: return (), (rs,), (rt,)
+    if op == 0x0F: return (), (), (rt,)
+    if op == 0x10: return ((), (), (rt,)) if rs == 0 else ((), (rt,), ()) if rs == 4 else None
+    if op == 0x12:
+        if rs & 0x10: return (), (), ()
+        return {0: ((), (), (rt,)), 2: ((), (), (rt,)), 4: ((rt,), (), ()), 6: ((), (rt,), ())}.get(rs)
+    if op in (0x20, 0x21, 0x23, 0x24, 0x25): return (), (rs,), (rt,)
+    if op in (0x22, 0x26): return (rt,), (rs,), (rt,)
+    if op == 0x28: return (), (rs, rt), ()
+    if op in (0x29, 0x2A, 0x2B, 0x2E): return (rt,), (rs,), ()
+    if op in (0x32, 0x3A): return (), (rs,), ()
+    return None
+
+def prune_load_hooks(body):
+    """The hooked copy's body with unread load hooks as PGXP_LOAD_NOUSE. Returns (body, dropped)."""
+    seq, pending = [], []      # instruction words in order; PGXP_LOAD offsets waiting for their comment
+    for m in _INSN.finditer(body):
+        if m[1]: pending.append(m.start())
+        elif m[2]: seq.append((int(m[2], 16), pending)); pending = []
+        else: seq.append((None, [])); pending = []   # barrier (a stray pending load keeps its hook)
+    drop = []
+    for i, (w, loads) in enumerate(seq):
+        if w is None or not loads or (w >> 26) not in (0x21, 0x23, 0x25): continue
+        rt = (w >> 16) & 31
+        if rt == 0: continue
+        for w2, _ in seq[i + 1:]:
+            r = None if w2 is None else _mips_regs(w2)
+            if r is None or rt in r[0]: break
+            if rt in r[2]: drop.extend(loads); break
+    if not drop: return body, 0
+    out, pos = [], 0
+    for at in sorted(drop):
+        out.append(body[pos:at]); out.append('PGXP_LOAD_NOUSE('); pos = at + len('PGXP_LOAD(')
+    out.append(body[pos:])
+    return ''.join(out), len(drop)
+
+NOUSE_DEF = ('#ifndef PGXP_LOAD_NOUSE   /* fast_timing.py prune_load_hooks */\n'
+             '#define PGXP_LOAD_NOUSE(instr, addr, val) ((void)(addr))\n#endif\n')
+
+_DC_PLAIN = re.compile(r'(rr_dc_call\(cpu, [^\n]*?u), 0\)\) goto block_')
 
 def split_vertex_path(src, origin_dir=None):
     """Two copies of every PGXP_FULL_FUNCS function in one generated unit (see above).
@@ -333,12 +459,14 @@ def split_vertex_path(src, origin_dir=None):
         # with the copies beside them, Texture correction On ran ~10% slower (PROGRESS-0.15-geometry-correction.md).
         # Not static, so split_pieces can put a copy and its function in different pieces (each of
         # the biggest takes minutes to compile); the function declares its copy.
-        out.append(f'__attribute__((noinline, section(".text$zrrpgxp"))) void {name}{PGXP_SUFFIX}(CPUState* cpu)\n{{\n{body}}}\n')
+        hooked, _ = prune_load_hooks(body)
+        hooked = _DC_PLAIN.sub(r'\1, 1)) goto block_', hooked)   # direct_calls.py: the copy runs while Full is on
+        out.append(f'__attribute__((noinline, section(".text$zrrpgxp"))) void {name}{PGXP_SUFFIX}(CPUState* cpu)\n{{\n{hooked}}}\n')
         out.append(m[0] + f'    extern void {name}{PGXP_SUFFIX}(CPUState* cpu);\n'
                    f'    if (__builtin_expect(g_rr_pgxp_full, 0)) {{ {name}{PGXP_SUFFIX}(cpu); return; }}\n' + body + '}\n')
         pos = end + 3; n += 1
     out.append(src[pos:])
-    src = ''.join(out)
+    src = (NOUSE_DEF if n else '') + ''.join(out)   # at the top: split_pieces repeats only the header
     if n and origin_dir:
         origin_dir = pathlib.Path(origin_dir)
         src = re.sub(r'^#include "([^"/\\]+)"', lambda i: f'#include "{(origin_dir / i[1]).as_posix()}"'
@@ -371,16 +499,26 @@ def split_pieces(src, name):
     pieces.append(head + src[begin:])
     return pieces
 
+# Main-EXE units (SLUS_010.53_full_*.c) get direct calls first (direct_calls.py), so the
+# vertex-path copies carry them too.
+_MAIN_UNIT = re.compile(r'SLUS_010\.53_full_\d+\.c$')
+
 def split_units(out_dir, files, pieces=True, vertex=True):
     """Generated units with vertex-path functions are written split into out_dir, and big
-    units are written in pieces (split_pieces, unless pieces is False); returns the list to
-    compile (other units unchanged). Used by build_rr.py (one unit at a time, no pieces) and
-    runtime-CMakeLists.txt."""
+    units are written in pieces (split_pieces, unless pieces is False); main-EXE units get
+    direct calls (direct_calls.py). Returns the list to compile (other units unchanged).
+    Used by build_rr.py (one unit at a time, no pieces) and runtime-CMakeLists.txt."""
     out_dir = pathlib.Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True); result = []
+    rows = {}
     for f in map(pathlib.Path, files):
-        src, n = split_vertex_path(f.read_text(encoding='latin-1'), f.parent) if vertex else (f.read_text(encoding='latin-1'), 0)
+        src, dc = f.read_text(encoding='latin-1'), 0
+        if _MAIN_UNIT.search(f.name):
+            table = f.parent / 'SLUS_010.53_dispatch.c'
+            if table not in rows: rows[table] = direct_calls.dispatch_table(table)
+            src, dc, _ = direct_calls.transform_unit(src, rows[table], set(PGXP_FULL_FUNCS) if vertex else ())
+        src, n = split_vertex_path(src, f.parent) if vertex else (src, 0)
         parts = split_pieces(src, f.name) if pieces else [src]
-        if not n and len(parts) == 1:
+        if not n and not dc and len(parts) == 1:
             result.append(f); continue
         if not n:   # the pieces compile from out_dir (split_vertex_path does this when n)
             parts = [re.sub(r'^#include "([^"/\\]+)"', lambda i: f'#include "{(f.parent / i[1]).as_posix()}"'

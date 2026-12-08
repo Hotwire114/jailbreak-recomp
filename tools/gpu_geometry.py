@@ -1334,7 +1334,59 @@ def extend(source):
     source=skyline(source)
     source=_sub(source,'uint16_t gpu_vram_peek(int x, int y) {\n',VRAM_PEEK_CPU+'uint16_t gpu_vram_peek(int x, int y) {\n',what='VRAM peek interface')
     source=gpu_worker(source)
+    source=prepass_reads(source)
+    source=gp0_unknown_skip(source)
     return 'extern int rr_ui_wide_frontend(void);\nextern int rr_ui_race_active(void);\n'+source
+
+
+# Widescreen UI prepass: each node's words are read once into payload[] (for the
+# packet guard), then upstream read every command's first word and its words again
+# from memory, three full memory reads per word (about 2-3% of the game thread at
+# max settings). They are the same addresses (word_addr == first_addr, and
+# offset + count <= num_words), and the emulated CPU is held for the whole list
+# (gpu_worker / RR_GW_ENTER), so nothing writes them in between: reuse payload[].
+# Exact (6 Dec 2026, PROGRESS-0.15-lowend.md).
+def prepass_reads(source):
+    source=_sub(source,
+        '                uint32_t first = psx_read_word(\n'
+        '                    psx_mod_gpu_dma_resolve_address(\n'
+        '                        word_addr + offset * 4u));\n',
+        '                uint32_t first = payload[offset];   /* RR: read once above */\n',
+        what='Prepass first word')
+    source=_sub(source,
+        '                    words[i] = psx_read_word(\n'
+        '                        psx_mod_gpu_dma_resolve_address(\n'
+        '                            word_addr + (offset + (uint32_t)i) * 4u));\n',
+        '                    words[i] = payload[offset + (uint32_t)i];   /* RR: read once above */\n',
+        what='Prepass command words')
+    return source
+
+# An unknown GP0 command word (opcodes 0xF0-0xFE; the framework already treats
+# 0x03-0x1E, 0xE7-0xEF and 0xFF as one-word NOPs, as DuckStation does) halted the
+# whole emulation: the game froze mid-race. Reproduced 6 Dec 2026 in Jail Break with
+# the CPU 2.5x slower and a second slow lane running (frame 3339, word 0xF9CE4CF6,
+# during a linked-list GPU DMA started from the game's draw queue while it was
+# overrunning its frame). The GPU ignores such a word and goes on with the next one
+# (DuckStation logs it and drops one word), so do that: the frame may show what the
+# console would show, but the game keeps running. RR_GPU_STRICT=1 keeps the halt,
+# with the post-mortem rings, for diagnosis. The first 8 are logged.
+GP0_UNKNOWN_OLD = ('        snprintf(reason, sizeof(reason),\n'
+                   '                 "GPU GP0 unknown command 0x%02X (word 0x%08X)", opcode, val);\n'
+                   '        psx_fatal_halt(reason);\n'
+                   '    }\n')
+GP0_UNKNOWN_NEW = ('        snprintf(reason, sizeof(reason),\n'
+                   '                 "GPU GP0 unknown command 0x%02X (word 0x%08X)", opcode, val);\n'
+                   '        { static int rr_strict = -1;   /* RR (gpu_geometry.py gp0_unknown_skip) */\n'
+                   '          if (rr_strict < 0) { const char *e = getenv("RR_GPU_STRICT"); rr_strict = (e && e[0] == \'1\'); }\n'
+                   '          if (rr_strict) psx_fatal_halt(reason); }\n'
+                   '        { static unsigned rr_unknown_n = 0;\n'
+                   '          if (rr_unknown_n++ < 8u) { fprintf(stdout, "psxrecomp: %s ignored, as the GPU does\\n", reason); fflush(stdout); } }\n'
+                   '        return;   /* one word consumed; the next word starts a new command */\n'
+                   '    }\n')
+
+def gp0_unknown_skip(source):
+    return _sub(source, GP0_UNKNOWN_OLD, GP0_UNKNOWN_NEW, what='GP0 unknown-command interface')
+
 if __name__=='__main__':
     import pathlib,sys
     pathlib.Path(sys.argv[2]).write_text(extend(pathlib.Path(sys.argv[1]).read_text()))

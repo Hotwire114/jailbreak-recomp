@@ -271,6 +271,7 @@ default_enabled=true
     shutil.copy2(package/'tools/netplay_prep.py',source/'netplay_prep.py')
     (source/'netplay-shim').mkdir(exist_ok=True);shutil.copy2(package/'source/netplay-shim/recomp_netplay_account.h',source/'netplay-shim/recomp_netplay_account.h')
     shutil.copy2(package/'tools/fast_timing.py',source/'fast_timing.py')
+    shutil.copy2(package/'tools/direct_calls.py',source/'direct_calls.py')   # fast_timing.py and the CMake file use it
     shutil.copy2(package/'tools/interrupt_edges.py',source/'interrupt_edges.py')
     shutil.copy2(package/'tools/memory_fast.py',source/'memory_fast.py')
     shutil.copy2(package/'tools/debug_server_release.py',source/'debug_server_release.py')
@@ -278,8 +279,11 @@ default_enabled=true
     shutil.copy2(package/'tools/relpath_ld.py',source/'relpath_ld.py')
     shutil.copy2(package/'tools/texture_pack_speed.py',source/'texture_pack_speed.py')
     shutil.copy2(package/'tools/dma_fast.py',source/'dma_fast.py')
+    shutil.copy2(package/'tools/pgxp_fast.py',source/'pgxp_fast.py')
     shutil.copy2(package/'tools/cdrom_fast.py',source/'cdrom_fast.py')
+    shutil.copy2(package/'tools/audio_drc.py',source/'audio_drc.py')
     shutil.copy2(package/'tools/render_fast.py',source/'render_fast.py')
+    shutil.copy2(package/'tools/bios_dispatch_fast.py',source/'bios_dispatch_fast.py')
     # Ninja reruns CMake for ever ('build.ninja still dirty after 100 tries') when an input is dated
     # in the future: the release zip keeps the packaging PC's local times, so a player in an earlier
     # time zone building soon after a release, or with a wrong clock, got stuck at the build step.
@@ -384,12 +388,16 @@ try:
     receipt['gpu_presentation_recipe_sha256']=digest(package/'tools/gpu_presentation.py')
     receipt['race_timing_recipe_sha256']=digest(package/'tools/race_timing.py')
     receipt['fast_timing_recipe_sha256']=digest(package/'tools/fast_timing.py')
+    receipt['direct_calls_recipe_sha256']=digest(package/'tools/direct_calls.py')
     receipt['interrupt_edges_recipe_sha256']=digest(package/'tools/interrupt_edges.py')
     receipt['memory_fast_recipe_sha256']=digest(package/'tools/memory_fast.py')
     receipt['texture_pack_speed_recipe_sha256']=digest(package/'tools/texture_pack_speed.py')
     receipt['dma_fast_recipe_sha256']=digest(package/'tools/dma_fast.py')
+    receipt['pgxp_fast_recipe_sha256']=digest(package/'tools/pgxp_fast.py')
     receipt['cdrom_fast_recipe_sha256']=digest(package/'tools/cdrom_fast.py')
+    receipt['audio_drc_recipe_sha256']=digest(package/'tools/audio_drc.py')
     receipt['render_fast_recipe_sha256']=digest(package/'tools/render_fast.py')
+    receipt['bios_dispatch_fast_recipe_sha256']=digest(package/'tools/bios_dispatch_fast.py')
     receipt['spu_events_recipe_sha256']=digest(package/'tools/spu_events.py')
     receipt['native_guard_source_sha256']=digest(package/'source/native_guard.c')
     cache=store/'runtime-build'/'CMakeCache.txt';cache=cache.read_text(errors='replace') if cache.exists() else ''

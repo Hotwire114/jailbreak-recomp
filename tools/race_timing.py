@@ -68,6 +68,21 @@ extern uint32_t i_mask;
  * store/MMIO counts seen there; every 256th edge takes the full check. */
 uint32_t g_rr_edge_pc = 0u, g_rr_edge_budget = 256u;
 uint64_t g_rr_edge_stores = 0u, g_rr_edge_mmio = 0u;
+/* Loop back edges (fast_timing.py FAST_EDGE): the last back-edge PC and the
+ * memory-changing store / MMIO counts seen there. A back edge that repeats with
+ * neither feeds the idle detector (rr_idle_note_lean), so it sees one check per
+ * pass of a multi-branch loop; g_rr_loop_cool skips that for a while after the
+ * detector saw the loop's registers progress (a working loop, not a wait). */
+uint32_t g_rr_loop_pc = 0u, g_rr_loop_cool = 0u;
+uint64_t g_rr_loop_changes = 0u, g_rr_loop_mmio = 0u;
+/* The lean edge path has already established what the full check's no-IRQ
+ * branch tests (no pending or software IRQ, no exception, no deferred switch,
+ * empty cycle batch), so it calls the detector directly: no flush, no check
+ * stamps, the same check pattern as a skip-off run. */
+void rr_idle_note_lean(CPUState *cpu, uint32_t pc) {
+    extern uint32_t g_dirty_safe_resume_pc;
+    psx_idle_note_check(cpu, g_dirty_safe_resume_pc ? g_dirty_safe_resume_pc : pc);
+}
 /* Scratchpad backing for the inline fast loads (fast_timing.py). */
 extern uint8_t *memory_get_scratchpad_ptr(void);
 uint8_t *g_rr_scratch = NULL;
@@ -507,7 +522,167 @@ def extend(src):
         "    s_idle_last_stores = g_guest_store_count;\n"
         "    s_idle_last_mmio   = g_mmio_access_count;\n"
         "#endif\n}")
+    # Same-value stores are not side effects (memory_fast.py STORE_CHANGES):
+    # the detector's 'no stores' gates read g_rr_store_changes, the guest
+    # stores that changed memory, inside psx_idle_note_check only.
+    head = 'void psx_idle_note_check(CPUState *cpu, uint32_t check_pc) {\n'
+    if src.count(head) != 1:
+        raise RuntimeError('race_timing: expected one psx_idle_note_check')
+    a = src.index(head); b = src.index('#endif\n}', a)
+    body = src[a:b]
+    if body.count('g_guest_store_count') != 7:
+        raise RuntimeError('race_timing: psx_idle_note_check reads g_guest_store_count %d times, expected 7; review' % body.count('g_guest_store_count'))
+    body = body.replace('g_guest_store_count', 'g_rr_store_changes')
+    # A loop whose registers progress is working, not waiting: the edge fast
+    # path skips its back edges for 31 passes (fast_timing.py FAST_EDGE).
+    prog = ('        int progress_reg = changed_count == 0 ? -1\n'
+            '                         : (changed_count == 1 && progress_delta == -1 ? changed : -2);\n')
+    if body.count(prog) != 1:
+        raise RuntimeError('race_timing: progress_reg statement changed; review the loop cooldown')
+    body = body.replace(prog, prog + '        if (progress_reg == -2) g_rr_loop_cool = 31u;   /* RR: working loop */\n')
+    # EXACT_SKIP (7 Dec 2026): make every skip equal real execution (EXACT_SKIP_C
+    # says how). Seen-state table and diagnostics beside the detector:
+    body = EXACT_SEEN_C + body
+    push_old = ('        idle_snapshot_regs(cpu);\n'
+                '    } else if (check_pc == s_idle_pc &&\n')
+    if body.count(push_old) != 1:
+        raise RuntimeError('race_timing: fixed-point branch changed; review EXACT_SKIP')
+    body = body.replace(push_old,
+        '        if (s_idle_streak <= 1u) rr_seen_reset();   /* RR EXACT_SKIP: new streak */\n'
+        '        if (s_idle_streak) rr_seen_note(cpu);\n' + push_old)
+    s0 = '    if (s_idle_streak < IDLE_STREAK_MIN) return;\n'
+    s1 = '    /* Device servicing may have written RAM'
+    if body.count(s0) != 1 or body.count(s1) != 1:
+        raise RuntimeError('race_timing: idle skip section changed; review EXACT_SKIP')
+    i0 = body.index(s0); i1 = body.index(s1)
+    old_skip = body[i0:i1]
+    for need in ('devices_cycles_to_next_idle_event()', 'psx_advance_cycles((uint32_t)skip);', 'rr_chain'):
+        if need not in old_skip:
+            raise RuntimeError('race_timing: idle skip section lacks %s; review EXACT_SKIP' % need)
+    body = body[:i0] + EXACT_SKIP_C + body[i1:]
+    src = src[:a] + body + src[b:]
     return src
+
+# EXACT_SKIP (7 Dec 2026), used by extend() on psx_idle_note_check.
+EXACT_SEEN_C = r'''/* RR EXACT_SKIP (race_timing.py): timing states seen at the loop head during
+ * the current detector streak, one per fixed-point pass: the fast-timing clock
+ * split (g_rr_fast_raw, instructions not yet charged) and a hash of the CPU
+ * pipeline timing the stock model charges from (load give-back, pending load,
+ * GTE and mul/div completion relative to the clock), with the pass index and
+ * psx_cycle_count. The first repeat gives the period p and its exact cost.
+ * A 5-instruction wait loop under fast timing repeats every 104 passes. */
+#define RR_SEEN 1024u
+typedef struct { uint64_t tim, cnt; uint32_t raw, gen, idx; } RrSeen;
+static RrSeen   s_rr_seen[RR_SEEN];
+static uint32_t s_rr_gen = 1u, s_rr_n = 0u, s_rr_p = 0u;
+static uint64_t s_rr_dc = 0u;
+static uint64_t rr_timing_hash(const CPUState *cpu) {
+    uint64_t h = 1469598103934665603ull;
+#define RR_H(v) (h = (h ^ (uint64_t)(v)) * 1099511628211ull)
+    for (int i = 0; i < 33; i++) RR_H(cpu->read_absorb[i]);
+    RR_H(cpu->read_absorb_which); RR_H(cpu->read_fudge); RR_H(cpu->ld_which_t); RR_H(cpu->ld_absorb);
+    RR_H(cpu->gte_ts_done > psx_cycle_count ? cpu->gte_ts_done - psx_cycle_count : 0u);
+    RR_H(cpu->muldiv_ts_done > psx_cycle_count ? cpu->muldiv_ts_done - psx_cycle_count : 0u);
+#undef RR_H
+    return h;
+}
+static void rr_seen_reset(void) {
+    s_rr_n = 0u; s_rr_p = 0u; s_rr_dc = 0u;
+    if (++s_rr_gen == 0u) { memset(s_rr_seen, 0, sizeof s_rr_seen); s_rr_gen = 1u; }
+}
+static void rr_seen_note(const CPUState *cpu) {
+    if (g_psx_cyc_local_acc && *g_psx_cyc_local_acc) { rr_seen_reset(); return; }   /* unpublished local charges */
+    if (s_rr_n >= (RR_SEEN * 3u) / 4u) rr_seen_reset();    /* no repeat in 768 passes: start over */
+    const uint32_t raw = g_rr_fast_raw;
+    const uint64_t tim = rr_timing_hash(cpu);
+    uint32_t i = (uint32_t)(((tim ^ raw) * 0x9E3779B97F4A7C15ull) >> 54);   /* 10 bits */
+    for (;; i = (i + 1u) & (RR_SEEN - 1u)) {
+        RrSeen *e = &s_rr_seen[i];
+        if (e->gen != s_rr_gen) {
+            e->gen = s_rr_gen; e->raw = raw; e->tim = tim; e->idx = s_rr_n; e->cnt = psx_cycle_count;
+            break;
+        }
+        if (e->raw == raw && e->tim == tim) {
+            s_rr_p = s_rr_n - e->idx;
+            s_rr_dc = psx_cycle_count - e->cnt;
+            break;
+        }
+    }
+    s_rr_n++;
+}
+/* RR_SKIP_DIAG=1: why detected loops were not skipped (stderr, every 2^20). */
+static int s_rr_diag = -1;
+static uint64_t s_rr_ref[8];
+static void rr_refuse(int why) {
+    if (s_rr_diag < 0) s_rr_diag = getenv("RR_SKIP_DIAG") != NULL;
+    if (!s_rr_diag) return;
+    s_rr_ref[why & 7]++;
+    if (((s_rr_ref[0] + s_rr_ref[1] + s_rr_ref[2] + s_rr_ref[3] + s_rr_ref[4] + s_rr_ref[5]) & 0xFFFFFu) == 0u)
+        fprintf(stderr, "rr-skipdiag: gate %llu dma %llu noperiod %llu nocost %llu near %llu short %llu skips %llu\n",
+                (unsigned long long)s_rr_ref[0], (unsigned long long)s_rr_ref[1], (unsigned long long)s_rr_ref[2],
+                (unsigned long long)s_rr_ref[3], (unsigned long long)s_rr_ref[4], (unsigned long long)s_rr_ref[5],
+                (unsigned long long)g_idle_skip_count);
+}
+'''
+EXACT_SKIP_C = r'''    if (s_idle_streak < IDLE_STREAK_MIN) return;
+    /* RR EXACT_SKIP (7 Dec 2026). The stock skip landed on the first loop-head
+     * boundary at or after the next device event, rounded up to whole cycles,
+     * and measured that event from the devices' last sync point. That matched
+     * real execution only for a one-branch loop whose pass costs whole cycles
+     * with devices in sync: in a multi-branch loop the real run takes the IRQ at
+     * the first branch after the event; fast timing (one cycle per
+     * g_rr_fast_div instructions) keeps part of a pass's cost in g_rr_fast_raw;
+     * the stock model's pipeline state can differ from pass to pass; and lazily
+     * synced devices put the event nearer than it looked. Attract-mode runs,
+     * skip on vs off, parted at frame 230. Now:
+     *  - the skip ends strictly before the event, measured from the clock, and
+     *    real passes meet it;
+     *  - it skips whole periods of the loop-head timing state (rr_seen_note):
+     *    the pass is a fixed point and the flush and stall rules read nothing
+     *    else, so a state seen p passes ago recurs every p passes, and p passes
+     *    cost exactly the cycles counted across them;
+     *  - every VBlank is a barrier too, masked or not;
+     *  - no skip while an async DMA writes main RAM (dma_fast.py), while the
+     *    guest cycle scale carries a fraction, or with charges unpublished
+     *    outside g_rr_fast_raw (batch, local sink).
+     * See PROGRESS-0.15-lowend.md for the skip-on vs skip-off checks. */
+    extern uint32_t g_psx_gcs_recip_q16;
+    extern int rr_dma_ram_writes_pending(void);
+    if (g_psx_gcs_recip_q16 != 65536u || g_psx_cyc_batch != 0u) { rr_refuse(0); return; }
+    if (rr_dma_ram_writes_pending()) { rr_refuse(1); return; }
+    if (s_rr_p == 0u) { rr_refuse(2); return; }          /* timing state not periodic yet */
+    const uint32_t rr_p = s_rr_p;
+    const uint64_t rr_dc = s_rr_dc;
+    if (rr_dc == 0u) { rr_refuse(3); return; }
+    const uint64_t rr_lag = psx_cycle_count - s_devices_synced_cycle;
+    /* Every VBlank bounds the skip, masked or not: its host side switches the
+     * fast-timing mode (g_rr_fast_mul, fast on/off) and runs the present path
+     * and mod hooks, so the pass cost after it can differ (attract run frame
+     * 344: a masked VBlank inside a skip, IRQ 5 cycles early at 345). */
+    uint32_t dist = devices_cycles_to_next_idle_event();
+    { const uint32_t rr_vb = interrupts_cycles_to_vblank(); if (rr_vb != 0u && rr_vb < dist) dist = rr_vb; }
+    if ((uint64_t)dist <= rr_lag + 1u) { rr_refuse(4); return; }
+    uint64_t periods = ((uint64_t)dist - rr_lag - 1u) / rr_dc;     /* end before the event */
+    if (periods > IDLE_SKIP_MAX_CYCLES / rr_dc) periods = IDLE_SKIP_MAX_CYCLES / rr_dc;
+    if (s_idle_progress_reg > 0) {
+        uint32_t value = cpu->gpr[s_idle_progress_reg];
+        uint64_t max_k = value > 1u ? value - 1u : 0u;     /* the real exit still runs */
+        if (periods > max_k / rr_p) periods = max_k / rr_p;
+    }
+    if (periods == 0u) { rr_refuse(5); return; }
+    const uint64_t skip = periods * rr_dc;
+    const uint32_t k = (uint32_t)(periods * rr_p);
+    if (s_idle_progress_reg > 0)
+        cpu->gpr[s_idle_progress_reg] -= k;
+
+    g_idle_skip_count++;
+    g_idle_skip_cycles += skip;
+    g_idle_skip_last_pc = check_pc;
+    g_idle_skip_last_quantum = (uint32_t)(rr_dc / rr_p);
+    psx_advance_cycles((uint32_t)skip);   /* replays device events exactly */
+
+'''
+
 
 def extend_main(src):
     """main.cpp recipe: host pacing follows g_rr_vblank_div (120 FPS races).
@@ -572,10 +747,21 @@ def extend_main(src):
     # the window bridge, and WSLg reopens it while the process lives. Every exit path runs
     # shutdown_runtime (memory cards are flushed first, within it): from there the process is ended
     # after 8 s whatever the teardown still waits on.
+    # Speed-profile training builds (clang -fprofile-generate defines __LLVM_INSTR_PROFILE_GENERATE;
+    # nothing changes in any other build) write their profile at the start of shutdown, before the
+    # 8 s watchdog starts: written at exit, a 28 MB profile plus the teardown outran it and was cut
+    # off empty (6 Dec 2026). __llvm_profile_dump also stops the exit-time writer writing it again.
     src = _sub(src,
         "static void shutdown_runtime(void) {\n"
         "    psx_local_mouse_clear();\n",
+        "#if defined(__LLVM_INSTR_PROFILE_GENERATE)\n"
+        "extern \"C\" int __llvm_profile_dump(void);   /* compiler-rt profile runtime */\n"
+        "#endif\n"
         "static void shutdown_runtime(void) {\n"
+        "#if defined(__LLVM_INSTR_PROFILE_GENERATE)\n"
+        "    { static bool rr_profile_dumped = false;   /* race_timing.py: training builds only */\n"
+        "      if (!rr_profile_dumped) { rr_profile_dumped = true; (void)__llvm_profile_dump(); } }\n"
+        "#endif\n"
         "    { static std::atomic<bool> rr_exit_armed{false};   /* race_timing.py: exit can't hang */\n"
         "      if (!rr_exit_armed.exchange(true))\n"
         "          std::thread([] { std::this_thread::sleep_for(std::chrono::seconds(8));\n"

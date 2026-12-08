@@ -52,6 +52,30 @@ def extend(src):
         "void psx_check_interrupts_at(CPUState* cpu, uint32_t resume_pc) {\n"
         "    rr_fast_sync_store_hooks(cpu);\n"
         "    uint32_t prev = s_compiled_interrupt_resume_pc;\n")
+    # EXACT_SKIP (7 Dec 2026): with idle skip on, the no-IRQ fast path also
+    # stamped s_last_interrupt_check_pc/cycle, which lets
+    # psx_check_interrupts_dispatch_entry drop a function-entry check that a
+    # skip-off run makes, so guest timing differed even where nothing was
+    # skipped (a timer poll through a call, attract run frame 330). The idle
+    # detector does not read the stamps: drop them, and skip on differs from
+    # skip off only where a skip happens (race_timing.py EXACT_SKIP).
+    src = _sub(src,
+        "            s_last_interrupt_check_pc = check_pc;\n"
+        "            s_last_interrupt_check_cycle = psx_get_cycle_count();\n"
+        "            psx_idle_note_check(cpu, check_pc);\n",
+        "            psx_idle_note_check(cpu, check_pc);   /* RR: no check stamps (interrupt_edges.py EXACT_SKIP) */\n")
+    # Direct calls (direct_calls.py, 7 Dec 2026): a ReturnFromException longjmp unwinds past the
+    # trampoline's stop-address restore (bios_dispatch_fast.py) and past direct calls in
+    # progress, as it does past the dispatch depth: save both with it.
+    src = _sub(src,
+        "    int saved_dispatch_depth = g_psx_dispatch_depth;\n",
+        "    int saved_dispatch_depth = g_psx_dispatch_depth;\n"
+        "    extern uint32_t g_rr_tramp_stop, g_rr_dc_depth;   /* RR: interrupt_edges.py */\n"
+        "    const uint32_t rr_saved_stop = g_rr_tramp_stop, rr_saved_dc_depth = g_rr_dc_depth;\n")
+    src = _sub(src,
+        "    g_psx_dispatch_depth = saved_dispatch_depth;\n",
+        "    g_psx_dispatch_depth = saved_dispatch_depth;\n"
+        "    g_rr_tramp_stop = rr_saved_stop; g_rr_dc_depth = rr_saved_dc_depth;   /* RR: interrupt_edges.py */\n")
     return src
 
 if __name__ == '__main__':

@@ -421,6 +421,7 @@ void page(){
 }
 namespace rrpc {
 bool rider_menu_drawing(){return open&&page_kind==2&&paused();}
+bool rider_menu_is_open(){return open;}   // the PC page reads the keys itself (menu keys, controls_screen.cpp)
 bool race_pause_menu(){return paused()&&!open;}   // the game's own pause menu, the PC page closed (photo mode, showroom.cpp)
 // The showroom: the game's own root menu tables back before it presses
 // through them, and User settings again (Rider look lit) when it is done.

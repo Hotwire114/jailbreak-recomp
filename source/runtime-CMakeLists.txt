@@ -53,7 +53,10 @@ foreach(_unit dirty_ram_interp spu gpu_gl_renderer gpu psx_cycles interrupts mem
   list(FILTER _sources EXCLUDE REGEX "[/\\]${_unit}[.]c$")
 endforeach()
 list(FILTER _sources EXCLUDE REGEX "[/\\]duckstation_texture_pack[.]cpp$")
+list(FILTER _sources EXCLUDE REGEX "[/\\]pgxp[.]cpp$")
 list(FILTER _sources EXCLUDE REGEX "[/\\]debug_server[.]c$")
+# OpenBIOS_dispatch.c: exact filter in front of the BIOS-table search (bios_dispatch_fast.py).
+list(FILTER _sources EXCLUDE REGEX "[/\\]OpenBIOS_dispatch[.]c$")
 # main.cpp: host pacing follows the 120 FPS race VBlank (race_timing.py extend_main,
 # race_pacing.cpp below). Removed here, before the recipes add their outputs.
 list(FILTER _sources EXCLUDE REGEX "[/\\]main[.]cpp$")
@@ -85,9 +88,16 @@ rr_recipe(texture_pack_speed.py duckstation_texture_pack.cpp texture_pack_speed.
 # debug_server.c: no localhost debug port when RR_PUBLIC_RELEASE is defined (the release build).
 rr_recipe(debug_server_release.py debug_server.c debug_server_release.c)
 rr_recipe(dma_fast.py dma.c dma_fast.c)
+# pgxp.cpp: Precise-vertices shadows without the unused projection record or the
+# always-on debug trace rings (pgxp_fast.py, PROGRESS-0.15-lowend.md).
+rr_recipe(pgxp_fast.py pgxp.cpp pgxp_fast.cpp)
 # cdrom.c: no "due now" deadline for an already-raised CD interrupt (cdrom_fast.py).
 rr_recipe(cdrom_fast.py cdrom.c cdrom_fast.c)
+# recomp_audio_drc.h (included by main.cpp only): up to 2% music stretch when the buffer runs low (audio_drc.py).
+rr_recipe(audio_drc.py recomp_audio_drc.h recomp_audio_drc.h)
 rr_recipe(render_fast.py render_thread.c render_fast.c)
+# Trampoline: skip BIOS-table searches that must miss (bios_dispatch_fast.py, PROGRESS-0.15-lowend.md).
+rr_recipe(bios_dispatch_fast.py ../../generated/OpenBIOS_dispatch.c OpenBIOS_dispatch_fast.c)
 # memory.c (fast race stores) in release mode: debugger-only per-store trace
 # rings off, main-RAM load fast paths on. No struct layout depends on
 # PSX_NO_DEBUG_TOOLS.
@@ -98,7 +108,12 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/memory_release.c"
   "#define PSX_NO_DEBUG_TOOLS 1\n#include \"${CMAKE_CURRENT_BINARY_DIR}/memory_fast.c\"\n")
 target_sources(rr-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/memory_release.c")
 
-target_sources(rr-game PRIVATE "${RR_PRIVATE_ROOT}/stage2/guard/dirty_ram_interp_guarded.c"
+# Direct calls between the game's compiled functions (direct_calls.py, PROGRESS-0.15-lowend.md):
+# their helpers read the interpreter's IRQ-pump, span and trace state, so they go into its copy.
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/direct_calls.py" --interp
+  "${RR_PRIVATE_ROOT}/stage2/guard/dirty_ram_interp_guarded.c" "${CMAKE_CURRENT_BINARY_DIR}/dirty_ram_interp_direct.c"
+  COMMAND_ERROR_IS_FATAL ANY)
+target_sources(rr-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dirty_ram_interp_direct.c"
  native_guard.c native_kernel.c rider_enhancements.cpp rider_menu.cpp pc_services.cpp discord_presence.cpp custom_music.cpp native_ui.cpp taunt_voices.cpp mod_assets.cpp quick_resume.cpp menu_titles.cpp controls_screen.cpp netplay_session.cpp game_editor.cpp hud_editor.cpp gameplay_editor.cpp demo_courses.cpp jailbreak_you.cpp showroom.cpp stall_hunter.cpp solo_modes.cpp route_test.cpp mouse_menus.cpp online_screen.cpp owner_assets.c
  "${RR_PRIVATE_ROOT}/stage2/kernel-native/rr_kernel_code_bios.c"
  "${RR_PRIVATE_ROOT}/stage2/kernel-native/rr_kernel_code_redirect.c"

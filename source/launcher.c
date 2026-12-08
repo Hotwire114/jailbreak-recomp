@@ -150,7 +150,7 @@ static void mod_reload(void){
 #define RR_PAD_ACTIONS 16
 #define RR_KEY_ACTIONS 18
 static const wchar_t *control_names[]={L"Accelerate",L"Brake",L"Steer left",L"Steer right",L"Primary attack",L"Alternate attack",L"Kick",L"Pause",L"Change camera",
-    L"Up (nitro, menus)",L"Down (menus)",L"Look back",L"Cycle weapon",L"Taunt",L"L3",L"R3",L"PC menu",L"Import music (Jukebox)"};
+    L"Up (menus)",L"Down (nitro, menus)",L"Look back",L"Cycle weapon",L"Taunt",L"L3",L"R3",L"PC menu",L"Import music (Jukebox)"};
 static const char *control_buttons[]={"cross","square","left","right","r1","l1","r2","start","select","up","down","circle","triangle","l2","l3","r3"};
 static wchar_t controls[RR_KEY_ACTIONS][40]={L"X",L"Z",L"Left",L"Right",L"W",L"Q",L"R",L"Return",L"Right Shift",L"Up",L"Down",L"S",L"A",L"E",L"T",L"Y",L"F6",L"F7"};
 static __attribute__((unused)) int key_bound(const wchar_t *name){   /* public release: config.ini */for(int i=0;i<RR_KEY_ACTIONS;i++)if(controls[i][0]&&!_wcsicmp(controls[i],name))return 1;return 0;}

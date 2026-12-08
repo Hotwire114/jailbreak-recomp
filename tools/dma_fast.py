@@ -81,6 +81,17 @@ def worker(src):
                "    if (g_rr_fast_lean) { rr_gw_queueing = rr_gw_begin(); steps = rr_hold_fast_walk(); rr_gw_queueing = 0; }\n")
     return src
 
+# EXACT_SKIP (7 Dec 2026): race_timing.py's idle skip must not cross an async
+# DMA that is still writing main RAM (MDEC out, CD-ROM): a poll loop could read
+# the words as they land. The skip asks here before it advances the clock.
+DMA_RAM_PENDING = r'''
+/* RR (dma_fast.py EXACT_SKIP): an async DMA is still writing main RAM. */
+int rr_dma_ram_writes_pending(void) {
+    return (mdec_async[1].active && mdec_async[1].remaining_words != 0u) ||
+           (cdrom_async.active && cdrom_async.remaining_words != 0u);
+}
+'''
+
 def extend(src):
     src = _sub(src, "static void hold_cpu_for_gpu_linked_list(void) {\n", FAST_HOLD + "static void hold_cpu_for_gpu_linked_list(void) {\n")
     src = _sub(src,
@@ -92,7 +103,7 @@ def extend(src):
         "    else\n"
         "    while (gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) &&\n"
         "           channel_enabled(2)) {\n")
-    return worker(src)
+    return worker(src) + DMA_RAM_PENDING
 
 if __name__ == '__main__':
     import sys

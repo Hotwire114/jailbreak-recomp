@@ -12,7 +12,9 @@ directly to main RAM or the scratchpad and keep every hook that guards code:
                            switch),
 * overlay_watch_note_write - overlay code pages (variant generations,
                            self-modification of a running entry),
-* g_guest_store_count    - the idle-loop detector's "no stores" evidence.
+* g_guest_store_count    - every guest store (edge fast path, statistics),
+* g_rr_store_changes     - guest stores that changed memory: the idle-loop
+                           detector's "no stores" evidence (STORE_CHANGES).
 
 The kernel window (< 0x10000, dirty-page tracking and boot-scratch special
 cases), the D44 probe word, mirrors outside live RAM, IsC (cache isolation),
@@ -65,18 +67,21 @@ void rr_fast_write_word(uint32_t addr, uint32_t val) {
     if (!p) { psx_write_word(addr, val); return; }
     if ((addr & 0x1FFFFFFFu) == RR_BG_STATE_PHYS) rr_fast_note_bg(val);
     rr_fast_note_ram(p, val, 4u);
+    if (memcmp(p, &val, 4) != 0) g_rr_store_changes++;
     memcpy(p, &val, 4);
 }
 void rr_fast_write_half(uint32_t addr, uint16_t val) {
     uint8_t *p = rr_fast_store_target(addr, 2u);
     if (!p) { psx_write_half(addr, val); return; }
     rr_fast_note_ram(p, val, 2u);
+    if (memcmp(p, &val, 2) != 0) g_rr_store_changes++;
     memcpy(p, &val, 2);
 }
 void rr_fast_write_byte(uint32_t addr, uint8_t val) {
     uint8_t *p = rr_fast_store_target(addr, 1u);
     if (!p) { psx_write_byte(addr, val); return; }
     rr_fast_note_ram(p, val, 1u);
+    if (*p != val) g_rr_store_changes++;
     *p = val;
 }
 '''
@@ -105,13 +110,61 @@ BG_NEW = (BG_DECL + BG_OLD +
           "    if ((addr & 0x1FFFFFFFu) == RR_BG_STATE_PHYS && g_dma_exec_depth == 0 && g_host_store_depth == 0)\n"
           "        rr_fast_note_bg(val);\n")
 
+# text_guard_note_write compares every store inside the game EXE image with the
+# reference copy of the EXE (an extra load, usually a cache miss) only to set the
+# page's "modified" bit. That bit is sticky: it is set only here and by the
+# restore resync, and cleared only by register/reset/restore. Once it is set the
+# compare cannot change anything, so return first. Exact; the game writes its
+# data pages (inside the EXE image) all the time (6 Dec 2026, line-table profile:
+# the compare was about 1% of the emulation thread).
+TEXT_GUARD_OLD = ("static inline void text_guard_note_write(uint32_t phys, uint32_t val, int size) {\n"
+                  "    if (!text_ref_image) return;\n"
+                  "    if (phys < text_ref_lo || phys + (uint32_t)size > text_ref_hi) return;\n")
+TEXT_GUARD_NEW = (TEXT_GUARD_OLD +
+                  "    { uint32_t rr_pg = phys >> DIRTY_RAM_PAGE_SHIFT;   /* RR: sticky bit already set */\n"
+                  "      if (text_modified_bitmap[rr_pg >> 5] & (1u << (rr_pg & 31u))) return; }\n")
+
+# The idle-loop detector (race_timing.c psx_idle_note_check) skips a polling
+# loop only if the loop leaves memory unchanged. It used to require zero
+# stores, so a wait loop that stores the same value every pass never
+# qualified: Road Rash's GPU packet allocator (0x80021C98) rewrites its
+# buffer index with the value already there while it waits for a buffer,
+# about 13% of the emulation thread at max settings (6 Dec 2026, line-table
+# profile). g_rr_store_changes counts the stores that change memory: the lean
+# stores compare the bytes, and every store through the full path counts
+# (MMIO, DMA, cache-isolated, host and lockstep stores included), so the
+# evidence only gets weaker for same-value RAM stores. A same-value RAM store
+# leaves RAM, the code-page bits (text guard: set on the first such store;
+# dirty pages: sticky) and the Precise-vertices shadow (same register
+# shadow each pass) as they were, so a pass that only makes such stores is
+# a fixed point like a pass with no stores.
+STORE_COUNT_OLD = 'uint64_t g_guest_store_count = 0;\n'
+STORE_COUNT_NEW = ('uint64_t g_guest_store_count = 0;\n'
+                   'uint64_t g_rr_store_changes = 0;   /* RR: stores that changed memory (memory_fast.py) */\n')
+STORE_RAW = [f'static void psx_write_{w}_raw(uint32_t addr, {t} val) {{\n    g_guest_store_count++;\n'
+             for w, t in (('word', 'uint32_t'), ('half', 'uint16_t'), ('byte', 'uint8_t'))]
+
 def extend(src):
+    if src.count(TEXT_GUARD_OLD) != 1:
+        raise RuntimeError(f'memory_fast: expected one text_guard_note_write head, found {src.count(TEXT_GUARD_OLD)}')
+    if src.count('text_modified_bitmap[page >> 5] |= (1u << (page & 31u));') != 1:
+        raise RuntimeError('memory_fast: text_modified_bitmap is set somewhere new; review TEXT_GUARD')
+    src = src.replace(TEXT_GUARD_OLD, TEXT_GUARD_NEW)
     if src.count(IMASK_OLD) != 1:
         raise RuntimeError(f'memory_fast: expected one I_MASK write, found {src.count(IMASK_OLD)}')
     src = src.replace(IMASK_OLD, IMASK_NEW)
     if src.count(BG_OLD) != 1:
         raise RuntimeError(f'memory_fast: expected one psx_write_word head, found {src.count(BG_OLD)}')
     src = src.replace(BG_OLD, BG_NEW)
+    if src.count(STORE_COUNT_OLD) != 1:
+        raise RuntimeError(f'memory_fast: expected one g_guest_store_count definition, found {src.count(STORE_COUNT_OLD)}')
+    src = src.replace(STORE_COUNT_OLD, STORE_COUNT_NEW)
+    for head in STORE_RAW:
+        if src.count(head) != 1:
+            raise RuntimeError(f'memory_fast: expected one {head.splitlines()[0]!r}, found {src.count(head)}')
+        src = src.replace(head, head + '    g_rr_store_changes++;   /* RR: full-path stores count as changes */\n')
+    if src.count('g_guest_store_count++;') != 3:
+        raise RuntimeError('memory_fast: guest stores are counted somewhere new; review STORE_RAW')
     for needle in ('static uint8_t scratchpad[SCRATCHPAD_SIZE];', 'static uint8_t ram[RAM_SIZE];',
                    '#define D44_PHYS 0x00079D44u', 'static inline void text_guard_note_write(',
                    'static inline void overlay_watch_note_write(', 'static inline int cpu_store_isolated(void)',
