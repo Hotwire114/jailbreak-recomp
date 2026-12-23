@@ -13,6 +13,9 @@
  *    SDL_GetTicks (pc_ms), and the PC layer's periodic game-state writes (rider
  *    look, level of detail, draw distance, first-frame settings) run from the
  *    emulated VBlank (net_guest_tick) instead of the host's event poll.
+ *  - Road Rash 3D riders (rr3d_race.h) come from each player's own optional
+ *    disc and go into guest memory, so they are shown only when every PC in the
+ *    game has the same ones; otherwise every PC shows the original rider.
  *  - Off online: the PC menu and its pad and menu-table writes (rider_menu.cpp),
  *    mods (mod_assets.cpp), cheats (cheats_runtime.h), button-name prompts
  *    (controls_screen.cpp), the intro-movie skip, live changes of aspect, frame
@@ -36,6 +39,7 @@
 #include <string>
 extern "C" uint8_t*memory_get_ram_ptr(void);
 extern "C" int psx_netplay_active(void);
+extern "C" const char*rr3d_own_signature(void);   // rr3d_race.h
 #ifndef RR_BUILD_FINGERPRINT
 #define RR_BUILD_FINGERPRINT "unfingerprinted"
 #endif
@@ -63,16 +67,21 @@ void read_session(){
         s.rename=GetPrivateProfileIntW(sec,L"rename",0,path)!=0;
         s.voice=GetPrivateProfileIntW(sec,L"voice",0,path);if(s.voice<0||s.voice>27)s.voice=0;
         s.paint=clamp_look(0,GetPrivateProfileIntW(sec,L"paint",0,path));s.tag=clamp_look(1,GetPrivateProfileIntW(sec,L"tag",0,path));s.outfit=clamp_look(2,GetPrivateProfileIntW(sec,L"outfit",0,path));s.colour=clamp_look(3,GetPrivateProfileIntW(sec,L"colour",0,path));
+        static const wchar_t*const parts[]={L"jacket",L"trousers",L"gloves",L"boots",L"helmet",L"skin",L"jacketpat",L"trouserspat",L"helmetpat"};   // launcher.c net_parts
+        static_assert(sizeof parts/sizeof*parts==RR_LOOK_OUTFIT_COLOURS&&sizeof s.part/sizeof*s.part==RR_LOOK_OUTFIT_COLOURS);
+        for(int k=0;k<RR_LOOK_OUTFIT_COLOURS;k++){const int v=GetPrivateProfileIntW(sec,parts[k],0,path);s.part[k]=rr_look_valid(RR_LOOK_JACKET+k,v)?v:0;}
         for(int r=0;r<3;r++){wchar_t key[12];std::swprintf(key,12,L"bike_r%d",r);wchar_t v[12];GetPrivateProfileStringW(sec,key,L"",v,12,path);s.bike[r]=v[0]?_wtoi(v):-1;}}
     auto host=[&](const wchar_t*key,int lo,int hi){int v=GetPrivateProfileIntW(L"host",key,-1,path);return v>=lo&&v<=hi?v:-1;};
     session.race=std::max(0,host(L"race",1,18));session.seed=GetPrivateProfileIntW(L"host",L"seed",1,path);
     session.motion=host(L"native_60fps",0,2);if(session.motion==2)session.motion=1;   // 120 FPS: see the header
     session.aspect=host(L"aspect",0,2);session.lod_percent=host(L"lod_percent",100,10000);session.draw=host(L"draw_distance",0,15);
     session.fast_loading=host(L"fast_loading",0,1);session.larger_text=host(L"larger_text",0,1);
-    std::fprintf(stderr,"rr netplay: session P1 \"%s\" voice %d look %d/%d/%d, P2 \"%s\" voice %d look %d/%d/%d; host frame rate %d aspect %d lod %d%% draw %d fast loading %d larger text %d\n",
+    session.rr3d=host(L"rr3d",0,1)==1;
+    std::fprintf(stderr,"rr netplay: session P1 \"%s\" voice %d look %d/%d/%d, P2 \"%s\" voice %d look %d/%d/%d; host frame rate %d aspect %d lod %d%% draw %d fast loading %d larger text %d; Road Rash 3D riders %s\n",
         session.seat[0].rename?session.seat[0].name:"-",session.seat[0].voice,session.seat[0].paint,session.seat[0].tag,session.seat[0].outfit,
         session.seat[1].rename?session.seat[1].name:"-",session.seat[1].voice,session.seat[1].paint,session.seat[1].tag,session.seat[1].outfit,
-        session.motion,session.aspect,session.lod_percent,session.draw,session.fast_loading,session.larger_text);
+        session.motion,session.aspect,session.lod_percent,session.draw,session.fast_loading,session.larger_text,
+        session.rr3d?"on (every PC has them)":rr_rr3d_index(session.seat[0].outfit)>=0||rr_rr3d_index(session.seat[1].outfit)>=0?"off (not on every PC): original riders":"not used");
 }
 bool sha256_hex(const std::string&in,char out[65]){
     BCRYPT_ALG_HANDLE alg=nullptr;BCRYPT_HASH_HANDLE h=nullptr;UCHAR d[32];bool ok=false;
@@ -89,6 +98,7 @@ namespace rrpc {
 // framework refuses PSX_NETPLAY=1 in a build without its netplay libraries).
 bool netplay(){static int env=-1;if(env<0){const char*e=std::getenv("PSX_NETPLAY"),*t=std::getenv("RR_NETPLAY_TEST");env=(e&&e[0]&&e[0]!='0')||(t&&t[0]=='1');}return env||psx_netplay_active();}
 const NetSession* net_session(){if(!session_read)read_session();return session_ptr;}
+bool net_rr3d(){if(!netplay())return true;const auto*s=net_session();return s&&s->rr3d;}
 uint32_t guest_vblanks(){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(VBLANKS&0x1fffff),4);return v;}
 uint64_t pc_ms(){return netplay()?(uint64_t)guest_vblanks()*50/3:GetTickCount64();}
 int races_done;   // results screens seen this session (race_results_tick)
@@ -172,6 +182,8 @@ extern "C" void rr_netplay_fold_fingerprint(char*fp){
         "RR_DRAW_SCALE","RR_DISC_SPEED","RR_LOAD_ACCEL","RR_TEXT_FONT","RR_VOICE_TEST_KIND","RR_CLEAR_TEXT"};
     std::string in=std::string(fp)+"|"+RR_BUILD_FINGERPRINT+"|"+settings;
     for(const char*name:env)if(const char*v=std::getenv(name)){in+="|";in+=name;in+="=";in+=v;}
+    // This PC's own riders, when the session shows them: a PC whose disc has gone since never starts out of step.
+    if(s&&s->rr3d){in+="|rr3d=";in+=rr3d_own_signature();}
     char out[65];if(!sha256_hex(in,out))return;   // the framework's own fingerprint stays
     std::memcpy(fp,out,65);
     std::fprintf(stderr,"rr netplay: content fingerprint %s (build %s; %s)\n",fp,RR_BUILD_FINGERPRINT,settings);

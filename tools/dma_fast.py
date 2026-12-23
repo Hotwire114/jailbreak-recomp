@@ -7,7 +7,7 @@ the next word. A race frame's list is thousands of words, a 16-rider pile-up ten
 thousands: this loop was ~9% of a 16-rider race frame, almost all of it device catch-up.
 
 While race fast timing runs with its lean paths (g_rr_fast_lean, race_timing.py), the hold
-walks the list in budgeted passes instead, then charges the guest time those steps would have
+walks the list in budgeted passes instead, then charges an eighth of the guest time those steps would have
 taken (the walk's own per-word and per-node costs, accumulated by the same
 dma_gpu_ll_cycles_to_event steps) and catches the devices up once. The CPU is held for the
 whole walk either way, so no guest instruction can observe the difference; device events that
@@ -46,7 +46,12 @@ static uint32_t rr_hold_fast_walk(void) {
         if (gpu_linked_list.active && gpu_linked_list.total_words == moved &&
             dma_gpu_ll_cycles_to_event(&gpu_linked_list) == c) break;   /* no progress */
     }
+    { extern void rr_gw_flush(void); rr_gw_flush(); }   /* the worker has the whole list before time moves on */
     g_rr_walk_ticks += SDL_GetPerformanceCounter() - rr_t0;
+    /* Offline the PS1's bus speed is lifted as its CPU's is (g_rr_fast_div; 21 Dec 2026). Online keeps it: every PC
+     * must run the same frame, whichever version it has. */
+    {   extern int psx_netplay_active(void); extern uint32_t g_rr_fast_div;
+        if (!psx_netplay_active() && g_rr_fast_div > 1u) charge = (charge + g_rr_fast_div - 1u) / g_rr_fast_div; }
     while (charge) {   /* the guest time the walk took, then one device catch-up */
         const uint32_t n = charge > 0x40000000u ? 0x40000000u : (uint32_t)charge;
         psx_advance_cycles(n);
@@ -74,7 +79,13 @@ def worker(src):
     src = _sub(src, "    gpu_ws_validate_linked_list_node(addr, num_words);\n    gpu_set_gp0_linked_list_node(addr, num_words);\n    return 1;\n",
                "    if (rr_gw_queueing) { rr_gw_push(RR_GW_NODE, addr, num_words); return 1; }\n    gpu_ws_validate_linked_list_node(addr, num_words);\n    gpu_set_gp0_linked_list_node(addr, num_words);\n    return 1;\n")
     src = _sub(src, "    (void)opaque;\n    gpu_set_gp0_source(address);\n    gpu_write_gp0(word);\n",
-               "    (void)opaque;\n    if (rr_gw_queueing) { rr_gw_push(RR_GW_WORD, address, word); return; }\n    gpu_set_gp0_source(address);\n    gpu_write_gp0(word);\n")
+               "    (void)opaque;\n    if (rr_gw_queueing) { rr_gw_push(RR_GW_WORD, address, word); return; }\n    { extern void rr_gp0_feed(uint32_t, uint32_t); rr_gp0_feed(address, word); }   /* gpu_geometry.py */\n")
+    # The list lies in plain RAM: read it there (what psx_read_word does, without its checks).
+    src = _sub(src, "    (void)opaque;\n    return psx_read_word(address);\n",
+               "    (void)opaque;\n"
+               "    {   extern uint8_t *g_psx_ram; extern uint32_t g_psx_ram_mask; extern int g_ls_mode; extern volatile int g_ds_recording;\n"
+               "        if (address <= g_psx_ram_mask - 3u && g_ls_mode == 0 && !g_ds_recording) { uint32_t v; memcpy(&v, g_psx_ram + address, 4); return v; } }\n"
+               "    return psx_read_word(address);\n")
     src = _sub(src, "    gpu_ws_end_linked_list();\n    complete_transfer(2);\n",
                "    if (rr_gw_queueing) rr_gw_push(RR_GW_END, 0, 0); else gpu_ws_end_linked_list();\n    complete_transfer(2);\n")
     src = _sub(src, "    if (g_rr_fast_lean) steps = rr_hold_fast_walk();\n",

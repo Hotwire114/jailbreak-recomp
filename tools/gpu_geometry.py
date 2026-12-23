@@ -215,6 +215,7 @@ extern int rr_hud_edit_get(int g, double *dx, double *dy, double *s);
 extern int rr_hud_edit_paused(void);
 extern int rr_ui_in_race(void);
 extern int rr_showroom_hud_off(void);    /* showroom.cpp: the Rider look showroom draws no HUD at all */
+extern int rr_showroom_hud_keep(uint32_t addr);   /* showroom.cpp: but for the game's own health and bike bars */
 enum { RR_HE_SPEED, RR_HE_POS, RR_HE_MAP, RR_HE_YOU, RR_HE_THEM, RR_HE_CENTRE, RR_HE_N };
 static int rr_he_on;                     /* the race overlay list is being drawn, edits exist */
 static uint32_t rr_he_serial;            /* bumps per overlay list */
@@ -316,6 +317,7 @@ static void rr_he_apply(int g, const double *dxys, double ax, double ay, double 
 /* Edits the n final points (VRAM coordinates) of the packet being drawn. */
 static int rr_he_points(double *x, double *y, int n) {
     if (!rr_he_on) return 0;
+    if (rr_showroom_hud_off() && rr_showroom_hud_keep(gp0_cmd_source_addr)) return 0;
     if (rr_showroom_hud_off()) {   /* every piece of the race's 2D overlay, off screen */
         for (int i = 0; i < n; i++) { x[i] = -4000.0; y[i] = -4000.0; }
         return 1;
@@ -659,6 +661,21 @@ static const RrTextRow *rr_text_row_find(const int32_t vx[4], const int32_t vy[4
     }
     return best;
 }
+/* A menu list over the picture panel (native_ui.cpp rr_ui_list_at): its dark panel and its
+ * rows are drawn from the list's own corner, 256 wide. All of it narrows about the middle. */
+extern int rr_ui_list_at(int, int);
+static int32_t draw_offset_x, draw_offset_y;   /* defined below */
+static int rr_list_quad(int32_t vx[4], const int32_t vy[4], int text) {
+    if (rr_ui_in_race() || !ws_active() || !rr_ui_list_at(draw_offset_x, draw_offset_y)) return 0;
+    if (text) rr_hx_begin(0);
+    for (int i = 0; i < 4; i++) {
+        const double ex = 128.0 + (double)(vx[i] - 128) * ws_xnum / ws_xden;
+        if (text) rr_hx_add(vx[i], vy[i], ex, vy[i]);
+        vx[i] = (int32_t)floor(ex + 0.5);
+    }
+    psx_mod_counter_add("rr.ui.list_quads", 1);
+    return 1;
+}
 static int rr_text_quad(int32_t vx[4], const int32_t vy[4]) {
     const RrTextTag *t = rr_text_lookup();
     double row_anchor = 0.0; int from_row = 0;
@@ -684,6 +701,7 @@ static int rr_text_quad(int32_t vx[4], const int32_t vy[4]) {
                     rr_text_why, from_row, gp0_cmd_buf[0]);
         }
     }
+    if (rr_list_quad(vx, vy, 1)) return 1;
     if (!from_row && (!t || !t->own || rr_ui_in_race() || !ws_active())) return 0;
     const double anchor = from_row ? row_anchor : t->anchor;
     rr_hx_begin(0);
@@ -855,6 +873,10 @@ def text_tags(source):
         '    ws_auto_ui_transform_quad(vx, vy);\n    ws_nw_backdrop_stretch_quad(vx, vy);',
         '    if (!rr_text_quad(vx, vy)) ws_auto_ui_transform_quad(vx, vy);\n'
         '    ws_nw_backdrop_stretch_quad(vx, vy);', what='Textured quad transform')
+    source = _sub(source,
+        '    if (!radial_mask && !screen_mask) ws_auto_ui_transform_quad(vx, vy);\n',
+        '    if (!radial_mask && !screen_mask && !rr_list_quad(vx, vy, 0)) ws_auto_ui_transform_quad(vx, vy);\n',
+        what='Flat quad transform')
     return source
 
 
@@ -876,6 +898,42 @@ void psx_mod_counter_add(const char* name, uint32_t delta);
 typedef struct { uint32_t w[9]; } RrSkyStrip;
 static RrSkyStrip rr_sky_l, rr_sky_l2, rr_sky_r, rr_sky_r2;
 static int rr_sky_n;
+/* New skies (native_ui.cpp rr_sky_hd_draw): the page and CLUT of the chain's panorama and a key of
+ * its words (the CLUT and every sixth texel row), read once per chain from the CPU's VRAM. For a
+ * new key, also the panorama's 16 colours and how many texels use each (are its colours the
+ * semi-transparent kind?). RR_SKY_SAVE=<folder>: each new panorama's words go to <key>.sky there
+ * (16 CLUT words, then 63 rows of 63), for making the reference pictures the new art is drawn from. */
+volatile uint64_t rr_sky_key;
+volatile int rr_sky_tp = -1, rr_sky_clut = -1, rr_sky_semi;   /* semi: the strips are semi-transparent prims */
+volatile uint16_t rr_sky_colours[16];
+volatile uint32_t rr_sky_counts[16];
+static void rr_sky_name(const uint32_t *b) {
+    const int clut = (int)(b[2] >> 16) & 0x7FFF, tp = (int)(b[4] >> 16) & 0x1FF;
+    const int px = (tp & 15) * 64, py = ((tp >> 4) & 1) * 256 + 192, cx = (clut & 63) * 16, cy = (clut >> 6) & 511;
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < 16; i++) { h ^= vram[cy * 1024 + cx + i]; h *= 1099511628211ull; }
+    for (int r = 0; r < 63; r += 6)
+        for (int c = 0; c < 63; c++) { h ^= vram[(py + r) * 1024 + px + c]; h *= 1099511628211ull; }
+    if (!h) h = 1;
+    if (h != rr_sky_key) {
+        uint32_t n[16] = {0};
+        for (int r = 0; r < 63; r++)
+            for (int c = 0; c < 63; c++) {
+                const uint16_t w = vram[(py + r) * 1024 + px + c];
+                n[w & 15]++; n[(w >> 4) & 15]++; n[(w >> 8) & 15]++; n[w >> 12]++;
+            }
+        for (int i = 0; i < 16; i++) { rr_sky_colours[i] = vram[cy * 1024 + cx + i]; rr_sky_counts[i] = n[i]; }
+        static const char *save; static int asked;
+        if (!asked) { asked = 1; save = getenv("RR_SKY_SAVE"); }
+        if (save && save[0]) {
+            char path[600]; snprintf(path, sizeof path, "%s/%016llx.sky", save, (unsigned long long)h);
+            FILE *f = fopen(path, "wb");
+            if (f) { fwrite(&vram[cy * 1024 + cx], 2, 16, f); for (int r = 0; r < 63; r++) fwrite(&vram[(py + r) * 1024 + px], 2, 63, f); fclose(f); }
+        }
+    }
+    rr_sky_semi = (int)(b[0] >> 25) & 1;
+    rr_sky_tp = tp; rr_sky_clut = clut; rr_sky_key = h;
+}
 static int rr_sky_is_strip(const uint32_t *b) {
     /* Colour 0 raw texture: world quads that happen to use the same texel
      * window carry a colour. */
@@ -982,6 +1040,7 @@ static void rr_sky_note(uint8_t opcode) {
         }
         rr_sky_flush();
         memcpy(rr_sky_l.w, gp0_cmd_buf, sizeof rr_sky_l.w);
+        rr_sky_name(gp0_cmd_buf);
         rr_sky_r = rr_sky_l;
         rr_sky_n = 1;
         return;
@@ -1014,13 +1073,27 @@ def _sub(source, old, new, count=1, what='interface'):
 # first waits for the queue to empty (RR_GW_ENTER), so nothing else ever touches
 # GPU state while the worker runs, and the render-thread ring only changes
 # producer across such a wait. The first entry after a walk is normally the next
-# frame's labels or the VBlank, long after the list is done. Off while Precise
-# vertices is on (the GTE's correction tables are shared), online (capped at 60)
-# and with RR_GW=0.
+# frame's labels or the VBlank, long after the list is done. Each word goes with its
+# exact position (Precise vertices) and rider-depth mark as they are at that moment, so
+# the worker reads none of the game thread's tables. Off online, on phones, on PCs with
+# fewer than four processor threads and with RR_GW=0.
 GW_HEAD = r'''#include <stdatomic.h>
 #include <process.h>
 static _Atomic uint32_t rr_gw_head, rr_gw_tail;
 static _Thread_local int rr_gw_self;
+/* The words the worker is drawing, by address: exact position and depth mark (rr_gw_push). */
+typedef struct { uint32_t key; int32_t x, y; uint16_t z, flags; uint32_t depth; } RrGwVert;
+static RrGwVert rr_gw_vert[4096];
+static const RrGwVert rr_gw_none;
+#define RR_GW_KEY(a) ((a) & 0x7FFFFCu)
+/* pgxp_fast.py: 0 = not the worker; else the word's shadow flags are in *flags (0: nothing tracked). */
+int rr_gw_vertex(uint32_t addr, int32_t *x, int32_t *y, uint16_t *z, uint16_t *flags) {
+    if (!rr_gw_self) return 0;
+    const RrGwVert *v = &rr_gw_vert[addr >> 2 & 4095u];
+    if (v->key != (RR_GW_KEY(addr) | 1u)) v = &rr_gw_none;
+    *x = v->x; *y = v->y; *z = v->z; *flags = v->flags;
+    return 1;
+}
 static uint32_t rr_vr_gpuread, rr_vr_mask, rr_vr_fast;   /* RR_GW_TRACE: VRAM reads (fast: from gpu.c's array) */
 void rr_gw_drain(void);
 #define RR_GW_ENTER() do { if (atomic_load_explicit(&rr_gw_head, memory_order_relaxed) != \
@@ -1039,21 +1112,38 @@ static void rr_gw_sleep1(void) { struct timespec ts = {0, 1000000}; nanosleep(&t
 #define RR_GW_SLEEP() rr_gw_sleep1()
 #define RR_GW_CALL
 #endif
+/* Spin-wait hint: x86 PAUSE (PC builds, unchanged), ARM YIELD (Android phones). */
+#if defined(__aarch64__) || defined(__arm__)
+#define RR_GW_PAUSE() __asm__ __volatile__("yield")
+#else
+#define RR_GW_PAUSE() __builtin_ia32_pause()
+#endif
 extern int g_rr_pgxp_full;
+extern int rr_pgxp_snap(uint32_t addr, uint32_t word, int32_t *x, int32_t *y, uint16_t *z);
 extern void gl_renderer_worker_release(void);   /* gpu_presentation.py */
 extern int rt_held(void);                         /* render_thread.c */
 static uint32_t rr_gw_lists, rr_gw_lists_held;   /* walks given to the worker / kept here (held) */
 enum { RR_GW_WORD, RR_GW_NODE, RR_GW_HEADER, RR_GW_END };
-#define RR_GW_CAP (1u << 20)
-typedef struct { uint32_t kind, a, b; } RrGwOp;
+#define RR_GW_CAP (1u << 18)
+typedef struct { uint32_t kind, a, b; RrGwVert v; } RrGwOp;
 static RrGwOp *rr_gw_q;
+extern void *SDL_CreateSemaphore(uint32_t); extern void SDL_SignalSemaphore(void *); extern void SDL_WaitSemaphore(void *);
+extern int SDL_GetNumLogicalCPUCores(void); extern void SDL_Delay(uint32_t);
+static void *rr_gw_sem; static _Atomic int rr_gw_asleep;
+static uint32_t rr_gw_h;            /* the queue's end as the game thread has it; published in batches */
+void rr_gw_flush(void) {
+    if (atomic_load_explicit(&rr_gw_head, memory_order_relaxed) == rr_gw_h) return;
+    atomic_store_explicit(&rr_gw_head, rr_gw_h, memory_order_seq_cst);
+    if (atomic_load_explicit(&rr_gw_asleep, memory_order_seq_cst) && atomic_exchange(&rr_gw_asleep, 0)) SDL_SignalSemaphore(rr_gw_sem);
+}
 void rr_gw_drain(void) {
+    uint32_t spins = 0;
     while (atomic_load_explicit(&rr_gw_tail, memory_order_acquire) !=
-           atomic_load_explicit(&rr_gw_head, memory_order_relaxed)) __builtin_ia32_pause();
+           atomic_load_explicit(&rr_gw_head, memory_order_relaxed)) { RR_GW_PAUSE(); if (++spins > 60000u) { SDL_Delay(0); spins = 0; } }
 }
 static void rr_gw_exec(const RrGwOp *op) {
     switch (op->kind) {
-    case RR_GW_WORD: gpu_set_gp0_source(op->a); gpu_write_gp0_body(op->b); break;
+    case RR_GW_WORD: rr_gw_vert[op->a >> 2 & 4095u] = op->v; gpu_set_gp0_source(op->a); gpu_write_gp0_body(op->b); break;
     case RR_GW_NODE: gpu_ws_validate_linked_list_node(op->a, op->b); gpu_set_gp0_linked_list_node(op->a, op->b); break;
     case RR_GW_HEADER: gpu_ws_validate_linked_list_header(op->a, op->b); break;
     default: gpu_ws_end_linked_list(); break;
@@ -1067,7 +1157,10 @@ static unsigned RR_GW_CALL rr_gw_main(void *unused) {
         const uint32_t h = atomic_load_explicit(&rr_gw_head, memory_order_acquire);
         uint32_t t = atomic_load_explicit(&rr_gw_tail, memory_order_relaxed);
         if (h == t) {   /* spin between race frames; sleep once races stop */
-            if (++idle < 1500000u) __builtin_ia32_pause(); else RR_GW_SLEEP();
+            if (++idle < 3000u) { RR_GW_PAUSE(); continue; }
+            atomic_store_explicit(&rr_gw_asleep, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&rr_gw_head, memory_order_seq_cst) == t || !atomic_exchange(&rr_gw_asleep, 0)) SDL_WaitSemaphore(rr_gw_sem);
+            idle = 0;
             continue;
         }
         idle = 0;
@@ -1094,17 +1187,19 @@ int rr_gw_begin(void) {
 #else
     static int off = -1;
     if (off < 0) {
-        /* Off unless RR_GW=1. With the GPUREAD fix below a race runs at 184 VBlanks/s
-         * (owner's settings, 120 needed) with or without the worker, so it is kept for
-         * heavier scenes but not used by default (11 Nov 2026). */
+        /* On since 21 Dec 2026: with every rider's full model the lists are three times as long. */
         const char *e = getenv("RR_GW");
+#ifdef __ANDROID__
         off = !(e && e[0] == '1');
-        if (!off) {
-            rr_gw_q = (RrGwOp *)malloc(sizeof(RrGwOp) * RR_GW_CAP);
-            #ifdef _WIN32
-            off = !rr_gw_q || !_beginthreadex(NULL, 0, rr_gw_main, NULL, 0, NULL);
 #else
-            off = !rr_gw_q || !rr_gw_start();
+        off = e ? e[0] != '1' : SDL_GetNumLogicalCPUCores() < 4;
+#endif
+        if (!off) {
+            rr_gw_q = (RrGwOp *)malloc(sizeof(RrGwOp) * RR_GW_CAP); rr_gw_sem = SDL_CreateSemaphore(0);
+            #ifdef _WIN32
+            off = !rr_gw_q || !rr_gw_sem || !_beginthreadex(NULL, 0, rr_gw_main, NULL, 0, NULL);
+#else
+            off = !rr_gw_q || !rr_gw_sem || !rr_gw_start();
 #endif
         }
     }
@@ -1115,7 +1210,8 @@ int rr_gw_begin(void) {
     /* Races only (the state block's first byte is 1): menus also run lean timing. */
     const uint32_t ctx = psx_read_word(0x8005B2F8u);
     if (ctx < 0x80010000u || ctx >= 0x80200000u || (psx_read_word(ctx & ~3u) >> ((ctx & 3u) * 8u) & 0xFFu) != 1u) return 0;
-    if (off || g_rr_pgxp_full) return 0;
+    if (off || (!g_rr_pgxp_full && pgxp_active())) return 0;   /* the simpler correction searches the game thread's tables */
+    rr_gw_drain();   /* the last list's vertices are still in use */
     rr_gw_lists++;
     if (getenv("RR_GW_TRACE") && !(rr_gw_lists & 1023u))
         fprintf(stderr, "rr: graphics worker %u lists, %u kept (context held), VRAM reads: GPUREAD %u (%u from the array), mask check %u\n",
@@ -1124,11 +1220,19 @@ int rr_gw_begin(void) {
 #endif
 }
 void rr_gw_push(uint32_t kind, uint32_t a, uint32_t b) {
-    const uint32_t h = atomic_load_explicit(&rr_gw_head, memory_order_relaxed);
-    while (h - atomic_load_explicit(&rr_gw_tail, memory_order_acquire) >= RR_GW_CAP) __builtin_ia32_pause();
+    const uint32_t h = rr_gw_h;
+    if (!(h & 63u)) {
+        rr_gw_flush();
+        while (h - atomic_load_explicit(&rr_gw_tail, memory_order_acquire) >= RR_GW_CAP - 64u) RR_GW_PAUSE();
+    }
     RrGwOp *op = &rr_gw_q[h & (RR_GW_CAP - 1u)];
     op->kind = kind; op->a = a; op->b = b;
-    atomic_store_explicit(&rr_gw_head, h + 1u, memory_order_release);
+    if (kind == RR_GW_WORD) {
+        op->v.key = RR_GW_KEY(a) | 1u;
+        op->v.flags = (uint16_t)rr_pgxp_snap(a, b, &op->v.x, &op->v.y, &op->v.z);
+        op->v.depth = rr_depth_map[(a & 0x1FFFFFu) >> 2];
+    }
+    rr_gw_h = h + 1u;
 }
 '''
 # Which VRAM pixels the GPU may have changed since their last upload (see gpu_worker:
@@ -1149,6 +1253,13 @@ static void rr_gd_set(int x, int y, int w, int h, uint8_t v) {
 static void rr_gd_add(int x, int y, int w, int h) { rr_gd_set(x, y, w, h, 1); }
 static int rr_gd_drawn(uint32_t x, uint32_t y) { return rr_gd_map[(y & 511u) * 1024u + (x & 1023u)]; }
 extern void rr_probe_frame(void);   /* gpu_presentation.py: the race-frame count of the sun-flare pixel reads */
+'''
+# The adapters' own texture uploads (looks, paints, Road Rash 3D sheets) go through GP0 like the game's. One sent
+# while the game is part way through its own upload was taken as that upload's pixels, and the rest of the game's
+# pixels as drawing commands: "GP0 unimplemented command" and a frozen race start (19 Dec, 1 Big Game start in 14).
+# They ask here first and try again next frame.
+GP0_FREE = r'''
+int rr_gp0_free(void) { RR_GW_ENTER(); return gp0_state == GP0_IDLE; }
 '''
 # Called constantly from the game thread and only read settings: no wait.
 GW_NO_WAIT = {'gpu_ws_display_width', 'gpu_vram_peek_cpu'}
@@ -1192,7 +1303,7 @@ def gpu_worker(source):
                   '                                                : (rr_vr_fast++, vram[(uint32_t)ry * 1024u + rx])) << (i * 16);\n', what='GPUREAD read')
     source = _sub(source, '            if (check_mask_bit && (gr_vram_read((int)wx, (int)wy) & 0x8000)) {\n',
                   '            if (check_mask_bit && (rr_vr_mask++, gr_vram_read((int)wx, (int)wy) & 0x8000)) {\n', what='Mask-bit read')
-    return GW_HEAD + GD_TRACK + source + GW_TAIL
+    return GW_HEAD + GD_TRACK + source + GW_TAIL + GP0_FREE
 
 
 # Line primitives in the race HUD. Five-O's top bar is a frame of lines holding
@@ -1251,6 +1362,117 @@ uint16_t gpu_vram_peek_cpu(int x, int y) {
 '''
 
 
+# HUD bar fades (owner, 17 Dec: "gradient options" for the HUD colours). The
+# game draws each bar as one flat box (GP0 0x60, colour from its table at
+# 0x800CC698). For a fade, rider_enhancements.cpp bar_colours puts a marker in
+# the table (R 1, G 3, B 0x40 + slot) and the slot's two colours here; a box of
+# a marker colour is drawn as two Gouraud triangles, left colour to right, at
+# the exact HUD box the flat one would have had (EXACT_RECTS).
+BAR_FADES = r'''
+static volatile uint32_t rr_bar_fade_rgb[32][2];
+void rr_bar_fade_set(int slot, uint32_t left, uint32_t right) {
+    if (slot < 0 || slot >= 32) return;
+    rr_bar_fade_rgb[slot][0] = left; rr_bar_fade_rgb[slot][1] = right;
+}
+static uint16_t rr_bar_fade_555(uint32_t rgb) {   /* 0xRRGGBB */
+    return rgb888_to_rgb555(((rgb >> 16) & 0xFFu) | (rgb & 0xFF00u) | ((rgb & 0xFFu) << 16));
+}
+static int rr_bar_fade_draw(uint32_t cmd, int x, int y, int w, int h) {
+    if ((cmd & 0xE0FFFFu) != 0x400301u) return 0;
+    if (w <= 0 || h <= 0) return 1;
+    const int slot = (int)((cmd >> 16) & 31u);
+    const uint16_t a = rr_bar_fade_555(rr_bar_fade_rgb[slot][0]), b = rr_bar_fade_555(rr_bar_fade_rgb[slot][1]);
+    double px[2] = { (double)x, (double)(x + w) }, py[2] = { (double)y, (double)(y + h) };
+    int exact = 0;
+    if (rr_hx_current()) {
+        double x0 = rr_hx.ex[0], x1 = x0, y0 = rr_hx.ey[0], y1 = y0;
+        for (int i = 1; i < rr_hx.n; i++) {
+            if (rr_hx.ex[i] < x0) x0 = rr_hx.ex[i];
+            if (rr_hx.ex[i] > x1) x1 = rr_hx.ex[i];
+            if (rr_hx.ey[i] < y0) y0 = rr_hx.ey[i];
+            if (rr_hx.ey[i] > y1) y1 = rr_hx.ey[i];
+        }
+        x0 += draw_offset_x; x1 += draw_offset_x;
+        y0 += draw_offset_y; y1 += draw_offset_y;
+        if (fabs(x - x0) <= 1.01 && fabs(x + w - x1) <= 1.01 &&
+            fabs(y - y0) <= 1.01 && fabs(y + h - y1) <= 1.01) {
+            px[0] = x0; px[1] = x1; py[0] = y0; py[1] = y1; exact = 1;
+        }
+    }
+    const int edited = rr_he_points(px, py, 2);
+    const int precise = exact || edited;
+    const int32_t fx0 = rr_fix(px[0]), fx1 = rr_fix(px[1]);
+    const int32_t fy0 = rr_fix(py[0]) + RR_HUD_MARK, fy1 = rr_fix(py[1]) + RR_HUD_MARK;
+    const int32_t tx[2][3] = { { x, x + w, x }, { x + w, x + w, x } };
+    const int32_t ty[2][3] = { { y, y, y + h }, { y, y + h, y + h } };
+    const uint16_t tc[2][3] = { { a, b, a }, { b, b, a } };
+    const int32_t qx[2][3] = { { fx0, fx1, fx0 }, { fx1, fx1, fx0 } };
+    const int32_t qy[2][3] = { { fy0, fy0, fy1 }, { fy0, fy1, fy1 } };
+    gr_set_perspective_triangle(0, 0.0f, 0.0f, 0.0f);
+    if (gl_renderer_pgxp_render_wanted()) gr_set_depth_triangle(0, 0.0f, 0.0f, 0.0f);
+    for (int t = 0; t < 2; t++) {
+        if (gr_backend() == GR_BACKEND_OPENGL && gte_fg_source_enabled()) {
+            uint32_t id[3] = { 0, 0, 0 };
+            int32_t pc[9] = { 0 }, hd[3] = { 0, 0, 0 };
+            gl_renderer_fg_source(id, pc, hd, tx[t], ty[t]);
+        }
+        if (precise) gr_set_precise_triangle(1, qx[t][0], qy[t][0], qx[t][1], qy[t][1], qx[t][2], qy[t][2]);
+        else gr_set_precise_triangle(0, 0, 0, 0, 0, 0, 0);
+        gr_draw_gouraud_triangle(tx[t][0], ty[t][0], tc[t][0], tx[t][1], ty[t][1], tc[t][1], tx[t][2], ty[t][2], tc[t][2]);
+    }
+    gr_set_precise_triangle(0, 0, 0, 0, 0, 0, 0);
+    return 1;
+}
+'''
+
+
+# A player's rider and bike sorted by true depth against each other (owner, 21 Dec: "parts flicker at certain
+# angles. Like their leg will cull behind the bike"). The PS1 sorts whole triangles, so a long one (a thigh, a
+# forearm) goes wholly in front of or behind the engine or tank. The framework's PGXP depth buffer settles it by
+# pixel, but only between these triangles: the scenery's depth is on another scale (with every triangle tested the
+# road covered the bikes). They are known by palette: rider_enhancements.cpp gives each seat's, which no other
+# rider, bike or car uses. Colour pass and depth in one (gpu_presentation.py rider_depth).
+RIDER_DEPTH = r'''
+/* Which words of the primitive ring hold a rider's, a bike's or a weapon's polygons (pc_services.cpp
+ * far_observe): 1 + how far their depth is shifted up to the finest unit. Wiped as each frame starts to
+ * draw: the ring is used again, and a piece of road with depth hid the bike under it. */
+static uint8_t rr_depth_map[0x200000 >> 2]; static uint32_t rr_depth_at[128][2]; static int rr_depth_n, rr_depth_up;
+void rr_depth_frame(void) {
+    while (rr_depth_n) { rr_depth_n--; memset(rr_depth_map + rr_depth_at[rr_depth_n][0], 0, rr_depth_at[rr_depth_n][1]); }
+}
+void rr_depth_range(uint32_t from, uint32_t to, int up) {
+    from &= 0x1FFFFFu; to &= 0x1FFFFFu;
+    if (to <= from || to - from > 0x20000u || up < 0 || up > 4 || rr_depth_n >= 128) return;
+    rr_depth_at[rr_depth_n][0] = from >> 2; rr_depth_at[rr_depth_n++][1] = (to - from) >> 2;
+    memset(rr_depth_map + (from >> 2), 1 + up, (to - from) >> 2);
+}
+static int rr_depth_poly(void) {
+    const uint32_t op = gp0_cmd_buf[0] >> 24, at = gp0_cmd_source_addr;
+    if ((op & 0xE4u) != 0x24u || at == 0xFFFFFFFFu) return 0;   /* textured polygons */
+    int v;
+    if (rr_gw_self) { const RrGwVert *q = &rr_gw_vert[at >> 2 & 4095u]; v = q->key == (RR_GW_KEY(at) | 1u) ? (int)q->depth : 0; }
+    else v = rr_depth_map[(at & 0x1FFFFFu) >> 2];
+    rr_depth_up = v - 1;
+    return v != 0;
+}
+/* One unit for all of them. The renderer keeps depth below 65,536: exact close by, eight times coarser far out. */
+static float rr_depth_unit(uint16_t z) {
+    const float f = (float)((uint32_t)z << rr_depth_up);
+    return f <= 24000.0f ? f : 24000.0f + (f - 24000.0f) * 0.125f;
+}
+'''
+
+
+def bar_fades(source):
+    anchor = 'static void gp0_exec_mono_rect(void) {\n'
+    source = _sub(source, anchor, BAR_FADES + anchor, what='Mono rect interface')
+    old = ('    if (draw_area_out_rect(x0, y0, w, h)) return;\n'
+           '    gr_set_semi_transparency(semi_trans, (int)semi_transparency);\n'
+           '    gr_draw_flat_rect(x0, y0, w, h, color);\n}\n')
+    return _sub(source, old, old.replace('    gr_draw_flat_rect(', '    if (rr_bar_fade_draw(gp0_cmd_buf[0] & 0xFFFFFFu, x0, y0, w, h)) return;\n    gr_draw_flat_rect(', 1),
+                what='Mono rect draw')
+
+
 def extend(source):
     # (0.14's rr_motion_source_id vertex identity hook was removed in 0.15 with
     # the Smooth reprojection path it served.)
@@ -1293,7 +1515,11 @@ def extend(source):
     anchor='static int32_t draw_offset_x, draw_offset_y;\n'
     source=_sub(source,anchor,anchor+HUD_EDIT+EXACT_RECTS,what='Draw offset interface')
     anchor='static void prepare_precise_triangle(int i0, int i1, int i2,'
-    source=_sub(source,anchor,EXACT_TRIANGLES+'\n'+anchor,what='Precise triangle interface')
+    source=_sub(source,anchor,EXACT_TRIANGLES+RIDER_DEPTH+'\n'+anchor,what='Precise triangle interface')
+    old='        gr_set_depth_triangle(1, (float)vz[0], (float)vz[1], (float)vz[2]);'
+    source=_sub(source,old,'        gr_set_depth_triangle(1, rr_depth_unit(vz[0]), rr_depth_unit(vz[1]), rr_depth_unit(vz[2]));',what='Depth triangle unit')
+    old='    const int want_depth = gl_renderer_pgxp_render_wanted();'
+    source=_sub(source,old,'    const int want_depth = rr_depth_poly() && gl_renderer_pgxp_render_wanted();',what='Depth triangle gate')
     old='    const int geometry = gte_geometry_correction_enabled();\n    if (!geometry && !s_native_wide_projection_correction) {'
     source=_sub(source,old,'    if (rr_hx_triangle(i0, i1, i2, vx, vy)) return;\n'+old,what='Precise triangle gate')
     old='static void gp0_dispatch_command(uint8_t opcode) {\n    switch (opcode) {'
@@ -1328,6 +1554,7 @@ def extend(source):
     anchor='void gpu_ws_prepass_linked_list(uint32_t start_addr) {\n'
     source=_sub(source,anchor,HUD_EDIT_LIST+'\n'+anchor+'    rr_he_list(start_addr);   /* HUD_EDIT */\n',what='Prepass interface (HUD edit)')
     source=hud_lines(source)
+    source=bar_fades(source)
     source=text_tags(source)
     source=title_rects(source)
     source=panel_backdrop(source)
@@ -1359,6 +1586,23 @@ def prepass_reads(source):
         '                            word_addr + (offset + (uint32_t)i) * 4u));\n',
         '                    words[i] = payload[offset + (uint32_t)i];   /* RR: read once above */\n',
         what='Prepass command words')
+    # A node in plain RAM is copied whole (19 Dec 2026): the same words psx_read_word gives one at a
+    # time. Nodes in the enhancement aperture, or while lockstep / shard recording is on, keep the calls.
+    source=_sub(source,
+        '        for (uint32_t i = 0; i < num_words; i++) {\n'
+        '            payload[i] = psx_read_word(psx_mod_gpu_dma_resolve_address(\n'
+        '                first_addr + i * 4u));\n'
+        '        }\n',
+        '        {   /* RR (gpu_geometry.py): plain RAM whole */\n'
+        '            extern uint8_t *g_psx_ram; extern int g_ls_mode; extern volatile int g_ds_recording;\n'
+        '            if (g_ls_mode == 0 && !g_ds_recording && first_addr <= g_psx_ram_mask &&\n'
+        '                num_words * 4u <= g_psx_ram_mask + 1u - first_addr)\n'
+        '                memcpy(payload, g_psx_ram + first_addr, num_words * 4u);\n'
+        '            else\n'
+        '                for (uint32_t i = 0; i < num_words; i++)\n'
+        '                    payload[i] = psx_read_word(psx_mod_gpu_dma_resolve_address(first_addr + i * 4u));\n'
+        '        }\n',
+        what='Prepass payload')
     return source
 
 # An unknown GP0 command word (opcodes 0xF0-0xFE; the framework already treats
@@ -1384,7 +1628,66 @@ GP0_UNKNOWN_NEW = ('        snprintf(reason, sizeof(reason),\n'
                    '        return;   /* one word consumed; the next word starts a new command */\n'
                    '    }\n')
 
+GP1_HEAD = '/* ---- GP1 write (0x1F801814 write) ---- */\n'
+# Draw-list words (dma_fast.py gpu_ll_emit_word): a word that only fills the command being collected
+# is stored here; a word that starts or completes one takes the normal way (19 Dec 2026).
+GP0_FEED = '''/* RR (gpu_geometry.py): one draw-list word. */
+void rr_gp0_feed(uint32_t addr, uint32_t val) {
+    RR_GW_ENTER();
+    gp0_next_source_addr = addr;
+    if (gp0_state == GP0_COLLECTING && gp0_words_collected + 1 < gp0_words_needed) {
+        gp0_write_count++;
+        gp0_cmd_buf[gp0_words_collected++] = val;
+        return;
+    }
+    gpu_write_gp0(val);
+}
+
+'''
+# Developer logs of every drawing command (19 Dec 2026, PROGRESS-0.15-lowend.md): a 104-byte record
+# in a 109 MB ring and a 24-byte one in a 48 MB ring, per shape, read only by debug commands. Off
+# unless RR_FN_TRACE=1; every reader already copes with an empty ring.
+GP0_LOG_ON = '''/* RR (gpu_geometry.py gp0_logs_off): the per-command developer rings. */
+static int rr_gp0_log_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("RR_FN_TRACE"); on = e && e[0] == '1'; }
+    return on;
+}
+'''
+# The draw-list pass fingerprints every packet before the list is drawn, and again when a tag is
+# matched. Same use, word at a time instead of byte at a time (both sides are in this file).
+GUARD_FAST = '''#define PSXRECOMP_WS_PREPASS_GUARD_H   /* RR (gpu_geometry.py): ws_prepass_guard.h, word at a time */
+typedef struct {
+    uint32_t word_count;
+    uint64_t fingerprint;
+} WsPrepassPacketGuard;
+static inline uint64_t ws_prepass_packet_fingerprint(const uint32_t *words, uint32_t word_count) {
+    uint64_t h = UINT64_C(0x9E3779B97F4A7C15) ^ word_count;
+    for (uint32_t i = 0; i < word_count; i++) {
+        h = (h ^ words[i]) * UINT64_C(0xD6E8FEB86659FD93);
+        h ^= h >> 32;
+    }
+    return h;
+}
+static inline WsPrepassPacketGuard ws_prepass_packet_guard(const uint32_t *words, uint32_t word_count) {
+    WsPrepassPacketGuard guard = { word_count, ws_prepass_packet_fingerprint(words, word_count) };
+    return guard;
+}
+static inline int ws_prepass_packet_matches(const WsPrepassPacketGuard *guard, const uint32_t *words,
+                                            uint32_t word_count) {
+    return guard && guard->word_count == word_count &&
+           guard->fingerprint == ws_prepass_packet_fingerprint(words, word_count);
+}
+'''
+def gp0_logs_off(source):
+    source = _sub(source, '    if (gp0_ring_frozen) return;\n', '    if (gp0_ring_frozen || !rr_gp0_log_on()) return;\n', what='GP0 command ring')
+    source = _sub(source, '    if (!ws_census_on) return;\n', '    if (!ws_census_on || !rr_gp0_log_on()) return;\n', what='Draw census ring')
+    source = _sub(source, '#define GP0_RING_CAP        (1u << 20)', GP0_LOG_ON + '#define GP0_RING_CAP        (1u << 20)', what='GP0 ring size')
+    return _sub(source, '#include "ws_prepass_guard.h"\n', GUARD_FAST, what='Packet guard header')
+
 def gp0_unknown_skip(source):
+    source = gp0_logs_off(source)
+    source = _sub(source, GP1_HEAD, GP0_FEED + GP1_HEAD, what='GP1 write section')
     return _sub(source, GP0_UNKNOWN_OLD, GP0_UNKNOWN_NEW, what='GP0 unknown-command interface')
 
 if __name__=='__main__':

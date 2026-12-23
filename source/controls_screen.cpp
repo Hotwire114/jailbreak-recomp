@@ -136,6 +136,11 @@ void styles_from_list() {
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
     for (int i = 0; ids && i < n; i++) { const int s = seat_of_pad(i); if (s >= 0) set_style(s, style_of(ids[i])); }
     SDL_free(ids);
+#if defined(__ANDROID__)
+    // No controller: Player 1 plays on the touch pad (android/android_touch.c), whose buttons are the
+    // PlayStation's own, with Select and Start (owner, 19 Dec).
+    if (n <= 0) set_style(0, STYLE_PS3);
+#endif
 }
 // The pad just used: the seat that holds it; a spare pad counts for the first controller seat.
 void style_from_use(SDL_JoystickID id) {
@@ -435,9 +440,19 @@ bool frontend_rows_up() {
     }
     return false;
 }
+// GitHub issue (15 Dec): the menu keys missed about 4 presses in 10. They followed "a steady menu
+// with rows" frame by frame, so every menu transition switched them off and on again, and a key
+// pressed across a switch is ignored until released. Now, once a menu with rows has been up they
+// stay on for as long as the frontend is loaded (transitions, row-less screens between menus),
+// and go off only when a race loads or one of our own screens reads the keys.
+bool menu_sticky = false, menu_rows = false;   // the event / pad thread only
 bool menu_keys_on() {
+    menu_rows = false;
     if (rrpc::rider_menu_is_open() || rrpc::online_open() || rrpc::showroom_active() || rrpc::photo_active()) return false;
-    return rrpc::race_pause_menu() || frontend_rows_up();
+    if (rrpc::race_pause_menu()) { menu_rows = true; return true; }
+    if (word(0x80069D98) != 0x25058C84u) { menu_sticky = false; return false; }   // no frontend: a race
+    if (frontend_rows_up()) { menu_rows = true; menu_sticky = true; }
+    return menu_sticky;
 }
 #ifndef RR_PUBLIC_RELEASE
 // Test keys (private builds only): RR_TEST_KEY_FILE names a file, read every 50 ms,
@@ -483,7 +498,11 @@ uint16_t menu_keys_pad(int slot, uint16_t buttons) {
     }
     if (on && slot == 0)
         for (int k = 0; k < kMenuKeyCount; k++)
-            if ((held & ~mk.stale) >> k & 1) out &= (uint16_t)~(1u << kMenuKeyBits[k]);
+            if ((held & ~mk.stale) >> k & 1) {
+                out &= (uint16_t)~(1u << kMenuKeyBits[k]);
+                // Between menus (no rows: "Press START", results) Enter is Start as well.
+                if (!menu_rows && kMenuKeyBits[k] == 14 && k < 6) out &= (uint16_t)~(1u << 3);
+            }
     return out;
 }
 }
@@ -1004,6 +1023,23 @@ extern "C" int rr_prompt_build(const uint16_t* vram, int x, int y, int w, int h,
     psx_mod_counter_add("rr.controls.prompts_built", 1);
     return mask;
 }
+// One button's icon for pages drawn over the game (Big Game's hint line, solo_modes.cpp), for Player 1's
+// last-used device: button is the game's button list (4 Square, 5 Circle, 6 Triangle, 7 Cross, 12 Start),
+// -1 the left/right arrows, -2 up/down. out is w x h premultiplied 0xAARRGGBB, the icon h tall from its left
+// edge. Returns the width drawn, 0 when no pads are set up yet.
+extern "C" int rr_prompt_icon(int button, uint32_t* out, int w, int h) {
+    if (!inited.load() || seats[0].device == NONE || w < 4 || h < 4) return 0;
+    const Device device = (Device)prompt_device.load();
+    std::vector<Token> tokens;
+    if (button >= 0) tokens.push_back(binding(device, 0, button));
+    else if (device == GAMEPAD) tokens.push_back({DPAD, "", button == -1 ? 5 : 4});   // as rr_prompt_build: cell 5 Left/Right, cell 4 Up/Down
+    else { tokens.push_back(binding(device, 0, button == -1 ? 0 : 2)); tokens.push_back(binding(device, 0, button == -1 ? 1 : 3)); }
+    Canvas c; c.w = w; c.h = h; c.px.assign((size_t)w * h, 0);
+    const float H = h * 0.92f, gap = 0.1f * H; float x = 0;
+    for (auto& t : tokens) { if (x + token_width(t, H) > w) break; draw_token(c, t, x, h * 0.5f, H); x += token_width(t, H) + gap; }
+    std::memcpy(out, c.px.data(), c.px.size() * 4);
+    return (int)std::ceil(x - gap);
+}
 // ---------------------------------------------------------------------------
 // Last-used device, and the prompts that name a button in words. The game's
 // own lines are rewritten in RAM where they lie, never longer than the original
@@ -1087,9 +1123,15 @@ void controls_event(const void* e) {
         const SDL_Keycode k = ev.key.key;
         // Window switching (Alt, Windows key, Alt+Tab) is not playing on the keyboard.
         if (ev.key.repeat || k == SDLK_LALT || k == SDLK_RALT || k == SDLK_LGUI || k == SDLK_RGUI || (ev.key.mod & (SDL_KMOD_ALT | SDL_KMOD_GUI))) return;
+#if defined(__ANDROID__)
+        if (k == SDLK_VOLUMEUP || k == SDLK_VOLUMEDOWN || k == SDLK_MUTE || k == SDLK_AC_BACK || k == SDLK_UNKNOWN) return;   // the phone's own buttons
+#endif
         use_device(KEYBOARD);
         return;
     }
+#if defined(__ANDROID__)
+    case SDL_EVENT_FINGER_DOWN: use_device(GAMEPAD); return;   // the touch pad's buttons again
+#endif
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN: use_device(GAMEPAD); return;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: if (ev.gaxis.value > 16000 || ev.gaxis.value < -16000) use_device(GAMEPAD); return;
     default: return;

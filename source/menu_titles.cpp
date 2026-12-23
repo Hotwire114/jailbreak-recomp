@@ -26,6 +26,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+extern "C" int rr_gp0_free(void);   // gpu_geometry.py GP0_FREE
 extern "C" uint8_t*memory_get_ram_ptr(void);
 namespace rrpc{const char*solo_title();}   // solo_modes.cpp: the More Modes pages
 namespace {
@@ -53,7 +54,7 @@ constexpr int GAP=2,SPACE=10,LEFT=4;   // the banners' own letter and word spaci
 // PC menu pages (rider_menu.cpp page_kind) -> heading. 0 (the PC root) keeps
 // the game's OPTIONS: banner; 2 (pause) is not a frontend page.
 const char*pc_title(int page){
- switch(page){case 7:case 15:case 16:case 17:return "DISPLAY:";case 8:return "USER SETTINGS:";case 6:return "AUDIO:";case 11:return "SYSTEM:";
+ switch(page){case 7:case 15:case 16:case 17:return "DISPLAY:";case 8:return "USER SETTINGS:";case 18:return "PROFILE:";case 6:return "AUDIO:";case 11:return "SYSTEM:";
   case 10:return "TAUNT VOICES:";case 14:return "RIDER LOOK:";case 5:return "ACHIEVEMENTS:";case 1:return "RIDER NAMES:";}
  return nullptr;
 }
@@ -240,6 +241,7 @@ void menu_titles_tick(){
  if(same)return;
  if(want.retry&&vb-want.retry<120)return;   // a write that did not stick is retried every 2 s at most
  if(cache.key!=archive_key()){want.ok=false;return;}
+ if(!rr_gp0_free())return;   // the game is sending a picture of its own: next frame
  upload(want.px);psx_mod_counter_add("rr.titles.uploads",1);
  bool stuck=true;for(int y=0;y<SH&&stuck;y++)stuck=!!std::memcmp(v+(size_t)(SY+y)*1024+SX,&want.px[(size_t)y*SW],SW*2);
  want.retry=stuck?vb:0;

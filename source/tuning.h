@@ -103,7 +103,7 @@ TN_FN void tno_comment(TniOut*o,const char*text){
 typedef struct TnPage {const char*id;int num;const char*title;const char*name;} TnPage;
 static const TnPage tn_pages[]={
  {"main",0,"MAIN MENU","Main menu"},{"options",7,"OPTIONS","Options"},{"display",2,"DISPLAY","Display"},
- {"user_settings",8,"USER SETTINGS","User settings"},{"rider_names",6,"RIDER NAMES","Rider names"},{"taunt_voices",14,"TAUNT VOICES","Taunt voices"},{"rider_look",15,"RIDER LOOK","Rider look"},
+ {"user_settings",8,"RIDERS","Riders and achievements"},{"rider_names",6,"RIDER NAMES","Rider names"},{"taunt_voices",14,"TAUNT VOICES","Taunt voices"},{"rider_look",15,"RIDER LOOK","Rider look"},
  {"achievements",10,"ACHIEVEMENTS","Achievements"},{"audio",13,"AUDIO","Audio"},{"system",11,"SYSTEM","System"},
  {"controls",1,"CONTROLS","Controls"},{"mods",3,"MODS","Mods"},{"installation",4,"INSTALLATION","Game installation"},
  {"cheats",19,"CHEATS","Cheats"},{"setup",16,"CHOOSE YOUR SETUP","First-run setup"},
@@ -117,74 +117,74 @@ typedef struct TnItem {const char*id;int page,row,opens;unsigned flags;const cha
 static const TnItem tn_items[]={
  {"play",0,0,-1,0,"Play","Start Road Rash: Jailbreak with your display settings, music and enabled mods.\nPlay original game, below, starts the unmodified game."},
  {"play_original",0,9,23,0,"Play original game","The unmodified game: no PC menu, mods, cheats or achievements. Same memory cards.\nA few opt-in options (resolution, window, frame rate ...), all off to start."},
- {"saves",0,1,20,0,"Saves","Your memory-card saves and quick resume slots: play, copy, export, import and delete.\nCards are backed up before every launch."},
- {"multiplayer",0,8,17,0,"Multiplayer","Two players on one PC are in the game's own Multiplayer menu.\nOnline: two PCs, one player each."},
- {"mods",0,2,3,0,"Mods","Install .rrmod packs (artwork, textures, sounds, models) and switch them on or off.\nMods apply in Enhanced; Original always stays stock."},
- {"cheats",0,7,19,0,"Cheats","GameShark codes and the game's own unlocks, for Enhanced. All off by default.\nAchievements stay locked while any cheat is on."},
+ {"saves",0,1,20,0,"Saves","Your memory-card saves, Big Game career and quick resume slots: play, copy, export, import and delete.\nCards are backed up before every launch."},
+ {"multiplayer",0,8,17,0,"Multiplayer","Two players on one PC: use the game's own Multiplayer menu.\nOnline: play over the internet, up to 8 players."},
+ {"mods",0,2,3,0,"Mods","Install .rrmod packs (artwork, textures, sounds, models) and switch them on or off.\nMods work when you press Play; Play original game never uses them."},
+ {"cheats",0,7,19,0,"Cheats","GameShark codes and the game's own unlocks (not in Play original game). All off to start.\nAchievements stay locked while any cheat is on."},
  {"options",0,3,7,0,"Options","Display, rider, audio and system settings, including controls."},
- {"installation",0,4,4,0,"Game installation","Repair, verify and prepare your own copy of the game.\nNo disc is needed after installation."},
+ {"installation",0,4,4,0,"Game installation","Repair or move the game, check for updates, report a problem,\nand add the optional Road Rash 3D disc for extra rider looks."},
  {"quit",0,5,-1,0,"Quit","Close the launcher.\nYour settings are already saved."},
- {"player1",1,0,-1,0,"Player 1","Choose the device you play with. A controller plays the game's analog setup.\nApplies on your next launch."},
+ {"player1",1,0,-1,0,"Player 1","Keyboard or controller. A controller uses the game's analog controls.\nApplies next time you play."},
  {"player2",1,1,-1,0,"Player 2","Player 2 uses your controller (analog) while you keep the keyboard. In game, Game options > Controller > 2 sets it up. Applies on your next launch."},
  {"player3",1,2,-1,0,"Player 3","A controller on the game's multitap, for Side Car (Versus) with up to 4 players; all controllers then play digital. Pads go to players in the order they were plugged in, Player 1 first. Next launch."},
  {"player4",1,3,-1,0,"Player 4","A controller on the game's multitap, for Side Car (Versus) with up to 4 players; all controllers then play digital. Pads go to players in the order they were plugged in, Player 1 first. Next launch."},
  {"bindings_for",1,4,-1,0,"Edit bindings for","Choose whether to edit keyboard keys or controller buttons.\nIn game, Game options > Controller shows every action with your keys."},
- {"key_accelerate",1,5,-1,0,"Accelerate","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_brake",1,6,-1,0,"Brake","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_left",1,7,-1,0,"Steer left","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_right",1,8,-1,0,"Steer right","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_attack",1,9,-1,0,"Primary attack","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_attack2",1,10,-1,0,"Alternate attack","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_kick",1,11,-1,0,"Kick","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_pause",1,12,-1,0,"Pause","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_camera",1,13,-1,0,"Change camera","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_up",1,14,-1,0,"Up (menus)","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_down",1,15,-1,0,"Down (nitro, menus)","Nitro: hold Down and tap Accelerate twice (bikes with nitros).\nSelect, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_lookback",1,16,-1,0,"Look back","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_weapon",1,17,-1,0,"Cycle weapon","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_taunt",1,18,-1,0,"Taunt","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_l3",1,19,-1,0,"L3","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
- {"key_r3",1,20,-1,0,"R3","Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch."},
+ {"key_accelerate",1,5,-1,0,"Accelerate","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_brake",1,6,-1,0,"Brake","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_left",1,7,-1,0,"Steer left","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_right",1,8,-1,0,"Steer right","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_attack",1,9,-1,0,"Primary attack","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_attack2",1,10,-1,0,"Alternate attack","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_kick",1,11,-1,0,"Kick","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_pause",1,12,-1,0,"Pause","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_camera",1,13,-1,0,"Change camera","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_up",1,14,-1,0,"Menu up","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_down",1,15,-1,0,"Nitro / menu down","Nitro: hold this and tap Accelerate twice (bikes with nitros).\nSelect it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_lookback",1,16,-1,0,"Look back","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_weapon",1,17,-1,0,"Cycle weapon","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_taunt",1,18,-1,0,"Taunt","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_l3",1,19,-1,0,"L3","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
+ {"key_r3",1,20,-1,0,"R3","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
  {"key_pc_menu",1,21,-1,0,"PC menu","Opens or closes the PC menu, on the game's main menu or while paused. Select, then press the new key.\nA key another action had moves to that action. Next launch."},
  {"key_music",1,22,-1,0,"Import music (Jukebox)","Imports a music file while the game's Jukebox is open. Select, then press the new key.\nA key another action had moves to that action. Next launch."},
  {"preset",2,15,-1,TN_FIRST,"Preset","Recommended, Classic look or High end set the picture and performance options together.\nChanging any one of them shows Custom."},
  {"display_screen",2,21,24,0,"Screen","Render resolution, window, aspect ratio, frame rate, VSync and input delay."},
- {"display_picture",2,22,25,0,"Picture","Texture filter and correction, HD UI, HUD labels, movies, anti-aliasing and scanlines."},
+ {"display_picture",2,22,25,0,"Picture","Texture filter, steady textures, HD UI, HUD labels, movies, anti-aliasing and scanlines."},
  {"display_detail",2,23,26,0,"Detail","Level of detail and draw distance: how far away riders, bikes and traffic stay detailed and visible."},
  {"display_effects",2,24,27,0,"Effects","Bloom, sharpening, colour, vignette and shadow smoothing on the race picture."},
- {"render_resolution",2,0,-1,0,"Render resolution","The game's internal resolution, in whole multiples of the PS1 picture."},
- {"texture_filter",2,1,-1,0,"Texture filter","Sharp keeps the PS1's crisp texels; Smooth blends them; xBR rounds off blocky edges and curves (sky, signs, HUD art) at high resolution."},
+ {"render_resolution",2,0,-1,0,"Render resolution","How sharp the game is drawn, in whole multiples of the PS1 picture."},
+ {"texture_filter",2,1,-1,0,"Texture filter","Sharp keeps the PS1's crisp pixels; Smooth blends them; xBR rounds off blocky edges and curves (sky, signs, HUD art) at high resolution."},
  {"window",2,2,-1,0,"Window","Play in a window or fullscreen. The picture keeps its aspect ratio."},
- {"texture_correction",2,3,-1,0,"Precise vertices","No PS1 \"wobble\", perspective-correct textures. Heavy on the CPU: holds 60 FPS, not 120."},
+ {"texture_correction",2,3,-1,0,"Steady textures","Stops the PS1's wobbling, warping textures. Heavy on the CPU: holds 60 FPS, not 120."},
  {"hd_ui",2,4,-1,0,"HD UI","On: HD lettering, smoothed menus and HUD.\nOff: the game's original look."},
  {"hud_labels",2,5,-1,0,"HUD labels","Larger rider names and race messages. Also in the pause options."},
  {"aspect_ratio",2,6,-1,0,"Aspect ratio","Menus and races in 4:3, 16:9 or 21:9: a wider view, original HUD."},
  {"frame_rate",2,7,-1,0,"Frame rate","Real game frames at the original game speed.\n120 FPS needs a 120 Hz+ display and a fast PC."},
  {"movies",2,8,-1,0,"Movies","Full-screen movies: original 4:3 frame, or stretched to fill a widescreen display."},
- {"level_of_detail",2,9,-1,0,"Level of detail","How far away riders and bikes keep full detail. The PS1 swapped in low-detail models almost at once."},
- {"anti_aliasing",2,10,-1,0,"Anti-aliasing","Smooths jagged edges. FXAA is light on the GPU; Supersample is the cleanest but heavy."},
+ {"level_of_detail",2,9,-1,0,"Level of detail","How far away riders and bikes keep full detail; from 4x up, all the way. The PS1 swapped in low-detail models almost at once."},
+ {"anti_aliasing",2,10,-1,0,"Anti-aliasing","Smooths jagged edges. FXAA is light on your graphics card; Supersample looks cleanest but is heavy."},
  {"vsync",2,11,-1,0,"VSync","On: no tearing on a 60 Hz display (120 Hz at 120 FPS). Off: least delay, may tear. Game speed is unchanged."},
  {"low_latency",2,12,-1,0,"Low-latency input","On: controls are read again just before each frame, for about one frame less delay. Off: standard timing."},
  {"scanlines",2,13,-1,0,"Scanlines","Dark gaps between the PS1's picture lines, like an old CRT TV: Light, Medium or Strong.\nOff: the clean picture."},
  {"draw_distance",2,14,-1,0,"Draw distance","How far away riders, bikes and traffic are drawn. Original: the PS1's, where they pop in."},
  {"bloom",2,16,-1,0,"Bloom","Bloom: a soft glow around bright areas such as lights and the sky.\nRaces only; HUD and menus untouched. Also in game: Display > Effects."},
- {"sharpening",2,17,-1,0,"Sharpening","Sharpening: crisper detail without halos (contrast-adaptive).\nRaces only; HUD and menus untouched. Also in game: Display > Effects."},
- {"colour",2,18,-1,0,"Colour","Colour: livelier colour (vibrance) and a little more contrast.\nRaces only; HUD and menus untouched. Also in game: Display > Effects."},
+ {"sharpening",2,17,-1,0,"Sharpening","Sharpening: crisper detail without bright outlines.\nRaces only; HUD and menus untouched. Also in game: Display > Effects."},
+ {"colour",2,18,-1,0,"Colour","Colour: livelier colour and a little more contrast.\nRaces only; HUD and menus untouched. Also in game: Display > Effects."},
  {"vignette",2,19,-1,0,"Vignette","Vignette: darker picture corners, drawing the eye to the road.\nRaces only; HUD and menus untouched. Also in game: Display > Effects."},
  {"shadow_smoothing",2,20,-1,0,"Shadow smoothing","Shadow smoothing: soft edges on the bikes' and riders' shadows instead of the PS1's hard pixel steps.\nRaces only. Also in game: Display > Effects."},
  {"install_mod",3,0,-1,0,"Install a mod","Choose an .rrmod pack to install.\nNew mods start switched off."},
  {"mods_folder",3,1,-1,0,"Open mods folder","Open the mods folder in your installation.\nRemoved mods are kept in mods\\removed."},
- {"mod_dump",3,2,-1,0,"Dump for modding","On: Enhanced games save the textures, sounds and models they use to the mods folder (texture-dump, sound-dump, model-dump), to edit for your own pack. Texture packs pause while it is on."},
+ {"mod_dump",3,2,-1,0,"Save game files for modding","On: the game saves the textures, sounds and models it uses into the mods folder (texture-dump, sound-dump, model-dump), so you can edit them for your own pack. Texture packs pause while it is on."},
  {"installed_mods",3,3,-1,TN_GROUP|TN_FIXED,"Installed mods","Each installed mod: Enter or click switches it on or off.\nDel or the X button removes it (moved to mods\\removed)."},
  {"reimport",4,0,-1,0,"Repair / re-import game","Re-import your .bin (or .cue / .iso) to repair the installed game data."},
  {"open_folder",4,1,-1,0,"Open installation folder","Open the folder that holds your installed game, local build and saves."},
  {"prepare_build",4,2,-1,0,"Run setup again","If the game will not start or setup went wrong: rebuild it from scratch from your installed game (15-25 minutes).\nSaves and settings are kept."},
  {"report",4,3,-1,0,"Report a problem","Save a bug report: a picture of this screen, the game's recent logs and your settings, with a short note.\nIt goes into the reports folder of your installation."},
- {"custom_names",6,0,-1,0,"Custom names","Custom names appear in supported race HUD labels. Characters and saved profiles stay unchanged."},
+ {"custom_names",6,0,-1,0,"Custom names","Show your own names over the riders in races. The game's characters and saved profiles keep their names."},
  {"name1",6,1,-1,0,"Player 1 name","Type a name of up to 8 characters.\nSaved on this PC."},
  {"name2",6,2,-1,0,"Player 2 name","Type a name of up to 8 characters.\nSaved on this PC."},
  {"display",7,0,2,0,"Display","Resolution, textures, HD UI, aspect ratio, frame rate and level of detail."},
- {"user_settings",7,1,8,0,"User settings","Everything about your riders: names and taunt voices.\nAlso your achievements. Rider look is in the game: Options > User settings."},
+ {"user_settings",7,1,8,0,"Riders and achievements","Rider names, taunt voices, rider look and achievements.\nIn the game, Profile on the main menu has the same name, voice and look settings."},
  {"audio",7,2,13,0,"Audio","Music: the original soundtrack or your own WAV tracks."},
  {"system",7,3,11,0,"System","Loading speed, intro movies, controls and start-up."},
  {"rider_names",8,0,6,0,"Rider names","Both riders' names, shown in races.\nSaved on this PC."},
@@ -208,8 +208,8 @@ static const TnItem tn_items[]={
  {"paint2",15,1,-1,0,"Player 2 bike paint","Your bike in another colour, or in a paint scheme the game gives only to other riders (the gangs' grunts and Kaffe officers, and two schemes no rider wears). Original keeps the game's paint.\nNot in Five-O races. Applies to Enhanced races."},
  {"tag1",15,2,-1,0,"Player 1 name tag","The colour of your name under your health bars in races.\nNot in Five-O races. Applies to Enhanced races."},
  {"tag2",15,3,-1,0,"Player 2 name tag","The colour of your name under your health bars in races.\nNot in Five-O races. Applies to Enhanced races."},
- {"outfit1",15,4,-1,0,"Player 1 outfit","Ride as a gang member, police or Spaz (the Side Car passenger in his prison jumpsuit, with his own colours). Not in Jail Break, where your chosen character stays, and not in Five-O.\nApplies to Enhanced races."},
- {"outfit2",15,5,-1,0,"Player 2 outfit","Ride as a gang member, police or Spaz (the Side Car passenger in his prison jumpsuit, with his own colours). Not in Jail Break, where your chosen character stays, and not in Five-O.\nApplies to Enhanced races."},
+ {"outfit1",15,4,-1,0,"Player 1 outfit","Ride as a gang member, police or Spaz (the Side Car passenger in his prison jumpsuit, with his own colours). In Jail Break, pick YOU as your alias to wear it. Not in Five-O.\nApplies to Enhanced races."},
+ {"outfit2",15,5,-1,0,"Player 2 outfit","Ride as a gang member, police or Spaz (the Side Car passenger in his prison jumpsuit, with his own colours). In Jail Break, pick YOU as your alias to wear it. Not in Five-O.\nApplies to Enhanced races."},
  {"colour1",15,6,-1,0,"Player 1 colours","Your rider in another colour scheme: the gangs' and police colours or schemes no rider wears. Original keeps the outfit's own colours.\nNot in Five-O races. Applies to Enhanced races."},
  {"colour2",15,7,-1,0,"Player 2 colours","Your rider in another colour scheme: the gangs' and police colours or schemes no rider wears. Original keeps the outfit's own colours.\nNot in Five-O races. Applies to Enhanced races."},
  {"reset_look",15,8,-1,0,"Reset rider look","Both players back to their own paint, name tag, rider and colours."},
@@ -228,7 +228,7 @@ static const TnItem tn_items[]={
  {"custom_codes",19,12,-1,TN_GROUP|TN_FIXED,"Custom codes","Each custom code: Enter or click switches it on or off.\nDel or the X button removes it."},
  {"original_play",23,0,-1,0,"Play original game","The unmodified game: no PC menu, mods, cheats or achievements. Same memory cards.\nWith every option below off, it is the stock game."},
  {"original_resolution",23,1,-1,0,"Resolution","Draw the game sharper, in whole multiples of the PS1 picture. Native is the PS1's own.\nApplies on your next Original launch."},
- {"original_filter",23,2,-1,0,"Texture filter","Sharp is the PS1's own texels; Smooth blends them; xBR rounds off blocky edges.\nApplies on your next Original launch."},
+ {"original_filter",23,2,-1,0,"Texture filter","Sharp is the PS1's own pixels; Smooth blends them; xBR rounds off blocky edges.\nApplies on your next Original launch."},
  {"original_window",23,3,-1,0,"Window","Start in a window or fullscreen. Alt+Enter switches while you play.\nApplies on your next Original launch."},
  {"original_aspect",23,4,-1,0,"Aspect ratio","16:9 or 21:9 widen the picture. The original HUD and menus are not adjusted and may look stretched.\nNext Original launch."},
  {"original_frame_rate",23,5,-1,0,"Frame rate","Original: the game's own frame rate and timing. 60 or 120 FPS are opt-in and are not the original timing.\nNext Original launch."},
@@ -249,7 +249,9 @@ static const TnItem tn_items[]={
  {"updates",4,4,-1,0,"Check for updates","Look for a new version on GitHub (the launcher also checks once a day).\nUpdates keep your saves, settings and installed game."},
  {"game_folder",4,5,-1,0,"Change game folder","Short of space? Move the game to another folder or drive.\nSaves, settings and mods move with it."},
  /* Opens launcher_uninstall.h's pages (40, 41), which stay out of tuning.ini so the confirm step can't be reordered. */
- {"uninstall",4,6,40,0,"Uninstall","Remove the game from this PC: its disc copy, build tools and built games.\nYou choose whether your saves and settings stay."}};
+ {"android_app",4,6,-1,0,"Make the Android app","Build the game as an app for your Android phone (64-bit, Android 10 or newer), from your installed game. About 20-40 minutes the first time.\nCopy the .apk to your phone and open it: it asks for your .bin once."},
+ {"uninstall",4,7,40,0,"Uninstall","Remove the game from this PC: its disc copy, build tools and built games.\nYou choose whether your saves and settings stay."},
+ {"rr3d_disc",4,8,-1,0,"Road Rash 3D disc (optional)","Optional: add your own Road Rash 3D (USA) disc image (.bin or .cue). Its gang riders become extra rider looks (outfits) for Players 1 and 2.\nOnline they show only if everyone in the game has the disc; otherwise you ride as the original rider.\nRead from your disc on this PC only, never copied. Select it again to change or remove it."}};
 #define TN_ITEMS ((int)(sizeof tn_items/sizeof tn_items[0]))
 #define TN_ROWS 32
 /* Items shown by default on another page than their native one: the Display
@@ -285,7 +287,7 @@ TN_FN int tn_picture_index(int kind){for(int i=0;i<TN_PICTURES;i++)if(tn_picture
 typedef struct TnPresetField {const char*id,*name;int steps;const char*values[6];} TnPresetField;
 static const TnPresetField tn_preset_fields[]={
  {"resolution","Render resolution",5,{"Native","720p","1080p","1440p","4K"}},{"texture_filter","Texture filter",3,{"Sharp","Smooth","xBR"}},
- {"texture_correction","Precise vertices",3,{"Off","Off","On"}},{"hd_ui","HD UI",2,{"Off","On"}},{"hud_labels","HUD labels",2,{"Original","Large"}},
+ {"texture_correction","Steady textures",3,{"Off","Off","On"}},{"hd_ui","HD UI",2,{"Off","On"}},{"hud_labels","HUD labels",2,{"Original","Large"}},
  {"aspect_ratio","Aspect ratio",3,{"4:3","16:9","21:9"}},{"frame_rate","Frame rate",3,{"Original","60 FPS","120 FPS"}},{"movies","Movies",2,{"4:3","Widescreen"}},
  {"level_of_detail","Level of detail",0,{0}},{"anti_aliasing","Anti-aliasing",5,{"Off","FXAA","FXAA HQ","Supersample 2x","Supersample 4x"}},
  {"scanlines","Scanlines",4,{"Off","Light","Medium","Strong"}},{"draw_distance","Draw distance",4,{"Original","1.5x","2x","3x"}},
@@ -295,7 +297,11 @@ static const TnPresetField tn_preset_fields[]={
 #define TN_PRESET_FIELDS ((int)(sizeof tn_preset_fields/sizeof tn_preset_fields[0]))
 static const char*const tn_preset_ids[3]={"recommended","classic look","high end"};
 static const char*const tn_preset_names[3]={"Recommended","Classic look","High end"};
-static const int tn_preset_builtin[3][TN_PRESET_FIELDS]={{2,0,0,1,1,1,1,0,2,1,0,0,1,1,0,0,0,0,0},{2,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0},{3,0,0,1,1,1,2,0,-1,3,0,2,1,1,0,0,0,0,0}};   /* post effects and shadow smoothing Off in every preset */
+/* Recommended before 1.3.0. 1.3.0's speed work (owner, 20 Dec 2026: "improve the default specs for recommended")
+ * added Steady textures On, Level of detail at its recommended maximum and Draw distance 2x. A tuning.ini that
+ * still lists the old values gets the new ones (tn_resolve), and so do players still on them (launcher.c). */
+static const int tn_recommended_old[TN_PRESET_FIELDS]={2,0,0,1,1,1,1,0,2,1,0,0,1,1,0,0,0,0,0};
+static const int tn_preset_builtin[3][TN_PRESET_FIELDS]={{2,0,2,1,1,1,1,0,-1,1,0,2,1,1,0,0,0,0,0},{2,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0},{3,0,0,1,1,1,2,0,-1,3,0,2,1,1,0,0,0,0,0}};   /* post effects and shadow smoothing Off in every preset */
 
 /* ---- House defaults: the owner's own text and pictures -------------------- */
 /* From the owner's tuning.ini (16 Oct 2026): names (l), help (h), page titles (t)
@@ -304,40 +310,40 @@ static const int tn_preset_builtin[3][TN_PRESET_FIELDS]={{2,0,0,1,1,1,1,0,2,1,0,
  * its live text (preset, counts, warnings) and which is the owner's. */
 typedef struct TnHouse {char field;const char*id,*value;} TnHouse;
 static const TnHouse tn_house[]={
- {'h',"play","Start Road Rash: Jailbreak with your display settings, music and enabled mods. Enhancements are included in this mode."},
- {'h',"play_original","The untouched PS1 game, one ride: no PC options, mods or achievements. Same memory cards."},
+ {'h',"play","Start Road Rash: Jailbreak with your display settings, music, mods and all the PC improvements."},
+ {'h',"play_original","The untouched PS1 game: no PC options, mods or achievements. Same memory cards."},
  {'p',"play_original","stone logo"},
- {'h',"multiplayer","Two riders, one road. Online play is on its way."},
+ {'h',"multiplayer","Two players on one PC: use the game's own Multiplayer menu.\nOnline: play over the internet, up to 8 players."},
  {'p',"multiplayer","skulls"},
- {'h',"mods","Install .rrmod packs (artwork, textures, sounds, models) and switch them on or off.\nMods apply in the main \"Enhanced\" version. \nThe \"Original\" always stays stock."},
+ {'h',"mods","Install .rrmod packs (artwork, textures, sounds, models) and switch them on or off.\nMods work when you press Play; Play original game never uses them."},
  {'p',"mods","taunting rider"},
- {'h',"options","Display, rider, audio and what's under the hood, controls included."},
- {'h',"quit","Park it and walk away.\nYour settings are already saved."},
+ {'h',"options","Display, riders, audio, controls and system settings."},
+ {'h',"quit","Close the launcher.\nYour settings are already saved."},
  {'h',"render_resolution","How sharp the road looks, in whole multiples of the PS1 picture."},
  {'h',"texture_filter","Sharp keeps the PS1's crisp pixels; Smooth blends them; xBR rounds off blocky edges and curves at high resolution."},
  {'h',"hud_labels","Bigger rider names and race messages, easier to read at speed."},
  {'h',"aspect_ratio","Menus and races in 4:3, 16:9 or 21:9: more road on screen, same HUD."},
  {'h',"scanlines","Dark gaps between the picture lines, like an old CRT TV: Light, Medium or Strong.\nOff: the clean picture."},
  {'h',"draw_distance","How far ahead you see riders, bikes and traffic. Original: the PS1's, where they pop in late."},
- {'h',"report","Crashed? Save a report: a picture of this screen, the game's recent logs and your settings, with a short note.\nIt lands in the reports folder."},
+ {'h',"report","Crashed or something wrong? Save a report: a picture of this screen, the game's recent logs and your settings, with a short note.\nIt goes into the reports folder."},
  {'l',"music","Soundtrack"},
- {'h',"music","Ride to the original soundtrack or your own tunes.\nYour tracks replace the race music."},
+ {'h',"music","Play the original soundtrack or your own music.\nYour tracks replace the race music."},
  {'h',"track","Pick one of your imported tracks. Left / Right to browse.\nIn game: Left / Right to browse; volume in Game options > Noise."},
- {'h',"voice1","Talk trash in another rider's voice.\nRider 1 and Rider 2 pick separately.\nPlayer 1 and Player 2 pick separately.\nApplies to Enhanced races."},
- {'h',"voice2","Talk trash in another rider's voice.\nRider 1 and Rider 2 pick separately.\nPlayer 1 and Player 2 pick separately.\nApplies to Enhanced races."},
- {'h',"paint1","A fresh coat for your bike. Original keeps the game's paint.\nNot in Five-O races."},
- {'h',"paint2","A fresh coat for your bike. Original keeps the game's paint.\nNot in Five-O races."},
- {'l',"reset_look","Back to stock"},
- {'h',"reset_look","Both riders back to their own paint, name tag, rider and colours."},
- {'h',"cheat_win","Rider 1 tops the race stats screen, whatever happened out there."},
- {'l',"cheat_timer","Freeze the clock"},
- {'h',"cheat_weapons","Grab your first weapon and Rider 1 gets the lot.\nRaces only."},
- {'l',"setup_recommended","Street legal (Recommended)"},
+ {'h',"voice1","Your taunts in another rider's voice.\nPlayer 1 and Player 2 pick separately."},
+ {'h',"voice2","Your taunts in another rider's voice.\nPlayer 1 and Player 2 pick separately."},
+ {'h',"paint1","Your bike in another colour. Original keeps the game's paint.\nNot in Five-O races."},
+ {'h',"paint2","Your bike in another colour. Original keeps the game's paint.\nNot in Five-O races."},
+ {'l',"reset_look","Reset rider look"},
+ {'h',"reset_look","Both players back to their own paint, name tag, rider and colours."},
+ {'h',"cheat_win","Player 1 is listed first on the race stats screen, whatever happened in the race."},
+ {'l',"cheat_timer","Stop the race clock"},
+ {'h',"cheat_weapons","Pick up your first weapon and Player 1 gets every weapon.\nRaces only."},
+ {'l',"setup_recommended","Recommended"},
  {'p',"setup_recommended","sports bike"},
- {'l',"setup_classic","Old school"},
+ {'l',"setup_classic","Classic look"},
  {'h',"setup_classic","The PS1 the way you remember it: 4:3, its own frame rate and menus, drawn sharp. Saves and achievements still work.\nCan be changed later in Options > Display."},
  {'p',"setup_classic","chopper"},
- {'l',"setup_high","Fully loaded"}};
+ {'l',"setup_high","High end"}};
 #define TN_HOUSE ((int)(sizeof tn_house/sizeof tn_house[0]))
 
 /* ---- The resolved settings ----------------------------------------------- */
@@ -363,6 +369,10 @@ TN_FN void tn_defaults(RrTuning*t){
     memset(t,0,sizeof *t);
     for(int i=0;i<TN_ITEMS;i++){int p=tn_page_of_num(tn_home(i));if(p>=0&&t->count[p]<TN_ROWS)t->order[p][t->count[p]++]=(short)i;
         tn_copy(t->label[i],TN_LABEL,tn_items[i].label);tn_copy(t->help[i],TN_HELP,tn_items[i].help);}
+    /* Game installation, in its groups (owner, 17 Dec): updates and help, optional extras, game files. */
+    {static const char*const io[]={"updates","report","rr3d_disc","android_app","reimport","prepare_build","open_folder","game_folder","uninstall"};
+     int p=tn_page_of_num(4);if(p>=0){int k=0;for(size_t j=0;j<sizeof io/sizeof*io;j++)for(int i=0;i<TN_ITEMS;i++)if(!strcmp(tn_items[i].id,io[j])&&tn_page_of_num(tn_home(i))==p){t->order[p][k++]=(short)i;break;}
+      for(int i=0;i<TN_ITEMS;i++)if(tn_page_of_num(tn_home(i))==p){int seen=0;for(int q=0;q<k;q++)seen|=t->order[p][q]==i;if(!seen&&k<TN_ROWS)t->order[p][k++]=(short)i;}t->count[p]=k;}}
     for(int p=0;p<TN_PAGES;p++)tn_copy(t->title[p],TN_TITLE,tn_pages[p].title);
     t->lod_n=rr_detail_steps<TN_LOD_MAX?rr_detail_steps:TN_LOD_MAX;for(int i=0;i<t->lod_n;i++)t->lod[i]=rr_detail_percent[i];t->lod_safe=rr_detail_safe<t->lod_n?rr_detail_safe:t->lod_n-1;
     for(int i=0;i<TN_ITEMS;i++)t->picture[i]=-1;memcpy(t->preset,tn_preset_builtin,sizeof t->preset);
@@ -494,6 +504,7 @@ TN_FN void tn_resolve(RrTuning*t,TniFile*f,TniLog*log){
     for(int p=0;p<3;p++){char sec[48];snprintf(sec,sizeof sec,"preset %s",tn_preset_ids[p]);
         for(int k=0;k<TN_PRESET_FIELDS;k++){TniEntry*v=tni_find(f,sec,tn_preset_fields[k].id);if(!v)continue;int x;
             if(tn_preset_parse(t,k,v->val,&x))t->preset[p][k]=x;else tni_log(log,"line %d: [%s] %s: \"%s\" is not one of its values",v->line,sec,tn_preset_fields[k].id,v->val);}}
+    if(!memcmp(t->preset[0],tn_recommended_old,sizeof tn_recommended_old))memcpy(t->preset[0],tn_preset_builtin[0],sizeof t->preset[0]);
     for(int i=0;i<f->n;i++)if(!f->e[i].used)tni_log(log,"line %d: [%s] %s is not a setting this version knows (ignored)",f->e[i].line,f->e[i].sec,f->e[i].key);
 }
 /* The whole file, every value written out, with short explanations. */

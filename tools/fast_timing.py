@@ -52,14 +52,33 @@ import direct_calls   # calls between the game's compiled functions without the 
 # Finish line (route_test.cpp / Wanted): the race overlay's per-player done check 0x800B9574 (v0 = this
 # human's done bit: race record +0x28 finished, or status +0x27 >= 248 out) feeds the end check 0x800B95AC.
 # Wanted's race HUD (solo_modes.cpp hud_enter): the race HUD's entry 0x8005E848.
-WATCHED_PCS = [0x8001A0C0, 0x8001AD30, 0x8001F174, 0x8001F2D4, 0x8002CDC8, 0x8002D058, 0x8002D078, 0x800627BC, 0x80062824,
+# Rider part colours (rider_enhancements.cpp parts_draw): DrawOTag 0x80048DB4, the view's
+# riders already in the primitive ring, not yet sent.
+# HUD bar colours (rider_enhancements.cpp bar_colours): the blocks of the race overlay's six reads of its bar colour
+# table 0x800CC698 (player 0x80060F8C, 0x80061158, 0x8006127C; opponent 0x800618FC, 0x80061A34, 0x80061BF8).
+WATCHED_PCS = [0x80022110, 0x8002578C, 0x80025DB0, 0x8001A0C0, 0x8001AD30, 0x8001F174, 0x8001F2D4, 0x8002CDC8, 0x8002D058, 0x8002D078, 0x800627BC, 0x80062824,
                0x80062AB0, 0x80062C00, 0x80065174, 0x800656A8, 0x800645AC, 0x80064834, 0x80064B74, 0x80064ED8,
                0x80064588, 0x800647F0,
                0x8001B700, 0x80019990, 0x8001B818, 0x8001B840, 0x8001CD5C, 0x8008AB00, 0x80012594, 0x8001C44C,
                0x8001C454, 0x8001C3F4,
                0x80060468, 0x80060470, 0x8006056C, 0x80063824, 0x80063888,
-               0x80067AC4, 0x80068438, 0x800C8B24, 0x800C8CD4, 0x800B95AC, 0x800B9574,
-               0x8005E848]
+               0x80067AC4, 0x80068438, 0x80068468, 0x80068C6C, 0x80068CF8, 0x800C8B24, 0x800C8CD4, 0x800B95AC, 0x800B9574,
+               0x8005E848, 0x80048DB4,
+               0x80060F8C, 0x80061158, 0x8006127C, 0x800618FC, 0x80061A34, 0x80061BF8,
+               0x800131DC, 0x800356D4, 0x80035958, 0x80035E30, 0x80067EA0, 0x80067EC0, 0x8007B484, 0x8007B818,
+               0x8008CDF4, 0x800A2630, 0x800A2448, 0x800A27B4, 0x800A25B8]   # split screen matches solo (pc_services.cpp)
+
+# Updates (20 Dec 2026): the list is compiled into every game code unit, so one new address made every player
+# compile all of the game code again. Units written by split_units name only the addresses they hold
+# (RR_WATCHED, watched_here); a new hook then recompiles just the units it is in, the rest come from ccache.
+_SITE = re.compile(r'cyc_observe\(0x([0-9A-Fa-f]{8})u?\)')
+
+def watched_test(pcs):
+    return ' || '.join(f'(pc) == 0x{p:08X}u' for p in pcs) or '0'
+
+def watched_here(src):
+    here = {int(m, 16) for m in _SITE.findall(src)}
+    return f'#define RR_WATCHED(pc) ({watched_test([p for p in WATCHED_PCS if p in here])})\n'
 
 def _sub(src, old, new, name):
     if src.count(old) != 1:
@@ -142,6 +161,8 @@ def patch_psx_cyc(src):
         "#endif\n", 'psx_cyc.h')
     # Block edges and function exits flush the load-charge batch; it is almost
     # always empty, so test that inline (same early-outs as psx_cyc_batch_flush).
+    tail = "#define psx_cyc_step(c, m) do { if (!__builtin_expect(g_rr_fast_lean, 1)) (psx_cyc_step)((c), (m)); } while (0)\n"
+    src = _sub(src, tail, tail + LEAN_CYC, 'psx_cyc.h')
     for name in ('psx_cyc_bb_defer_end', 'psx_cyc_bb_defer_flush'):
         old = {'psx_cyc_bb_defer_end':
                    "static inline void psx_cyc_bb_defer_end(void) {\n"
@@ -226,6 +247,12 @@ static inline __attribute__((always_inline)) void rr_fast_check_interrupts_at(CP
     g_rr_edge_pc = pc; g_rr_edge_stores = g_guest_store_count; g_rr_edge_mmio = g_mmio_access_count;
 }
 #define psx_check_interrupts_at(cpu, pc) rr_fast_check_interrupts_at((cpu), (pc))
+/* Race-only copies (make_lean): the same edge; 1 once the race switch went off. */
+extern int g_rr_lean_code;
+static inline __attribute__((always_inline)) int rr_lean_edge(CPUState *cpu, uint32_t pc) {
+    rr_fast_check_interrupts_at(cpu, pc);
+    return __builtin_expect(!g_rr_lean_code, 0);
+}
 #endif
 '''
 
@@ -275,15 +302,17 @@ def patch_cpu_state(src):
         "    if (__builtin_expect(g_rr_fast_on, 1) && (g_rr_fast_raw += bcyc) >= 64u) rr_fast_flush();\n"
         "#endif\n"
         "    if (!g_psx_precise_slice) return 0;\n", 'cpu_state.h')
-    watched = ' || '.join(f'pc == 0x{p:08X}u' for p in WATCHED_PCS)
     src = _sub(src,
         "#endif /* PSXRECOMP_CPU_STATE_H */",
         "#if defined(RR_FAST_TIMING) && !defined(PSX_NO_DEBUG_TOOLS)\n"
         "/* Per-block debug observation only where an adapter listens; every site\n"
         " * passes a constant, so all other blocks fold to nothing. */\n"
+        "#ifndef RR_WATCHED   /* game code units name their own (fast_timing.py watched_here) */\n"
+        f"#define RR_WATCHED(pc) ({watched_test(WATCHED_PCS)})\n"
+        "#endif\n"
         "void rr_cyc_observe_watch(uint32_t pc);\n"
         "static inline void rr_cyc_observe_filter(uint32_t pc) {\n"
-        f"    if ({watched}) rr_cyc_observe_watch(pc);\n"
+        "    if (RR_WATCHED(pc)) rr_cyc_observe_watch(pc);\n"
         "}\n"
         "#define debug_server_cyc_observe(pc) rr_cyc_observe_filter(pc)\n"
         "#endif\n"
@@ -364,6 +393,90 @@ def patch_pgxp_hooks(src):
                 PGXP_GATED.replace('@SUFFIX@', PGXP_SUFFIX) +
                 "#define PGXP_LOAD(instr, addr, val)              ((void)0)\n", 'pgxp_hooks.h')
 
+# Race-only copies (19 Dec 2026, PROGRESS-0.15-lowend.md). 30 functions do 73% of the game code's own
+# work in a race, and every instruction of them re-read the race switch from memory (2,500 tests in
+# 0x800251E4 alone), with the stock-timing path behind each one keeping the compiler from holding
+# guest registers across instructions. Each LEAN_FUNCS function (and its hooked copy) is compiled once
+# more with the switch known to be on: NAME__rr_lean / NAME__rr_lean__rr_pgxp. Same instructions, same
+# per-block charge, same edge checks, so guest timing is the same. The switch is tested at entry and at
+# every block edge; when it goes off the copy carries on in the normal function at that block.
+LEAN_FUNCS = {
+    0x800251E4, 0x8006A630, 0x800220A4, 0x80069CF0, 0x8006D350, 0x800A4774, 0x8006DC20, 0x80068468, 0x8006E474, 0x8001034C,
+    0x80075EE0, 0x8006C888, 0x8005D63C, 0x80067064, 0x800644F4, 0x8008AE94, 0x80069784, 0x80069FF0, 0x800413F8, 0x80030530,
+    0x8005E5A4, 0x800B3AD0, 0x80067AC4, 0x80046A30, 0x8001005C, 0x800351EC, 0x80035040, 0x8007AC04, 0x8002E698, 0x8008BA18,
+    0x8003B4D4, 0x800A8498, 0x800BEBA4, 0x80068FCC, 0x80079B20, 0x800881B4}
+LEAN = '__rr_lean'
+LEAN_CYC = r'''
+/* ---- RR race-only copies (RoadRashJailbreak/tools/fast_timing.py make_lean) ---- */
+extern int g_rr_lean_code;   /* race_timing.py: lean timing on, no lockstep or shard recording */
+extern void rr_lean_write_word(uint32_t, uint32_t);   /* memory_fast.py */
+extern void rr_lean_write_half(uint32_t, uint16_t);
+extern void rr_lean_write_byte(uint32_t, uint8_t);
+#define RR_LEAN_LOCALS const uint8_t *const rr_l_ram = g_psx_ram; const uint8_t *const rr_l_scr = g_rr_scratch; const uint32_t rr_l_mask = g_psx_ram_mask; (void)rr_l_ram; (void)rr_l_scr; (void)rr_l_mask;
+static inline __attribute__((always_inline)) const uint8_t *rr_lean_ptr(const uint8_t *ram, const uint8_t *scr, uint32_t mask,
+                                                                        uint32_t addr, uint32_t width) {
+    const uint32_t phys = addr & 0x1FFFFFFFu;
+    if (__builtin_expect(phys < 0x00800000u, 1)) return ram + (phys & mask);
+    if (__builtin_expect(phys - 0x1F800000u <= 0x400u - width, 1)) return scr + (phys - 0x1F800000u);
+    return 0;
+}
+static inline __attribute__((always_inline)) uint32_t rr_lean_word(CPUState *cpu, const uint8_t *p, uint32_t a, uint32_t r, uint32_t m) {
+    if (__builtin_expect(p != 0, 1)) { uint32_t v; memcpy(&v, p, 4); return v; }
+    return psx_cyc_load_word_slow(cpu, a, r, m);
+}
+static inline __attribute__((always_inline)) uint16_t rr_lean_half(CPUState *cpu, const uint8_t *p, uint32_t a, uint32_t r, uint32_t m) {
+    if (__builtin_expect(p != 0, 1)) { uint16_t v; memcpy(&v, p, 2); return v; }
+    return psx_cyc_load_half_slow(cpu, a, r, m);
+}
+static inline __attribute__((always_inline)) uint8_t rr_lean_byte(CPUState *cpu, const uint8_t *p, uint32_t a, uint32_t r, uint32_t m) {
+    if (__builtin_expect(p != 0, 1)) return *p;
+    return (psx_cyc_load_byte)(cpu, a, r, m);
+}
+#define rr_lean_load_word(c, a, r, m) __extension__({ const uint32_t rr_a = (a); rr_lean_word((c), rr_lean_ptr(rr_l_ram, rr_l_scr, rr_l_mask, rr_a, 4u), rr_a, (r), (m)); })
+#define rr_lean_load_half(c, a, r, m) __extension__({ const uint32_t rr_a = (a); rr_lean_half((c), rr_lean_ptr(rr_l_ram, rr_l_scr, rr_l_mask, rr_a, 2u), rr_a, (r), (m)); })
+#define rr_lean_load_byte(c, a, r, m) __extension__({ const uint32_t rr_a = (a); rr_lean_byte((c), rr_lean_ptr(rr_l_ram, rr_l_scr, rr_l_mask, rr_a, 1u), rr_a, (r), (m)); })
+static inline __attribute__((always_inline)) int rr_lean_slice(CPUState *cpu, uint32_t block, uint32_t bcyc, int side) {
+    if ((g_rr_fast_raw += bcyc) >= 64u) rr_fast_flush();
+    return __builtin_expect(g_psx_precise_slice, 0) ? psx_slice_block_impl(cpu, block, bcyc, side) : 0;
+}
+'''
+
+_LEAN_DROP = re.compile(r'^    (?:psx_cyc_step|psx_icache_fetch|psx_muldiv_stall|psx_muldiv_set|psx_gte_stall|psx_gte_read)\(cpu.*\);\n', re.M)
+_LEAN_EDGE = re.compile(r'psx_check_interrupts_at\(cpu, (0x[0-9A-F]{8}u)\);(\s*goto block_[0-9A-F]{8};)')
+
+def make_lean(body, normal):
+    """The race-only form of one generated body; `normal` is the function it hands over to."""
+    cases = set(re.findall(r'^            case (0x[0-9A-F]{8}u): goto block_', body, re.M))
+    body = _LEAN_DROP.sub('', body)
+    for w in ('word', 'half', 'byte'): body = body.replace(f'psx_cyc_load_{w}(', f'rr_lean_load_{w}(')
+    for w in ('word', 'half', 'byte'): body = body.replace(f'cpu->write_{w}(', f'rr_lean_write_{w}(')   # memory_fast.py
+    body = body.replace('psx_slice_block(', 'rr_lean_slice(')
+    body = _LEAN_EDGE.sub(lambda m: (f'if (rr_lean_edge(cpu, {m[1]})) {{ cpu->pc = {m[1]}; {normal}(cpu); return; }}' if m[1] in cases
+                                     else f'(void)rr_lean_edge(cpu, {m[1]});') + m[2], body)
+    if re.search(r'\bpsx_(?:cyc_step|icache_fetch|muldiv_\w+|gte_stall|gte_read)\(', body):
+        raise RuntimeError(f'fast_timing/make_lean: {normal} has a timing call in a new form')
+    # declared inside: split_pieces cuts right before a definition
+    return f'    extern void {normal}(CPUState* cpu);\n    RR_LEAN_LOCALS\n' + body
+
+_LEAN_DEF = re.compile(r'^(?:__attribute__[^\n]*?)?void ((\w*func_([0-9A-F]{8}))(__rr_pgxp)?)\(CPUState\* cpu\)\n\{\n', re.M)
+
+def add_lean_copies(src):
+    """A race-only copy of every LEAN_FUNCS function (plain and hooked) in one unit."""
+    out, pos, n = [], 0, 0
+    for m in _LEAN_DEF.finditer(src):
+        if int(m[3], 16) not in LEAN_FUNCS or m.start() < pos: continue
+        end = src.find('\n}\n', m.end() - 1); body = src[m.end():end + 1]
+        name = m[2] + LEAN + (m[4] or '')
+        hand = ''   # the plain function's own test for the hooked copy stays first
+        g = re.match(r'    extern void \w+__rr_pgxp\(CPUState\* cpu\);\n[^\n]*\n', body)
+        if g: hand, body = g[0], body[g.end():]
+        out += [src[pos:m.start()],
+                f'__attribute__((noinline, section(".text$zrrlean"))) void {name}(CPUState* cpu)\n{{\n{make_lean(body, m[1])}}}\n',
+                m[0], hand, f'    extern void {name}(CPUState* cpu);\n    if (__builtin_expect(g_rr_lean_code, 1)) {{ {name}(cpu); return; }}\n',
+                body, '}\n']
+        pos = end + 3; n += 1
+    return ''.join(out) + src[pos:], n
+
 # Generated function definitions: "void NAME(CPUState* cpu)\n{\n" ... "\n}\n" at column 0
 # (bodies are indented; no static locals). NAME ends in the PS1 address.
 _DEF = re.compile(r'^(?:static )?void (\w*func_([0-9A-F]{8}))\(CPUState\* cpu\)\n\{\n', re.M)
@@ -439,7 +552,7 @@ def prune_load_hooks(body):
 NOUSE_DEF = ('#ifndef PGXP_LOAD_NOUSE   /* fast_timing.py prune_load_hooks */\n'
              '#define PGXP_LOAD_NOUSE(instr, addr, val) ((void)(addr))\n#endif\n')
 
-_DC_PLAIN = re.compile(r'(rr_dc_call\(cpu, [^\n]*?u), 0\)\) goto block_')
+_DC_PLAIN = re.compile(r'(rr_dc_call(?:_ov|_mo)?\(cpu, [^\n]*?u), 0\)\) goto block_')
 
 def split_vertex_path(src, origin_dir=None):
     """Two copies of every PGXP_FULL_FUNCS function in one generated unit (see above).
@@ -502,6 +615,18 @@ def split_pieces(src, name):
 # Main-EXE units (SLUS_010.53_full_*.c) get direct calls first (direct_calls.py), so the
 # vertex-path copies carry them too.
 _MAIN_UNIT = re.compile(r'SLUS_010\.53_full_\d+\.c$')
+_OV_UNIT = re.compile(r'overlays_static_\d+\.c$')   # overlay units: direct calls too (16 Dec 2026)
+
+# Split screen matches solo (18 Dec 2026, pc_services.cpp "Two players drawn as one player is"): exe
+# 0x80025E88 gives bikes and riders their real shadow (0x80025EE0) with one player and a flat blob
+# (0x80026960) with two. Two-player races take the one-player side.
+_SHADOW_TEST = 'int _bc_80025E88 = (cpu->gpr[3] != cpu->gpr[2]);'
+
+def match_solo(src, name):
+    blocks = len(re.findall(r'^block_80025E74:', src, re.M))
+    if src.count(_SHADOW_TEST) != blocks:
+        raise RuntimeError(f'fast_timing/match_solo: {name} has {blocks} shadow blocks, {src.count(_SHADOW_TEST)} tests')
+    return src.replace(_SHADOW_TEST, 'extern int rr_two_player_match(void); int _bc_80025E88 = (cpu->gpr[3] != cpu->gpr[2]) && !rr_two_player_match();')
 
 def split_units(out_dir, files, pieces=True, vertex=True):
     """Generated units with vertex-path functions are written split into out_dir, and big
@@ -510,13 +635,23 @@ def split_units(out_dir, files, pieces=True, vertex=True):
     Used by build_rr.py (one unit at a time, no pieces) and runtime-CMakeLists.txt."""
     out_dir = pathlib.Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True); result = []
     rows = {}
+    main_units = [pathlib.Path(f) for f in files if _MAIN_UNIT.search(pathlib.Path(f).name)]
+    ov_rows = direct_calls.dispatch_table(main_units[0].parent / 'SLUS_010.53_dispatch.c') if main_units else None
     for f in map(pathlib.Path, files):
         src, dc = f.read_text(encoding='latin-1'), 0
         if _MAIN_UNIT.search(f.name):
             table = f.parent / 'SLUS_010.53_dispatch.c'
             if table not in rows: rows[table] = direct_calls.dispatch_table(table)
             src, dc, _ = direct_calls.transform_unit(src, rows[table], set(PGXP_FULL_FUNCS) if vertex else ())
+            src = match_solo(src, f.name)
+        elif ov_rows is not None and _OV_UNIT.search(f.name):
+            src, dc, _ = direct_calls.transform_ov_unit(src, ov_rows, set(PGXP_FULL_FUNCS) if vertex else ())
+        elif ov_rows is not None and f.name == 'overlays_static.c':
+            src, dc = direct_calls.patch_overlay_dispatch(src), 1
         src, n = split_vertex_path(src, f.parent) if vertex else (src, 0)
+        if vertex and (_MAIN_UNIT.search(f.name) or _OV_UNIT.search(f.name)):
+            src, lean = add_lean_copies(src); dc += lean
+        if _SITE.search(src): dc += 1   # always written, with its own RR_WATCHED
         parts = split_pieces(src, f.name) if pieces else [src]
         if not n and not dc and len(parts) == 1:
             result.append(f); continue
@@ -525,6 +660,7 @@ def split_units(out_dir, files, pieces=True, vertex=True):
                             if (f.parent / i[1]).exists() else i[0], p, flags=re.M) for p in parts]
         names = [f.name] if len(parts) == 1 else [f'{f.stem}_p{i:02d}{f.suffix}' for i in range(len(parts))]
         for piece, piece_name in zip(parts, names):
+            piece = watched_here(piece) + piece
             dst = out_dir / piece_name
             if not dst.exists() or dst.read_text(encoding='latin-1') != piece: dst.write_text(piece, encoding='latin-1')
             result.append(dst)

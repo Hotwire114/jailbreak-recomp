@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "note": "Android app build (tools/build_android.py): Google's NDK r30, downloaded on the player's PC only after they accept licences/android-sdk-license.txt. Sizes and SHA-1 as Google publishes them (repository2-3.xml, ndk;30.0.16248370); SHA-256 where measured.",
+  "ndk": {
+    "version": "30.0.16248370",
+    "folder": "android-ndk-r30",
+    "windows": {
+      "file": "android-ndk-r30-windows.zip",
+      "url": "https://dl.google.com/android/repository/android-ndk-r30-windows.zip",
+      "size": 727980788,
+      "sha1": "9bf167a1985fa7d4a036186b78f702eab9179408",
+      "sha256": "b830098aaf18b67a42eb831c404e15e5f2990a474f054ac145b0bc957ac6d729"
+    },
+    "linux": {
+      "file": "android-ndk-r30-linux.zip",
+      "url": "https://dl.google.com/android/repository/android-ndk-r30-linux.zip",
+      "size": 738633529,
+      "sha1": "5107f898313790e449e87eee2183d9a20602dee9"
+    }
+  },
+  "abi": "arm64-v8a",
+  "min_android_api": 29
+}

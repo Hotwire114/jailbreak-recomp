@@ -71,12 +71,35 @@ STOP_NEW = ('    s_io_running = 0;\n'
             '    if (s_listen != SOCK_INVALID) {\n'
             '        sock_close(s_listen);\n')
 
+# The function entry and exit logs (two 32 MB rings, written at every call and dispatch, read only by debug
+# commands and freeze reports) pushed the game's own data out of the processor's caches for nothing. Off unless
+# RR_FN_TRACE=1 (19 Dec 2026); every reader already copes with the rings missing.
+FN_LOG = ('    if (!s_fn_entry) s_fn_entry = (FnEntryEntry *)calloc(FN_TRACE_CAP, sizeof(FnEntryEntry));\n'
+          '    if (!s_fn_exit)  s_fn_exit  = (FnExitEntry *)calloc(FN_EXIT_TRACE_CAP, sizeof(FnExitEntry));\n')
+FN_LOG_NEW = ('    { const char *rr_fn = getenv("RR_FN_TRACE");   /* RR: off for players */\n'
+              '      if (rr_fn && *rr_fn == \'1\') {\n' + FN_LOG + '      } }\n')
+
+# Each compiled function entry then still walked the other developer records (focus rings): same switch.
+FN_ENTRY = ('    if (s_fmv_quiet) return;\n    ls_suppress_begin();\n'
+            '    if (s_synth_recurse_armed) { s_synth_recurse_armed = 0; psx_synth_recurse(0); }\n')
+FN_ENTRY_NEW = ('    if (s_fmv_quiet) return;\n'
+                '    if (!s_fn_entry && !s_synth_recurse_armed) { cyc_watch_observe(func_addr & 0x1FFFFFFFu); return; }   /* RR: RR_FN_TRACE=1 */\n'
+                '    ls_suppress_begin();\n'
+                '    if (s_synth_recurse_armed) { s_synth_recurse_armed = 0; psx_synth_recurse(0); }\n')
+
+# The frame number (s_frame_count) is counted here, after a return taken when the server never opened: in the public
+# release it stood still but for videos (21 Dec 2026), and what is timed by it with it: the mouse in the menus, Big
+# Game's presses. Counted now either way.
+FRAME = '    if (!s_frame_history) return;\n    if (!s_cpu) return;\n\n    uint32_t idx = (uint32_t)(s_frame_count % FRAME_HISTORY_CAP);\n'
+FRAME_NEW = ('    if (!s_frame_history || !s_cpu) { s_history_count = s_frame_count + 1; s_frame_count++; return; }   /* RR: count it */\n'
+             '\n    uint32_t idx = (uint32_t)(s_frame_count % FRAME_HISTORY_CAP);\n')
+
 def extend(source):
-    for old in (ANCHOR, QUIT, INCLUDE, SREG, STOP):
+    for old in (ANCHOR, QUIT, INCLUDE, SREG, STOP, FN_LOG, FN_ENTRY, FRAME):
         if source.count(old) != 1:
             raise ValueError('debug_server.c changed: review ' + repr(old[:40]))
     source = source.replace(QUIT, QUIT_NEW).replace(INCLUDE, INCLUDE_NEW).replace(SREG, SREG_NEW)
-    source = source.replace(STOP, STOP_NEW)
+    source = source.replace(STOP, STOP_NEW).replace(FN_LOG, FN_LOG_NEW).replace(FN_ENTRY, FN_ENTRY_NEW).replace(FRAME, FRAME_NEW)
     return source.replace(ANCHOR, GUARD + ANCHOR)
 
 if __name__ == '__main__':

@@ -32,7 +32,7 @@ def main(args):
         if ext not in ('.obj', '.o', '.a') or token.startswith('-') or not os.path.isfile(token): return token
         target = f'{INPUTS}/{count:04d}{ext}'; count += 1
         try: os.link(token, target)
-        except OSError: shutil.copyfile(token, target)
+        except (OSError, AttributeError): shutil.copyfile(token, target)   # Termux Python: no os.link
         return target
     out = []
     for a in args:

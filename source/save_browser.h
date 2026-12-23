@@ -129,11 +129,36 @@ static void sb_scan(void){
     if(h!=INVALID_HANDLE_VALUE){do{if(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)continue;wchar_t p[32768],rel[MAX_PATH+16];swprintf(rel,MAX_PATH+16,L"library\\%ls",fd.cFileName);sb_path(p,rel);size_t n=0;unsigned char*m=sb_read(p,&n,128+15*SB_BLOCK);if(m)sb_add(0,fd.cFileName,m,n,fd.ftLastWriteTime);}while(FindNextFileW(h,&fd));FindClose(h);}
     sb_scan_quick();sb_scan_tick=GetTickCount();
 }
-static void sb_refresh(void){if(!sb_scan_tick||GetTickCount()-sb_scan_tick>1500)sb_scan();}
+/* Big Game (owner, 17 Dec: "listed as big game and that people can start a new game"): its career is kept
+ * in launcher.ini [biggame] (written by the game, solo_modes.cpp bg_save), shown on the SAVES page under
+ * Quick resume: a summary row and, once a career is started, "New Big Game career" (select twice; the old
+ * career's keys are copied to saves/backups/big-game/<time>.ini first). Clearing the section makes the
+ * game start a fresh career ($5,000, no bike, Level 1) the next time Big Game is opened. */
+static int sb_confirmed(void);
+static struct {int started,level,cash,won,races,wins,busts,wrecks,bike;} sb_big;
+static void sb_big_read(void){sb_big.started=GetPrivateProfileIntW(L"biggame",L"started",0,ini)!=0;sb_big.level=GetPrivateProfileIntW(L"biggame",L"level",0,ini);
+    sb_big.cash=(int)GetPrivateProfileIntW(L"biggame",L"cash",5000,ini);sb_big.won=GetPrivateProfileIntW(L"biggame",L"won",0,ini)!=0;sb_big.races=GetPrivateProfileIntW(L"biggame",L"races",0,ini);
+    sb_big.wins=GetPrivateProfileIntW(L"biggame",L"wins",0,ini);sb_big.busts=GetPrivateProfileIntW(L"biggame",L"busts",0,ini);sb_big.wrecks=GetPrivateProfileIntW(L"biggame",L"wrecks",0,ini);
+    sb_big.bike=(int)GetPrivateProfileIntW(L"biggame",L"bike",-1,ini);if(sb_big.level<0||sb_big.level>3)sb_big.level=0;}
+static int sb_big_rows(void){return sb_big.started?2:1;}
+static int sb_big_item(int item){return item>=1&&item<=sb_big_rows()?item:0;}   /* 1 the summary, 2 Start a new career */
+static void sb_money(int v,wchar_t*out,size_t cap){wchar_t d[16];swprintf(d,16,L"%d",v<0?-v:v);int n=(int)wcslen(d),k=0;wchar_t t[24];if(v<0)t[k++]=L'-';t[k++]=L'$';
+    for(int i=0;i<n;i++){t[k++]=d[i];if((n-1-i)%3==0&&i<n-1)t[k++]=L',';}t[k]=0;wcsncpy(out,t,cap);}
+static void sb_big_new(void){
+    if(sb_game_running()){notice(L"CLOSE YOUR GAME BEFORE STARTING A NEW BIG GAME CAREER");return;}
+    if(!sb_confirmed())return;
+    static wchar_t keys[32768];DWORD n=GetPrivateProfileSectionW(L"biggame",keys,32768,ini);
+    wchar_t dir[32768],path[32768],stamp[32],name[64];sb_path(dir,L"backups\\big-game");ensure(dir);sb_stamp(stamp,32);swprintf(name,64,L"%ls.ini",stamp);join(path,dir,name);
+    /* key=value lines, one by one (WritePrivateProfileStringW also works on Linux). */
+    for(wchar_t*k=keys;n&&*k;k+=wcslen(k)+1){wchar_t*eq=wcschr(k,L'=');if(!eq)continue;*eq=0;int ok=WritePrivateProfileStringW(L"biggame",k,eq+1,path);*eq=L'=';
+        if(!ok){notice(L"THE OLD CAREER COULD NOT BE BACKED UP - NOTHING CHANGED");return;}}
+    WritePrivateProfileStringW(L"biggame",NULL,NULL,ini);sb_big_read();selected=1;
+    notice(L"NEW BIG GAME CAREER - THE OLD ONE IS IN saves\\backups\\big-game");}
+static void sb_refresh(void){if(!sb_scan_tick||GetTickCount()-sb_scan_tick>1500){sb_scan();sb_big_read();}}
 static int sb_card_rows(int c){int n=0;for(int i=0;i<sb_count;i++)n+=sb_saves[i].where==c;return n?n:1;}
 /* SAVES rows: Quick resume, card 1 saves (or an empty row), card 2, library, import, folder. */
-static int sb_saves_rows(void){int n=1+sb_card_rows(1)+sb_card_rows(2);for(int i=0;i<sb_count;i++)n+=!sb_saves[i].where;return n+2;}
-static int sb_row_save(int item,int*empty_card){*empty_card=0;if(item<1)return -1;item--;
+static int sb_saves_rows(void){int n=1+sb_big_rows()+sb_card_rows(1)+sb_card_rows(2);for(int i=0;i<sb_count;i++)n+=!sb_saves[i].where;return n+2;}
+static int sb_row_save(int item,int*empty_card){*empty_card=0;if(item<1)return -1;item-=1+sb_big_rows();if(item<0)return -1;
     for(int c=1;c<=2;c++){int first=1;for(int i=0;i<sb_count;i++)if(sb_saves[i].where==c){if(!item)return i;item--;first=0;}if(first){if(!item){*empty_card=c;return -1;}item--;}}
     for(int i=0;i<sb_count;i++)if(!sb_saves[i].where){if(!item)return i;item--;}return -2-item;}
 /* The profiles inside a Road Rash save (PROGRESS-0.15-saves.md): 10 slots of
@@ -188,6 +213,9 @@ static int sb_row(int item,wchar_t*label,wchar_t*value,size_t cap){
         case SB_DELETE:wcsncpy(label,L"Delete",cap);wcsncpy(value,confirm?L"Select again to delete":L"A backup is kept",cap);break;}
         return ROW_ACTION;}
     if(item==0){wcsncpy(label,L"Quick resume",cap);swprintf(value,cap,L"%d of %d used",sb_quick_used(),SB_QUICK_SLOTS);return ROW_MENU;}
+    if(sb_big_item(item)==1){wcsncpy(label,L"Big Game",cap);if(!sb_big.started)wcsncpy(value,L"Not started",cap);else if(sb_big.won)wcsncpy(value,L"Complete",cap);
+        else{wchar_t m[24];sb_money(sb_big.cash,m,24);swprintf(value,cap,L"Level %d of 4, %ls",sb_big.level+1,m);}return ROW_INFO;}
+    if(sb_big_item(item)==2){wcsncpy(label,L"New Big Game career",cap);wcsncpy(value,confirm?L"Select again to start over":L"A backup is kept",cap);return ROW_ACTION;}
     int empty,i=sb_row_save(item,&empty);
     if(i>=0){SbSave*s=sb_saves+i;if(s->where)swprintf(label,cap,L"Card %d",s->where);else sb_library_name(s->file,label,cap);sb_short(s->date,value,cap);return ROW_MENU;}
     if(empty){swprintf(label,cap,L"Card %d",empty);wcsncpy(value,sb_card_ok[empty-1]?L"No Road Rash save":L"Not created yet",cap);return ROW_INFO;}
@@ -208,6 +236,11 @@ static const wchar_t*sb_help(void){
             case SB_DELETE:what=L"Moves it to the backups folder. Select twice to confirm.";break;}
         wchar_t prof[400];if(!sb_profiles(s,prof,400,2))wcscpy(prof,L"No profiles saved yet");
         swprintf(sb_detail,800,L"%ls\n%ls, %ls\n%ls",prof,where,when,what);return sb_detail;}
+    if(sb_big_item(selected)==1){if(!sb_big.started)return L"Big Game (Beta): race for cash and buy better bikes.\nStart it from Solo > Big Game (Beta). Your career saves on this PC after every race.";
+        const wchar_t*rank[4]={L"Grunt",L"Lieutenant",L"Captain",L"Captain, must win"};wchar_t m[24];sb_money(sb_big.cash,m,24);
+        swprintf(sb_detail,800,L"%ls. Level %d of 4 (%ls). Cash %ls. %ls.\n%d races, %d wins, %d busts, %d wrecks.\nSaved on this PC after every race. Play it from Solo > Big Game (Beta).",
+            sb_big.won?L"Big Game complete":L"Career in progress",sb_big.level+1,rank[sb_big.level],m,sb_big.bike>=0?L"Has a bike":L"No bike yet",sb_big.races,sb_big.wins,sb_big.busts,sb_big.wrecks);return sb_detail;}
+    if(sb_big_item(selected)==2)return L"Starts Big Game again: Level 1, $5,000 and no bike.\nYour current career is copied to saves\\backups\\big-game first. Select twice to confirm.";
     int empty,i=sb_row_save(selected,&empty);
     if(selected==0)return L"Resume a race from the pause menu's player save slots.\nIn a race: pause, choose OPTIONS > Quick resume.";
     if(i>=0){SbSave*s=sb_saves+i;sb_when(s->date,when,64);wchar_t prof[400];if(!sb_profiles(s,prof,400,3))wcscpy(prof,L"No profiles saved yet");
@@ -305,6 +338,7 @@ static void sb_action(void){
     if(page==SB_PAGE_QUICK){sb_quick_resume(selected);return;}
     if(page==SB_PAGE_SAVES){
         if(selected==0){open_page(SB_PAGE_QUICK);return;}
+        if(sb_big_item(selected)==2){sb_big_new();return;}if(sb_big_item(selected))return;
         int empty,i=sb_row_save(selected,&empty);if(i>=0){sb_cur=i;open_page(SB_PAGE_SAVE);return;}
         if(i==-2)sb_import();else if(i==-3){wchar_t p[32768];sb_path(p,L"");ensure(p);ShellExecuteW(mainwindow,L"open",p,NULL,NULL,SW_SHOWNORMAL);}return;}
     int a[8],n=sb_actions(a);if(selected<0||selected>=n)return;SbSave*s=sb_saves+sb_cur;int act=a[selected];

@@ -7,14 +7,18 @@ namespace rrpc {
 bool netplay();
 // Session setup both PCs agreed on before the game started (launcher Online
 // page handshake, file RR_NET_SESSION). Seat 0 = host (Player 1), 1 = guest.
-struct NetSeat {char name[9];bool rename;int voice,paint,tag,outfit,colour;int bike[3];};   // bike: per rank (0 Grunt, 1 Lieutenant, 2 Captain), -1 random
+struct NetSeat {char name[9];bool rename;int voice,paint,tag,outfit,colour,part[9];int bike[3];};   // bike: per rank (0 Grunt, 1 Lieutenant, 2 Captain), -1 random
 struct NetSession {
     NetSeat seat[2];
     int race,seed;   // the room's vote (race id 1-18) and a shared seed; 0: the players choose in the game
     // The host's settings that change game state.
     int motion,aspect,lod_percent,draw,fast_loading,larger_text;
+    bool rr3d;   // a player wears a Road Rash 3D rider and every PC has the same ones (launcher.c net_write_session)
 };
 const NetSession* net_session();   // null offline; online without a file: neutral (everything stock)
+// Road Rash 3D riders may be shown: always offline; online only when the session
+// says every PC has them, else every PC shows the original rider instead.
+bool net_rr3d();
 // The game's VBlank counter (gp+0x7E0 = 0x8005B46C, 60/s also in 120 FPS races).
 uint32_t guest_vblanks();
 // Milliseconds for the PC layer's short windows: the wall clock offline, the

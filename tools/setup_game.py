@@ -41,6 +41,25 @@ def status(message):
     STATUS.write_text(message, encoding='utf-8')
     print(message, flush=True)
     if not message.startswith(('SETUP FAILED', 'Verified cached')): STEP[0] = message.split(':')[0]
+# One setup per game folder. A second one, started while the first still ran unseen, broke both builds
+# (22 Dec). The lock is the system's own, so it goes when this process ends, however it ends.
+def _one_setup():
+    try: f = open(DATA / 'setup.lock', 'a+')
+    except OSError: return True
+    try:
+        if os.name == 'nt':
+            import msvcrt; f.seek(0); msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl; fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close(); return None
+    return f
+_LOCK = _one_setup()
+if _LOCK is None:
+    # Only the launcher's line: the running setup's log and step are left alone.
+    print('setup is already running in this folder', flush=True)
+    STATUS.write_text('SETUP FAILED: Setup is already running for this game folder. Give it a few minutes to finish, then choose Run setup again.', encoding='utf-8')
+    sys.exit(3)
 with open(LOG, 'a', encoding='utf-8') as _f: _f.write(setup_report.header('setup_game.py', PACKAGE, DATA, args.workspace) + '\n')
 
 NEED_GB = 8   # build folders, the two games and the compile cache (about 3 GB measured, cache up to 5 GB)

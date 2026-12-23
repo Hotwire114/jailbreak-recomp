@@ -14,15 +14,24 @@
  * <name>.old-update (Windows allows renaming the running launcher) and the new file put
  * in its place. The new launcher starts and the old files are deleted on its next start.
  * launcher.ini [update] check=0 turns the automatic check off; the button still works. */
-#define RR_VERSION "1.2.9"
+#ifndef RR_VERSION   /* the packagers pass it too */
+#define RR_VERSION "1.3.0"
+#endif
 #define RR_UPDATE_API "https://api.github.com/repos/Hotwire114/jailbreak-recomp/releases/latest"
 #define RR_UPDATE_PAGE L"https://github.com/Hotwire114/jailbreak-recomp/releases/latest"
+/* The player package for this system: JailbreakRecomp_<version><UPD_SUFFIX>. Linux unpacks it with tar. */
+#ifdef _WIN32
+#define UPD_SUFFIX ".zip"
+#else
+#define UPD_SUFFIX "_Linux.tar.gz"
+#endif
 
-static char update_url[1024],update_sha[65];static unsigned long long update_size;
+static char update_url[1024],update_sha[65],update_newest[16];   /* update_newest: the newest release the last check saw */static unsigned long long update_size;
 static volatile LONG update_checking;static int update_manual;
 static HANDLE update_thread;
 static int update_preconfirmed;   /* the pop-up already asked: update_install skips its own question */
 static void update_install(void);
+static int data_root_given;   /* launcher_folder.h: started with --data-root */
 static int setup_clean;   /* build_game: clear the old build folders first (Run setup again) */
 
 static int version_newer(const char*a,const char*b){int x[3]={0},y[3]={0};sscanf(a,"%d.%d.%d",x,x+1,x+2);sscanf(b,"%d.%d.%d",y,y+1,y+2);
@@ -41,8 +50,8 @@ static int update_query(void){
     char newest[16]="";update_url[0]=update_sha[0]=0;update_size=0;
     for(const char*p=assets;(p=json_value(p,end,"name"))!=NULL;p++){
         char name[128];if(!json_copy(p,name,sizeof name))continue;
-        size_t len=strlen(name);if(strncmp(name,"JailbreakRecomp_",16)||len<21||_stricmp(name+len-4,".zip"))continue;
-        char ver[16];size_t vl=len-20;if(vl>=sizeof ver)continue;memcpy(ver,name+16,vl);ver[vl]=0;
+        size_t len=strlen(name),sl=strlen(UPD_SUFFIX);if(strncmp(name,"JailbreakRecomp_",16)||len<17+sl||_stricmp(name+len-sl,UPD_SUFFIX))continue;
+        char ver[16];size_t vl=len-16-sl;if(vl>=sizeof ver)continue;memcpy(ver,name+16,vl);ver[vl]=0;
         if(strspn(ver,"0123456789.")!=vl||(newest[0]&&!version_newer(ver,newest)))continue;
         /* This asset's fields come after its name and before the next asset's name. */
         const char*next=json_value(p+1,end,"name");const char*stop=next?next:end;
@@ -52,6 +61,7 @@ static int update_query(void){
         update_sha[0]=0;if(json_copy(d,digest,sizeof digest)&&!strncmp(digest,"sha256:",7)&&strlen(digest)==71)strcpy(update_sha,digest+7);
     }
     if(!newest[0])return -1;
+    strcpy(update_newest,newest);
     if(!version_newer(newest,RR_VERSION))return 0;
     MultiByteToWideChar(CP_UTF8,0,newest,-1,update_version,16);return 1;
 }
@@ -72,6 +82,8 @@ static void update_check_daily(void){
 /* WM_APP+3: r = query result + 1. */
 static void update_checked(int r){
     update_checking=0;
+    /* Remembered for the main menu's version line ("latest" / "update available"). */
+    if(r==1||r==2){wchar_t w[16];MultiByteToWideChar(CP_UTF8,0,update_newest,-1,w,16);WritePrivateProfileStringW(L"update",L"newest",w,ini);}
     if(r==2){wchar_t t[160];swprintf(t,160,L"VERSION %ls IS AVAILABLE — GAME INSTALLATION > UPDATE TO %ls",update_version,update_version);if(!busy||update_manual)notice(t);
         /* A pop-up, when the launcher is on screen and free (not while setup, a mod check or
          * "Straight to game" runs): Yes updates now, No leaves it for Game installation. */
@@ -111,18 +123,27 @@ static unsigned __stdcall update_cleanup_worker(void*arg){(void)arg;Sleep(4000);
 static wchar_t update_error[200];
 static unsigned __stdcall update_install_worker(void*arg){
     (void)arg;wchar_t dir[32768],zip[32768],partial[32768],stage[32768],root[32768];
-    join(dir,store,L"downloads");ensure(dir);swprintf(zip,32768,L"%ls\\JailbreakRecomp_%ls.zip",dir,update_version);swprintf(partial,32768,L"%ls.partial",zip);
+    join(dir,store,L"downloads");ensure(dir);swprintf(zip,32768,L"%ls\\JailbreakRecomp_%ls%hs",dir,update_version,UPD_SUFFIX);swprintf(partial,32768,L"%ls.partial",zip);
     char size[32];snprintf(size,sizeof size,"%llu",update_size);
     if(!archive_ok(zip,size,update_sha)){int got=0;
         for(int attempt=1;attempt<=3&&!got;attempt++){got=http_download(update_url,partial)&&archive_ok(partial,size,update_sha);if(!got)Sleep(2000);}
         if(!got||!MoveFileExW(partial,zip,MOVEFILE_REPLACE_EXISTING)){DeleteFileW(partial);wcscpy(update_error,L"The update could not be downloaded, or it did not match GitHub's checksum. Nothing was changed.");return 1;}}
     join(stage,store,L"update-stage");remove_tree(stage);ensure(stage);char why[300];
-    if(!zip_extract(zip,stage,NULL,why,sizeof why)){remove_tree(stage);wcscpy(update_error,L"The update could not be unpacked. Nothing was changed.");return 1;}
-    join(root,stage,L"JailbreakRecomp");wchar_t exe[32768];join(exe,root,L"RoadRashJailbreak.exe");
+#ifdef _WIN32
+    if(!zip_extract(zip,stage,NULL,why,sizeof why)){
+#else
+    char za[4096],sa[4096];lx_path(zip,za,sizeof za);lx_path(stage,sa,sizeof sa);char*tar[]={"tar","-xzf",za,"-C",sa,NULL};(void)why;
+    if(!lx_run(tar)){
+#endif
+        remove_tree(stage);wcscpy(update_error,L"The update could not be unpacked. Nothing was changed.");return 1;}
+    join(root,stage,L"JailbreakRecomp");wchar_t exe[32768];join(exe,root,L"RoadRashJailbreak" RR_EXE);
     if(!exists(exe)){remove_tree(stage);wcscpy(update_error,L"The download is not a Jailbreak Recomp package. Nothing was changed.");return 1;}
     upd_stage=root;
     if(!upd_walk(root,L"",upd_copy_new)){upd_walk(appdir,L"",upd_drop_new);remove_tree(stage);wcscpy(update_error,L"The update could not be copied into the launcher's folder. Nothing was changed.");return 1;}
     int ok=upd_walk(root,L"",upd_swap);remove_tree(stage);
+#ifndef _WIN32
+    {wchar_t me[32768];char m[4096];join(me,appdir,L"RoadRashJailbreak");lx_path(me,m,sizeof m);chmod(m,0755);}   /* copies lose the run permission */
+#endif
     if(!ok){wcscpy(update_error,L"The update was only partly installed. Download the release from GitHub and extract it over this folder.");return 1;}
     DeleteFileW(zip);return 0;
 }
@@ -132,7 +153,7 @@ static void update_install(void){
     if(!update_sha[0]){notice(L"GitHub did not list a checksum for this update. Download it from the releases page instead.");ShellExecuteW(mainwindow,L"open",RR_UPDATE_PAGE,NULL,NULL,SW_SHOWNORMAL);return;}
     wchar_t probe[32768];join(probe,appdir,L"update-write-test.tmp");HANDLE h=CreateFileW(probe,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,NULL);
     if(h==INVALID_HANDLE_VALUE){MessageBoxW(mainwindow,L"The launcher's folder can't be changed from here (for example, it is in Program Files).\nThe releases page opens instead: download the new version and extract it over this folder.",L"Update",MB_ICONINFORMATION);ShellExecuteW(mainwindow,L"open",RR_UPDATE_PAGE,NULL,NULL,SW_SHOWNORMAL);return;}
-    CloseHandle(h);
+    CloseHandle(h);DeleteFileW(probe);
     wchar_t text[600];swprintf(text,600,L"Update to version %ls?\n\nThe launcher downloads it from GitHub (%llu MB), checks it and restarts.\nYour saves, settings and installed game are kept. If the game itself changed, it rebuilds once when you next press Play.",update_version,(update_size+(1<<20)-1)>>20);
     if(!update_preconfirmed&&MessageBoxW(mainwindow,text,L"Update",MB_YESNO|MB_ICONQUESTION)!=IDYES)return;
     uintptr_t t=_beginthreadex(NULL,0,update_install_worker,NULL,0,NULL);if(!t){notice(L"The update could not start.");return;}
@@ -143,7 +164,9 @@ static void update_poll(void){
     if(!update_thread)return;DWORD code;if(!GetExitCodeThread(update_thread,&code)||code==STILL_ACTIVE)return;
     CloseHandle(update_thread);update_thread=NULL;busy=0;
     if(code){notice(update_error);MessageBoxW(mainwindow,update_error,L"Update",MB_ICONWARNING);return;}
-    wchar_t exe[32768],cmd[32800];join(exe,appdir,L"RoadRashJailbreak.exe");swprintf(cmd,32800,L"\"%ls\" --launcher --second-instance",exe);
+    wchar_t exe[32768],cmd[32800];join(exe,appdir,L"RoadRashJailbreak" RR_EXE);swprintf(cmd,32800,L"\"%ls\" --launcher --second-instance",exe);
+    /* Started on another data folder (--data-root): the new launcher keeps it. */
+    if(data_root_given){size_t n=wcslen(cmd);swprintf(cmd+n,32800-n,L" --data-root \"%ls\"",store);}
     STARTUPINFOW si={0};PROCESS_INFORMATION pi={0};si.cb=sizeof si;
     if(CreateProcessW(NULL,cmd,NULL,NULL,FALSE,0,NULL,appdir,&si,&pi)){CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
         /* --second-instance: this window may still be open when the new launcher looks for one. */

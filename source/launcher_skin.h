@@ -76,8 +76,8 @@ static int view_rows(int vp,VRow*out,int cap){
         /* No Discord in this release. The page's handlers get each row's own number (row 0 is never shown). */
         if(!strcmp(it->id,"discord"))continue;
 #ifndef _WIN32
-        /* Linux: no online play, mods, updater, uninstaller or folder change yet. */
-        {static const char*const linux_hidden[]={"multiplayer","mods","updates","game_folder","uninstall"};int hide=0;
+        /* Linux: no online play, mods, uninstaller, folder change or Android build yet. */
+        {static const char*const linux_hidden[]={"multiplayer","mods","game_folder","uninstall","android_app"};int hide=0;
          for(size_t h=0;h<sizeof linux_hidden/sizeof*linux_hidden;h++)if(!strcmp(it->id,linux_hidden[h]))hide=1;if(hide)continue;}
 #endif
         if(it->flags&TN_GROUP){int gn=it->page==CHEAT_PAGE?cp_custom_count():it->page==10?RR_ACH_COUNT:mod_count;for(int m=0;m<gn&&n<cap;m++){out[n].page=(short)it->page;out[n].row=(short)(it->row+m);out[n].item=(short)i;n++;}}
@@ -98,7 +98,7 @@ static int det_safe(void){return tn_live.lod_safe;}
 /* Level of detail step label: "Original", then the switch-distance multiple. */
 static void detail_name(int step,wchar_t*out,size_t cap){char t[16];tn_lod_name(det_percent(step),t,sizeof t);MultiByteToWideChar(CP_UTF8,0,t,-1,out,(int)cap);}
 static int mods_on(void){int n=0;for(int i=0;i<mod_count;i++)n+=mod_enabled[i]!=0;return n;}
-static int native_count(void){switch(page){case 0:return 6;case CHEAT_PAGE:return cp_row_count();case 20:case 21:case 22:return sb_row_count();case 28:case 29:case 38:return lb_row_count();case 1:return gamepad_map?5+RR_PAD_ACTIONS:5+RR_KEY_ACTIONS;case 2:return 25;case 3:return 3+mod_count;case 4:return 7;case UNINSTALL_PAGE:case UNINSTALL_CONFIRM:return 2;case 7:case 8:return 4;case 11:return 5;case 15:return 2*RR_LOOK_KINDS+1;case MULTI_PAGE:return 2;case ONLINE_PAGE:return 6;case ORIGINAL_PAGE:return ORIG_COUNT+2;default:return 3;}}
+static int native_count(void){switch(page){case 0:return 6;case CHEAT_PAGE:return cp_row_count();case 20:case 21:case 22:return sb_row_count();case 28:case 29:case 38:return lb_row_count();case 1:return gamepad_map?5+RR_PAD_ACTIONS:6+RR_KEY_ACTIONS;case 2:return 25;case 3:return 3+mod_count;case 4:return 9;case UNINSTALL_PAGE:case UNINSTALL_CONFIRM:return 2;case 7:case 8:return 4;case 11:return 5;case 15:return 2*RR_LOOK_KINDS+1;case MULTI_PAGE:return 2;case ONLINE_PAGE:return 6;case ORIGINAL_PAGE:return ORIG_COUNT+2;default:return 3;}}
 static int dev_row_count(void);static int dev_row(int,wchar_t*,wchar_t*,size_t);static const wchar_t*dev_help(void);static int dev_parent(int);static const wchar_t*dev_title(int);static int dev_dirty(void);
 static int row_count(void){if(nat_vp>=0||DYN_PAGE(page))return native_count();if(IS_DEV(page))return dev_row_count();VRow v[TN_ROWS+8];return view_rows(page,v,TN_ROWS+8);}
 static int static_parent(int p){switch(p){case 3:case 4:case 7:case 20:case CHEAT_PAGE:case DEV_PAGE:case MULTI_PAGE:case ORIGINAL_PAGE:return 0;case ONLINE_PAGE:case 28:return MULTI_PAGE;case 29:case 38:case 39:return 28;case 21:case 22:return 20;case UNINSTALL_PAGE:return 4;case UNINSTALL_CONFIRM:return UNINSTALL_PAGE;case 2:case 8:case 11:case 13:return 7;case 24:case 25:case 26:case 27:return 2;case 6:case 10:case 14:case 15:return 8;case 1:return 11;default:return 0;}}
@@ -156,6 +156,7 @@ static int native_row(int item,wchar_t*label,wchar_t*value,size_t cap){
         if(item==0)kind=ROW_ACTION;
         else if(item==2&&mod_count)swprintf(value,cap,L"%d of %d on",mods_on(),mod_count);
         else if(item==5)kind=ROW_ACTION;
+        else if(item==4){wchar_t d[8];GetPrivateProfileStringW(L"rr3d",L"disc",L"",d,8,ini);if(!d[0])wcsncpy(value,L"New",cap);}   /* until the optional disc is added */
         break;}
     case 20:case 21:case 22:kind=sb_row(item,label,value,cap);break;
     case 28:case 29:case 38:kind=lb_row(item,label,value,cap);break;
@@ -164,6 +165,7 @@ static int native_row(int item,wchar_t*label,wchar_t*value,size_t cap){
         else if(item==1){const wchar_t*p2[]={L"Off",device?L"Second controller":L"Controller",L"Keyboard"};wcsncpy(label,L"Player 2",cap);wcsncpy(value,p2[p2_device],cap);}
         else if(item==2||item==3){swprintf(label,cap,L"Player %d",item+1);wcsncpy(value,(item==2?p3_device:p4_device)?L"Controller":L"Off",cap);}
         else if(item==4){wcsncpy(label,L"Edit bindings for",cap);wcsncpy(value,gamepad_map?L"Controller":L"Keyboard",cap);}
+        else if(!gamepad_map&&item==5+RR_KEY_ACTIONS){wcsncpy(label,L"Key layout",cap);wcsncpy(value,key_layout_names[key_layout()],cap);}
         else{wcsncpy(label,control_names[item-5],cap);if(gamepad_map&&item-5>=RR_PAD_ACTIONS){wcsncpy(value,L"Keyboard only",cap);kind=ROW_INFO;}   /* the PC keys */
         else{wcsncpy(value,binding==item-5?L"Press a key...":gamepad_map?pad_label(padcontrols[item-5]):controls[item-5][0]?controls[item-5]:L"Not set",cap);kind=gamepad_map?ROW_VALUE:ROW_ACTION;}}
         break;
@@ -176,7 +178,7 @@ static int native_row(int item,wchar_t*label,wchar_t*value,size_t cap){
         /* Rows 16-19: post effects (gfx_options.h rr_post_*). */
         if(item>=16&&item<20){swprintf(label,cap,L"%hs",rr_post_label(item-16));swprintf(value,cap,L"%hs",rr_post_name(post_fx[item-16]));break;}
         if(item==20){wcsncpy(label,L"Shadow smoothing",cap);swprintf(value,cap,L"%hs",rr_shadow_name(shadow_mode));break;}
-        {const wchar_t*names[]={L"Render resolution",L"Texture filter",L"Window",L"Precise vertices",L"HD UI",L"HUD labels",L"Aspect ratio",L"Frame rate",L"Movies",L"Level of detail",
+        {const wchar_t*names[]={L"Render resolution",L"Texture filter",L"Window",L"Steady textures",L"HD UI",L"HUD labels",L"Aspect ratio",L"Frame rate",L"Movies",L"Level of detail",
             L"Anti-aliasing",L"VSync",L"Low-latency input",L"Scanlines",L"Draw distance"};wcsncpy(label,names[item>=0&&item<15?item:0],cap);
         const wchar_t*aspects[]={L"4:3",L"16:9",L"21:9"};
         const wchar_t*values[]={resolution_names[resolution],L"" /* filter: gfx below */,fullscreen_mode?L"Fullscreen":L"Windowed",L"" /* texture correction: gfx below */,on_off(hd_ui),larger_text?L"Large":L"Original",aspects[aspect],smooth_motion==2?L"120 FPS":smooth_motion?L"60 FPS":L"Original",fmv_wide?L"Widescreen":L"4:3",L""};
@@ -186,13 +188,14 @@ static int native_row(int item,wchar_t*label,wchar_t*value,size_t cap){
         if(item==9){detail_name(model_detail,value,cap);kind=ROW_SLIDER;}else if(gfx)swprintf(value,cap,L"%hs",gfx);else if(item==11)wcsncpy(value,on_off(vsync_on),cap);else if(item==12)wcsncpy(value,on_off(low_latency),cap);else wcsncpy(value,values[item>=0&&item<9?item:0],cap);break;}
     case 3:if(item==0){wcsncpy(label,L"Install a mod",cap);wcsncpy(value,L".rrmod",cap);kind=ROW_ACTION;}
         else if(item==1){wcsncpy(label,L"Open mods folder",cap);kind=ROW_ACTION;}
-        else if(item==2){wcsncpy(label,L"Dump for modding",cap);wcsncpy(value,on_off(mod_dump),cap);}
+        else if(item==2){wcsncpy(label,L"Save game files for modding",cap);wcsncpy(value,on_off(mod_dump),cap);}
         else{wcsncpy(label,mod_names[item-3],cap);wcsncpy(value,on_off(mod_enabled[item-3]),cap);}
         break;
-    case 4:{const wchar_t*names[]={L"Repair / re-import game",L"Open installation folder",L"Run setup again",L"Report a problem",L"Check for updates",L"Change game folder",L"Uninstall"};if(item==4&&update_version[0])swprintf(label,cap,L"Update to version %ls",update_version);else wcsncpy(label,names[item>=0&&item<7?item:0],cap);kind=item==6?ROW_MENU:ROW_ACTION;break;}
+    case 4:if(item==8){wchar_t d[1024];GetPrivateProfileStringW(L"rr3d",L"disc",L"",d,1024,ini);const wchar_t*f=wcsrchr(d,L'\\'),*g=wcsrchr(d,L'/');if(g>f)f=g;wcsncpy(label,L"Road Rash 3D disc (optional)",cap);wcsncpy(value,!d[0]?L"Not set":rr_rr3d_available()?(f?f+1:d):L"Not valid",cap);kind=ROW_ACTION;break;}
+        {const wchar_t*names[]={L"Repair / re-import game",L"Open installation folder",L"Run setup again",L"Report a problem",L"Check for updates",L"Change game folder",L"Make the Android app",L"Uninstall"};if(item==4&&update_version[0])swprintf(label,cap,L"Update to version %ls",update_version);else wcsncpy(label,names[item>=0&&item<8?item:0],cap);kind=item==7?ROW_MENU:ROW_ACTION;break;}
     case SETUP_PAGE:wcsncpy(label,preset_names[item%3],cap);kind=ROW_ACTION;break;
     case 6:if(item==0){wcsncpy(label,L"Custom names",cap);wcsncpy(value,on_off(rename_riders),cap);}else{swprintf(label,cap,L"Player %d name",item);wcsncpy(value,rider_names[item-1],cap);kind=ROW_ACTION;}break;
-    case 7:{const wchar_t*names[]={L"Display",L"User settings",L"Audio",L"System"};wcsncpy(label,names[item],cap);kind=ROW_MENU;break;}
+    case 7:{const wchar_t*names[]={L"Display",L"Riders and achievements",L"Audio",L"System"};wcsncpy(label,names[item],cap);kind=ROW_MENU;break;}
     case 8:{const wchar_t*names[]={L"Rider names",L"Taunt voices",L"Achievements",L"Rider look"};wcsncpy(label,names[item&3],cap);kind=ROW_MENU;break;}
     case 10:if(item>=0&&item<RR_ACH_COUNT){if(rr_achievements[item].points)swprintf(label,cap,L"%hs (%d)",rr_achievements[item].name,rr_achievements[item].points);else swprintf(label,cap,L"%hs",rr_achievements[item].name);ach_value(item,value,cap);kind=ROW_INFO;}
         else{wcsncpy(label,L"Reset all achievements",cap);kind=ROW_ACTION;}break;
@@ -257,21 +260,24 @@ static const wchar_t*native_help(void){
     if(UN_PAGES(page))return un_help();
     if(page==0){
         if(selected==6)return L"";
-        if(selected==7)return enhanced_mode?(cp_active()?L"Cheats are ON: GameShark codes and unlocks apply in Enhanced games.\nAchievements stay locked until every cheat is off.":L"GameShark codes and the game's own unlocks, for Enhanced. All off by default.\nAchievements stay locked while any cheat is on."):L"Cheats apply in Enhanced only.\nOriginal always plays the stock game.";
-        if(selected==1)return L"Your memory-card saves and quick resume slots: play, copy, export, import and delete.\nCards are backed up before every launch.";
-        if(selected==8)return L"Two players on one PC are in the game's own Multiplayer menu.\nOnline: two PCs, one player each.";
+        if(selected==7)return enhanced_mode?(cp_active()?L"Cheats are ON: GameShark codes and unlocks apply in Enhanced games.\nAchievements stay locked until every cheat is off.":L"GameShark codes and the game's own unlocks (not in Play original game). All off to start.\nAchievements stay locked while any cheat is on."):L"Cheats apply in Enhanced only.\nOriginal always plays the stock game.";
+        if(selected==1)return L"Your memory-card saves, Big Game career and quick resume slots: play, copy, export, import and delete.\nCards are backed up before every launch.";
+        if(selected==8)return L"Two players on one PC: use the game's own Multiplayer menu.\nOnline: play over the internet, up to 8 players.";
         if(selected==0){swprintf(text,600,L"Start Road Rash: Jailbreak with your settings (preset: %ls), music and enabled mods.\nPlay original game, below, starts the unmodified game.",preset_names[current_preset()]);return text;}
         if(selected==9)return L"The unmodified game: no PC menu, mods, cheats or achievements. Same memory cards.\nA few opt-in options (resolution, window, frame rate ...), all off to start.";
-        if(selected==2){if(mod_count){swprintf(text,600,L"%d installed, %d switched on.\nInstall .rrmod packs (art, textures, sounds, models) and switch them on or off. Mods apply in Enhanced.",mod_count,mods_on());return text;}return L"Install .rrmod packs (art, textures, sounds, models) and switch them on or off.\nMods apply in Enhanced; Original always stays stock.";}
-        const wchar_t*items[]={L"",L"",L"",L"Display, rider, audio and system settings, including controls.",L"Repair, verify and prepare your own copy of the game.\nNo disc is needed after installation.",L"Close the launcher.\nYour settings are already saved."};return items[selected];
+        if(selected==2){if(mod_count){swprintf(text,600,L"%d installed, %d switched on.\nInstall .rrmod packs (art, textures, sounds, models) and switch them on or off. Mods work when you press Play.",mod_count,mods_on());return text;}return L"Install .rrmod packs (art, textures, sounds, models) and switch them on or off.\nMods work when you press Play; Play original game never uses them.";}
+        const wchar_t*items[]={L"",L"",L"",L"Display, rider, audio and system settings, including controls.",L"Repair or move the game, check for updates, report a problem,\nand add the optional Road Rash 3D disc for extra rider looks.",L"Close the launcher.\nYour settings are already saved."};return items[selected];
     }
     if(page==1){if(binding>=0)return L"Press a key for this action.\nEsc cancels.";
-        if(selected==0)return device?L"A controller plays the game's analog setup: left stick steers, right stick accelerates and brakes. In game, Game options > Controller switches Analog / Digital. Next launch.":L"Choose the device you play with. A controller plays the game's analog setup.\nApplies on your next launch.";
+        if(selected==0)return device?L"A controller plays the game's analog setup: left stick steers, right stick accelerates and brakes. In game, Game options > Controller switches Analog / Digital. Next launch.":L"Keyboard or controller. A controller uses the game's analog controls.\nApplies next time you play.";
         if(selected==1)return device?L"Plug in a second controller, or give Player 2 the keyboard. Controllers play analog; in game, Game options > Controller > 2 sets Player 2 up. Next launch.":L"Player 2 uses your controller (analog) while you keep the keyboard. In game, Game options > Controller > 2 sets it up. Applies on your next launch.";
         if(selected==2||selected==3)return L"A controller on the game's multitap, for Side Car (Versus) with up to 4 players; all controllers then play digital. Pads go to players in the order they were plugged in, Player 1 first. Next launch.";
         if(selected==4)return L"Choose whether to edit keyboard keys or controller buttons.\nIn game, Game options > Controller shows every action with your keys.";
+        if(!gamepad_map&&selected==5+RR_KEY_ACTIONS)return L"Arrow keys: arrows steer, X accelerates, Z brakes. WASD: A / D steer, Space accelerates, Left Shift brakes, J / K / L attack and kick.\nBoth play every menu too; the arrows, Enter and Esc always work in menus. Next launch.";
+        if(!gamepad_map&&selected==5+9)return L"Moves up in menus (the game's D-pad Up). Not used in races.\nSelect, then press the new key; a key another action had moves to that action. Next launch.";
+        if(!gamepad_map&&selected==5+10)return L"Nitro: hold this and tap Accelerate twice (bikes with nitros). Moves down in menus (the game's D-pad Down).\nSelect, then press the new key. Next launch.";
         if(!gamepad_map&&selected>=5+RR_PAD_ACTIONS)return selected==5+RR_PAD_ACTIONS?L"Opens or closes the PC menu, on the game's main menu or while paused. Select, then press the new key.\nA key another action had moves to that action. Next launch.":L"Imports a music file while the game's Jukebox is open. Select, then press the new key.\nA key another action had moves to that action. Next launch.";
-        return gamepad_map?L"Select to cycle through controller buttons. Names follow the game's Digital 1 setup; in Analog the sticks steer and accelerate. Next launch.":L"Select, then press the new key; a key another action had moves to that action. Names follow the game's Digital 1 setup; Game options > Controller shows them all. Next launch.";}
+        return gamepad_map?L"Select to cycle through controller buttons. Names follow the game's Digital 1 setup; in Analog the sticks steer and accelerate. Next launch.":L"Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play.";}
     if(page==SETUP_PAGE){const wchar_t*help[]={L"1080p, 16:9, 60 FPS, HD menus and more detailed riders. Runs well on most PCs.",
             L"The PS1's look: 4:3, its own frame rate and menus, drawn sharp. Saves and achievements still work.",
             L"1440p, 16:9, 120 FPS, supersampling and the most detailed riders. Needs a fast PC and a 120 Hz display."};
@@ -290,22 +296,22 @@ static const wchar_t*native_help(void){
         swprintf(text,600,L"%hs.\nThe window setting, audio, riders and controls are not changed.",s);return text;}
     if(page==2){
         /* Rows 0-7 are also on the in-game Display page, where they apply at once. */
-        const wchar_t*help[]={L"The game's internal resolution, in whole multiples of the PS1 picture.",L"Sharp keeps the PS1's crisp texels; Smooth blends them; xBR rounds off blocky edges and curves (sky, signs, HUD art) at high resolution.",L"Play in a window or fullscreen. The picture keeps its aspect ratio.",texture_correction==2?L"WARNING: heavy CPU load (holds 60 FPS, not 120). On: no PS1 \"wobble\", perspective-correct textures on almost all of the road, scenery and riders.":L"Off: the PS1's original wobbling geometry and warping textures. On: precise vertices, no wobble, perspective-correct textures (heavy on the CPU).",L"On: HD lettering, smoothed menus and HUD.\nOff: the game's original look.",L"Larger rider names and race messages. Also in the pause options.",L"Menus and races in 4:3, 16:9 or 21:9: a wider view, original HUD.",L"Real game frames at the original game speed.\n120 FPS needs a 120 Hz+ display and a fast PC.",L"Full-screen movies: original 4:3 frame, or stretched to fill a widescreen display."};
+        const wchar_t*help[]={L"How sharp the game is drawn, in whole multiples of the PS1 picture.",L"Sharp keeps the PS1's crisp pixels; Smooth blends them; xBR rounds off blocky edges and curves (sky, signs, HUD art) at high resolution.",L"Play in a window or fullscreen. The picture keeps its aspect ratio.",texture_correction==2?L"WARNING: heavy CPU load (holds 60 FPS, not 120). On: steady textures, without the PS1's wobbling and warping, on almost all of the road, scenery and riders.":L"Off: the PS1's original wobbling geometry and warping textures. On: steady textures with no wobble (heavy on the CPU).",L"On: HD lettering, smoothed menus and HUD.\nOff: the game's original look.",L"Larger rider names and race messages. Also in the pause options.",L"Menus and races in 4:3, 16:9 or 21:9: a wider view, original HUD.",L"Real game frames at the original game speed.\n120 FPS needs a 120 Hz+ display and a fast PC.",L"Full-screen movies: original 4:3 frame, or stretched to fill a widescreen display."};
         if(selected==9){
             wchar_t safe[16];detail_name(det_safe(),safe,16);
-            if(model_detail>det_safe())swprintf(text,600,L"WARNING: above %ls, frame rate can drop in crowded races (pile-ups, 16 riders, split screen).\nRiders and bikes keep full detail further away.%ls",safe,enhanced_mode?L"":L" Saved for Enhanced.");
-            else swprintf(text,600,L"How far away riders and bikes keep full detail. The PS1 swapped in low-detail models almost at once.\n%ls%ls",model_detail==det_safe()?L"Recommended maximum: holds 60 FPS everywhere. ":L"",enhanced_mode?L"Applies on your next launch.":L"Saved for Enhanced; Original ignores it.");
+            if(model_detail>det_safe())swprintf(text,600,L"WARNING: above %ls, frame rate can drop in crowded races (pile-ups, 16 riders, split screen).\nRiders, bikes and cars already keep full detail all the way from 4x up; higher steps only matter online.%ls",safe,enhanced_mode?L"":L" Saved for Enhanced.");
+            else swprintf(text,600,L"How far away riders and bikes keep full detail: from 4x up, all the way. Above Original, cars do too. The PS1 swapped in low-detail models almost at once.\n%ls%ls",model_detail==det_safe()?L"Recommended maximum: holds 60 FPS everywhere. ":L"",enhanced_mode?L"Applies on your next launch.":L"Saved for Enhanced; Original ignores it.");
             return text;}
         /* Rows 16-19: post effects on the race picture (gfx_options.h). */
         if(selected==20){swprintf(text,600,L"%lsShadow smoothing: soft edges on the bikes' and riders' shadows instead of the PS1's hard pixel steps.\nRaces only. Also in game: Display > Effects.",rr_shadow_heavy(shadow_mode)?L"WARNING: heavy GPU load. ":L"");return text;}
         if(selected>=16&&selected<20){const int e=selected-16,s=post_fx[e];
-            const wchar_t*what[]={L"Bloom: a soft glow around bright areas such as lights and the sky.",L"Sharpening: crisper detail without halos (contrast-adaptive).",
-                L"Colour: livelier colour (vibrance) and a little more contrast.",L"Vignette: darker picture corners, drawing the eye to the road."};
+            const wchar_t*what[]={L"Bloom: a soft glow around bright areas such as lights and the sky.",L"Sharpening: crisper detail without bright outlines.",
+                L"Colour: livelier colour and a little more contrast.",L"Vignette: darker picture corners, drawing the eye to the road."};
             swprintf(text,600,L"%ls%ls\nRaces only; HUD and menus untouched. In game: Display > Effects.",rr_post_heavy(e,s)?L"WARNING: heavy GPU load. ":L"",what[e]);return text;}
         /* Rows 10-14 (gfx_options.h): anti-aliasing, scanlines and draw distance are
            also on the in-game Display page (its second screen). */
         if(selected>=10){
-            const wchar_t*aa[]={L"Smooths jagged edges. FXAA is light on the GPU; Supersample is the cleanest but heavy.",
+            const wchar_t*aa[]={L"Smooths jagged edges. FXAA is light on your graphics card; Supersample looks cleanest but is heavy.",
                 L"FXAA: a light edge-smoothing filter on the finished picture. Almost no GPU cost.",
                 L"FXAA HQ: a stronger edge-smoothing filter on the finished picture. Light GPU cost.",
                 L"WARNING: heavy GPU load. Draws 2x your Render resolution's lines, then scales down.",
@@ -319,7 +325,7 @@ static const wchar_t*native_help(void){
             swprintf(text,600,L"%ls%ls%ls",h,live?L"\nAlso in game: Options > Display.":L"",enhanced_mode?L"\nApplies on your next launch.":L"\nSaved for Enhanced; Original ignores it.");return text;}
         swprintf(text,600,L"%ls%ls%ls",help[selected],selected<8?L"\nAlso in game: Options > Display.":L"",enhanced_mode?L"\nApplies on your next launch.":L"\nSaved for Enhanced; Original ignores it.");return text;}
     if(page==3){
-        if(selected==0)return enhanced_mode?L"Choose an .rrmod pack to install: artwork, textures, sounds or models.\nNew mods start switched off.":L"Choose an .rrmod pack to install.\nMods apply in Enhanced; Original always uses the stock game data.";
+        if(selected==0)return enhanced_mode?L"Choose an .rrmod pack to install: artwork, textures, sounds or models.\nNew mods start switched off.":L"Choose an .rrmod pack to install.\nMods work when you press Play; Play original game always uses the stock game.";
         if(selected==1)return L"Open the mods folder in your installation.\nRemoved mods are kept in mods\\removed.";
         if(selected==2)return mod_dump?L"On: your next Enhanced games save the textures, sounds and models they use to mods\\texture-dump, sound-dump and model-dump. Texture packs pause meanwhile.":L"Off. Switch on to save the textures, sounds and models your Enhanced games use, so you can edit them for your own pack (see MODDING.md).";
         int i=selected-3;if(i>=0&&i<mod_count){swprintf(text,600,L"%ls%ls%ls. Enter or click switches it %ls; changes apply on your next Enhanced launch.\nDel or the X button removes it (moved to mods\\removed).",mod_enabled[i]?L"On":L"Off",mod_contents[i][0]?L": ":L"",mod_contents[i],mod_enabled[i]?L"off":L"on");return text;}
@@ -329,12 +335,14 @@ static const wchar_t*native_help(void){
         update_version[0]?L"A new version is on GitHub. Download it and restart the launcher.\nSaves, settings and your installed game are kept.":L"Look for a new version on GitHub (the launcher also checks once a day).\nUpdates keep your saves, settings and installed game."};
         if(selected==5){double g=free_gb(store);wchar_t shown[64];if(!PathCompactPathExW(shown,store,40,0))wcsncpy(shown,store,63),shown[63]=0;
             swprintf(text,600,L"Now in %ls (%.0f GB free).\nShort of space? Move the game to another drive. Saves, settings and mods go with it.",shown,g<0?0:g);return text;}
-        if(selected==6)return L"Remove the game from this PC: its disc copy, build tools and built games.\nYou choose whether your saves and settings stay.";
+        if(selected==6)return L"Build the game as an app for your Android phone (64-bit, Android 10 or newer), from your installed game. About 20-40 minutes the first time.\nCopy the .apk to your phone and open it: it asks for your .bin once.";
+        if(selected==8)return L"Optional: add your own Road Rash 3D (USA) disc image (.bin or .cue). Its gang riders become extra rider looks (outfits) for Players 1 and 2.\nOnline they show only if everyone in the game has the disc; otherwise you ride as the original rider.\nRead from your disc on this PC only, never copied. Select it again to change or remove it.";
+        if(selected==7)return L"Remove the game from this PC: its disc copy, build tools and built games.\nYou choose whether your saves and settings stay.";
         return help[selected>=0&&selected<5?selected:0];}
-    if(page==6)return selected?L"Type a name of up to 8 characters.\nSaved on this PC.":enhanced_mode?L"Custom names appear in supported race HUD labels. Characters and saved profiles stay unchanged.":L"Names apply in Enhanced. Original keeps the game's own rider names.";
-    if(page==7){const wchar_t*help[]={L"Resolution, textures, HD UI, aspect ratio, frame rate and level of detail.",L"Everything about your riders: names and taunt voices.\nAlso your achievements.",L"Music: the original soundtrack or your own WAV tracks.",L"Loading speed, intro movies, controls and start-up."};return help[selected];}
+    if(page==6)return selected?L"Type a name of up to 8 characters.\nSaved on this PC.":enhanced_mode?L"Show your own names over the riders in races. The game's characters and saved profiles keep their names.":L"Names apply in Enhanced. Original keeps the game's own rider names.";
+    if(page==7){const wchar_t*help[]={L"Resolution, textures, HD UI, aspect ratio, frame rate and level of detail.",L"Rider names, taunt voices, rider look and achievements.\nIn the game, Profile on the main menu has the same name, voice and look settings.",L"Music: the original soundtrack or your own WAV tracks.",L"Loading speed, intro movies, controls and start-up."};return help[selected];}
     if(page==8){const wchar_t*help[]={L"Both riders' names, shown in races.\nSaved on this PC.",L"Your taunts in another rider's voice.\nPlayer 1 and Player 2 pick separately.",L"Local achievements.\nSaved on this PC.",L"Bike paint, name tag colour and outfit.\nPlayer 1 and Player 2 pick separately."};return help[selected&3];}
-    if(page==15){const wchar_t*help[]={L"Your bike in another colour, or in a paint scheme the game gives only to other riders (the gangs' grunts and Kaffe officers, and two schemes no rider wears). Original keeps the game's paint.\nNot in Five-O races. Applies to Enhanced races.",L"The colour of your name under your health bars in races.\nNot in Five-O races. Applies to Enhanced races.",L"Ride as a gang member, police or Spaz (the Side Car passenger in his prison jumpsuit, with his own colours). Not in Jail Break, where your chosen character stays, and not in Five-O.\nApplies to Enhanced races.",L"Your rider in another colour scheme: the gangs' and police colours, or schemes no rider wears. Original keeps the outfit's own colours.\nNot in Five-O races. Applies to Enhanced races."};
+    if(page==15){const wchar_t*help[]={L"Your bike in another colour, or in a paint scheme the game gives only to other riders (the gangs' grunts and Kaffe officers, and two schemes no rider wears). Original keeps the game's paint.\nNot in Five-O races. Applies to Enhanced races.",L"The colour of your name under your health bars in races.\nNot in Five-O races. Applies to Enhanced races.",L"Ride as a gang member, police or Spaz (the Side Car passenger in his prison jumpsuit, with his own colours). In Jail Break, pick YOU as your alias to wear it. Not in Five-O.\nApplies to Enhanced races.",L"Your rider in another colour scheme: the gangs' and police colours, or schemes no rider wears. Original keeps the outfit's own colours.\nNot in Five-O races. Applies to Enhanced races."};
         return selected>=2*RR_LOOK_KINDS?L"Both players back to their own paint, name tag, rider and colours.":help[(selected/2)%RR_LOOK_KINDS];}
     if(page==10){if(selected>=RR_ACH_COUNT){swprintf(text,600,L"%d of %d unlocked. Locks every achievement again and clears all progress (races, wins, riding time).\nThe old file is kept as achievements.ini.bak. Close the game first.",ach_unlocked_count(),RR_ACH_COUNT);return text;}
         /* The game menu's two short lines, joined into one sentence here. */
@@ -351,7 +359,7 @@ static const wchar_t*native_help(void){
     if(page==CHEAT_PAGE)return cp_help(selected);
     if(page==ORIGINAL_PAGE){const wchar_t*help[]={L"The unmodified game: no PC menu, mods, cheats or achievements. Same memory cards.\nWith every option below off, it is the stock game.",
             L"Draw the game sharper, in whole multiples of the PS1 picture. Native is the PS1's own.\nApplies on your next Original launch.",
-            L"Sharp is the PS1's own texels; Smooth blends them; xBR rounds off blocky edges.\nApplies on your next Original launch.",
+            L"Sharp is the PS1's own pixels; Smooth blends them; xBR rounds off blocky edges.\nApplies on your next Original launch.",
             L"Start in a window or fullscreen. Alt+Enter switches while you play.\nApplies on your next Original launch.",
             L"16:9 or 21:9 widen the picture. The original HUD and menus are not adjusted and may look stretched.\nNext Original launch.",
             orig[ORIG_RATE]?L"NOT THE ORIGINAL TIMING: races run at 60 or 120 real frames, as in Enhanced. 120 FPS needs a 120 Hz+ display.\nNext Original launch.":
@@ -405,7 +413,7 @@ static int native_art(void){
         return a[selected>=0&&selected<15?selected:0];}
     case 3:return RR_ART_CHOPPER;
     /* repair, open folder, prepare build, report a problem (the cop on the radio), play original */
-    case 4:{const int a[]={RR_ART_STONE_LOGO,RR_ART_STONE_LOGO,RR_ART_SPAZ_ESCORT,RR_ART_HELMET_COP,RR_ART_BETA_MAP};return selected==6?RR_ART_WRECK:a[selected>=0&&selected<5?selected:0];}
+    case 4:{const int a[]={RR_ART_STONE_LOGO,RR_ART_STONE_LOGO,RR_ART_SPAZ_ESCORT,RR_ART_HELMET_COP,RR_ART_BETA_MAP};return selected==7?RR_ART_WRECK:selected==6?RR_ART_SPAZ_ESCORT:a[selected>=0&&selected<5?selected:0];}
     case UNINSTALL_PAGE:return RR_ART_WRECK;case UNINSTALL_CONFIRM:return selected?RR_ART_WRECK:RR_ART_STONE_LOGO;
     /* the riders' own portraits where a rider is named or speaks */
     case 6:{const int a[]={RR_ART_GANG,RR_ART_SWITCH,RR_ART_KAT};return a[selected>=0&&selected<3?selected:0];}
@@ -693,21 +701,30 @@ static void draw_logo(double x,double y,double w,double h){
 
 /* ---- Layout ------------------------------------------------------------- */
 #define LIST_W 500.0
-enum {HIT_NONE,HIT_ROW,HIT_BACK,HIT_REMOVE,HIT_PREV,HIT_NEXT,HIT_FIND,HIT_FOLDER};
+enum {HIT_NONE,HIT_ROW,HIT_BACK,HIT_REMOVE,HIT_PREV,HIT_NEXT,HIT_FIND,HIT_FOLDER,HIT_RR3D};
 /* The selected value row's arrow buttons, recorded while drawing. */
 static int arrow_row=-1;static double arrow_y,arrow_h,arrow_lx,arrow_rx;
 static double list_top(void){return 150;}
-static double list_pitch(void){return page==0?66:58;}
-static double list_height(void){return page==0?56:50;}
-static int list_visible(void){return page==0?7:8;}
+static double list_pitch(void){return page==0?66:page==4?44:58;}
+static double list_height(void){return page==0?56:page==4?38:50;}
+static int list_visible(void){return page==0?7:page==4?9:8;}
+/* Game installation's groups (owner, 17 Dec: "not really like any groupings"): a heading
+ * over each run of rows from one group. -1: not grouped. */
+#define LIST_HEAD 34.0
+static int list_group(int r){VRow v;if(page!=4||nat_vp>=0||!view_at(r,&v)||v.item<0)return -1;const char*id=tn_items[v.item].id;
+    if(!strcmp(id,"updates")||!strcmp(id,"report"))return 0;if(!strcmp(id,"rr3d_disc")||!strcmp(id,"android_app"))return 1;return 2;}
+static int list_head(int r){int g=list_group(r);return g>=0&&(r==list_first||list_group(r-1)!=g);}
+static double list_row_y(int r){double y=ui.by+list_top()+(r-list_first)*list_pitch();for(int k=list_first;k<=r;k++)if(list_head(k))y+=LIST_HEAD;return y;}
 static void list_scroll(void){int v=list_visible(),n=row_count();if(selected<list_first)list_first=selected;if(selected>=list_first+v)list_first=selected-v+1;if(list_first>n-v)list_first=n-v;if(list_first<0)list_first=0;}
 static double footer_y(void){return ui.lh-58;}
 static void back_rect(double*r){r[0]=ui.cx+1224-136;r[1]=footer_y()+11;r[2]=136;r[3]=36;}
 static void find_rect(double*r){r[0]=ui.cx+640-230;r[1]=ui.by+458;r[2]=460;r[3]=66;}
-static void folder_rect(double*r){r[0]=ui.cx+640-340;r[1]=ui.by+620;r[2]=680;r[3]=40;}   /* first run: Install to ... Change (launcher_folder.h) */
+static void folder_rect(double*r){r[0]=ui.cx+640-340;r[1]=ui.by+666;r[2]=680;r[3]=40;}   /* first run: Install to ... Change (launcher_folder.h) */
+static void rr3d_rect(double*r){r[0]=ui.cx+640-430;r[1]=ui.by+614;r[2]=860;r[3]=40;}     /* first run: the optional Road Rash 3D disc (owner, 17 Dec) */
 static int ui_hit(int px,int py,int*row){
     double x=px/ui.k,y=py/ui.k,b[4];*row=-1;
     if(!installed){find_rect(b);if(x>=b[0]&&x<b[0]+b[2]&&y>=b[1]&&y<b[1]+b[3])return HIT_FIND;
+        rr3d_rect(b);if(!busy&&!un_finished&&x>=b[0]&&x<b[0]+b[2]&&y>=b[1]&&y<b[1]+b[3])return HIT_RR3D;
         folder_rect(b);return RR_FOLDER_LINK&&!busy&&!data_root_given&&!un_finished&&x>=b[0]&&x<b[0]+b[2]&&y>=b[1]&&y<b[1]+b[3]?HIT_FOLDER:HIT_NONE;}
     back_rect(b);if(page&&x>=b[0]&&x<b[0]+b[2]&&y>=b[1]&&y<b[1]+b[3])return HIT_BACK;
     if(arrow_row>=0&&arrow_row==selected&&y>=arrow_y&&y<arrow_y+arrow_h){
@@ -715,7 +732,7 @@ static int ui_hit(int px,int py,int*row){
         if(x>=arrow_rx&&x<arrow_rx+28){*row=arrow_row;return HIT_NEXT;}
     }
     int n=row_count(),v=list_visible();double lx=ui.cx+56;
-    for(int i=list_first;i<n&&i<list_first+v;i++){double ry=ui.by+list_top()+(i-list_first)*list_pitch();
+    for(int i=list_first;i<n&&i<list_first+v;i++){double ry=list_row_y(i);
         if(y<ry||y>=ry+list_height())continue;
         if(x>=lx&&x<lx+LIST_W){*row=i;return HIT_ROW;}
         if(x>=lx+LIST_W+12&&x<lx+LIST_W+50&&view_is_mod(i)){*row=i;return HIT_REMOVE;}
@@ -738,6 +755,10 @@ static void draw_header(void){
     double right=ui.cx+1224;
     /* The preset in use, on the pages where it matters (everything plays enhanced). */
     if(page==0||page==2||page==7){wchar_t p[40];swprintf(p,40,L"%ls",preset_names[current_preset()]);_wcsupr(p);right=chip(right,y+28,p,C_GOLD,C_GOLD);}
+    /* What is installed, on the main menu (owner, 17 Dec: "tells the player what they've got installed, like jailbreak
+     * installed, and then if Road Rash 3D isn't, then it's not installed"): a second line under the chips. */
+    if(page==0){wchar_t d[8];GetPrivateProfileStringW(L"rr3d",L"disc",L"",d,8,ini);const int r3=d[0]&&rr_rr3d_available();double r2=ui.cx+1224;
+        r2=chip(r2,y+64,r3?L"ROAD RASH 3D DISC: ADDED":L"ROAD RASH 3D DISC: NOT ADDED",r3?C_STEEL:C_GOLD,r3?C_WHITE:C_GOLD);chip(r2,y+64,L"JAILBREAK: INSTALLED",C_STEEL,C_WHITE);}
     if(mod_count&&(page==0||page==3)){wchar_t m[48];swprintf(m,48,L"MODS %d/%d ON",mods_on(),mod_count);right=chip(right,y+28,m,C_STEEL,C_WHITE);}
     if(enhanced_mode&&(page==0||page==CHEAT_PAGE)&&cp_active())right=chip(right,y+28,L"CHEATS ACTIVE",C_GOLD,C_GOLD);
     if(IS_DEV(page)&&dev_dirty())right=chip(right,y+28,L"UNSAVED CHANGES",C_GOLD,C_GOLD);
@@ -749,10 +770,12 @@ static int row_slider(int r,int*steps,int*pos,int*safe){if(IS_DEV(page))return d
 static int list_force=-1;   /* draw_list: -1 normal; 0 / 1 every row inactive / active (launcher_motion.h's glide layers) */
 static void mo_save_toast_base(void);static double mo_eased_progress(double);
 static void draw_list(void){
-    list_scroll();arrow_row=-1;int n=row_count(),v=list_visible();double x=ui.cx+56,size=page==0?30:25;
+    list_scroll();arrow_row=-1;int n=row_count(),v=list_visible();double x=ui.cx+56,size=page==0?30:page==4?23:25;
     for(int i=list_first;i<n&&i<list_first+v;i++){
         wchar_t label[160],value[160];int kind=launcher_row(i,label,value,160),active=list_force<0?i==selected:list_force;
-        double y=ui.by+list_top()+(i-list_first)*list_pitch(),h=list_height(),right=x+LIST_W-22,vw=0;
+        double y=list_row_y(i),h=list_height(),right=x+LIST_W-22,vw=0;
+        if(list_head(i)){static const wchar_t*const heads[]={L"UPDATES AND HELP",L"OPTIONAL EXTRAS",L"GAME FILES"};
+            spaced(heads[list_group(i)],x+2,y-LIST_HEAD+8,LIST_W,LIST_HEAD-12,14,FW_SEMIBOLD,C_STEEL,DT_LEFT|DT_BOTTOM|DT_SINGLELINE,1.6);}
         draw_bar(x,y,LIST_W,h,active);
         uint32_t lc=active?C_WHITE:C_GOLD,vc=active?C_WHITE:C_STEEL;
         if(row_warn)vc=RGBX(226,64,36);   /* heavy step (gfx_options.h): the slider's warning red */
@@ -834,13 +857,20 @@ static void draw_footer(void){
         if(page==21||page==22)keycap(x,ky,sb_key(L"Del",L"X",L"PS:SQUARE"),L"Delete");}
     if(page){double b[4];back_rect(b);int hot=hover_hit==HIT_BACK;draw_bar(b[0],b[1],b[2],b[3],hot);
         spaced(L"< BACK",b[0],b[1],b[2],b[3],16,FW_SEMIBOLD,hot?C_WHITE:C_GOLD,DT_CENTER|DT_VCENTER|DT_SINGLELINE,1.5);}
+    /* Main menu: the version, and what the last update check found (owner, 17 Dec). */
+    else{wchar_t nw[16],v[120];GetPrivateProfileStringW(L"update",L"newest",L"",nw,16,ini);char na[16];WideCharToMultiByte(CP_UTF8,0,nw,-1,na,16,NULL,NULL);
+        const int newer=na[0]&&version_newer(na,RR_VERSION);
+        if(newer)swprintf(v,120,L"VERSION %hs   |   UPDATE AVAILABLE: %ls",RR_VERSION,nw);
+        else if(na[0])swprintf(v,120,L"VERSION %hs   |   LATEST VERSION",RR_VERSION);
+        else swprintf(v,120,L"VERSION %hs   |   NOT CHECKED FOR UPDATES YET",RR_VERSION);
+        spaced(v,ui.cx+524,fy+8,700,34,14,FW_SEMIBOLD,newer?C_GOLD:C_STEEL,DT_RIGHT|DT_VCENTER|DT_SINGLELINE,1.4);}
 }
 static void draw_toast(void){
     toast_painted=toast_visible();if(!toast_painted)return;
     double x=ui.cx+56,w=1168,h=36,y=footer_y()-h-12;
     fill(x+3,y+3,w,h,C_INK,120);fill(x,y,w,h,C_PANEL,235);outline(x,y,w,h,C_STEEL,80);fill(x,y,4,h,C_GOLD,255);
     text(status_text,x+20,y,w-40,h,17,FW_SEMIBOLD,C_GOLD,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-    if(busy){const int known=busy==2&&build_percent>=0;const double bh=known?6:3;   /* the local build's bar: thicker, it runs for minutes */
+    if(busy){const int known=(busy==2||busy==6)&&build_percent>=0;const double bh=known?6:3;   /* the local build's bar: thicker, it runs for minutes */
         double by=y+h-bh,bw=w-4;fill(x+4,by,bw-4,bh,C_STEEL,50);
         if(busy==1||known){const double fw=(bw-4)*mo_eased_progress(busy==1?progress:build_percent)/100.0;fill(x+4,by,fw,bh,C_GOLD,255);
             /* a soft light running along the filled part */
@@ -854,7 +884,12 @@ static void draw_setup(void){
     if(un_finished){system_text(L"Close the launcher",b[0],b[1],b[2],b[3],25,FW_SEMIBOLD,C_WHITE,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         system_text(un_result,ui.cx+190,b[1]+b[3]+20,900,90,17,FW_NORMAL,C_STEEL,DT_CENTER|DT_TOP|DT_WORDBREAK);return;}
     system_text(busy==1?L"Installing your game\u2026":L"Find your game (.bin)",b[0],b[1],b[2],b[3],25,FW_SEMIBOLD,busy?C_DIM:C_WHITE,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-    system_text(L"Select your Road Rash: Jailbreak (USA) disc image: the .bin, or its .cue / .iso.\nIt is checked first, then installed on this PC. No game files are used before that.",ui.cx+190,b[1]+b[3]+20,900,60,17,FW_NORMAL,C_STEEL,DT_CENTER|DT_TOP|DT_WORDBREAK);
+    system_text(L"Pick your Road Rash: Jailbreak (USA) disc image: the .bin, .cue or .iso file.\nIt is checked first, then installed on this PC. Nothing from the game is used before that.",ui.cx+190,b[1]+b[3]+20,900,60,17,FW_NORMAL,C_STEEL,DT_CENTER|DT_TOP|DT_WORDBREAK);
+    if(!busy){   /* optional: the player's Road Rash 3D (USA) disc, for its gang riders as extra rider looks (launcher.c rr3d_disc_pick) */
+        double r[4];rr3d_rect(r);int hot=hover_hit==HIT_RR3D;wchar_t d[1024];GetPrivateProfileStringW(L"rr3d",L"disc",L"",d,1024,ini);
+        const wchar_t*line=d[0]?L"Road Rash 3D disc added: its gang riders are extra rider looks   \u2022   Change":L"Optional: add your Road Rash 3D (USA) disc too, for its gang riders as extra rider looks   \u2022   Add";
+        if(hot)fill(r[0],r[1],r[2],r[3],C_STEEL,40);outline(r[0],r[1],r[2],r[3],C_STEEL,hot?160:70);
+        system_text(line,r[0],r[1],r[2],r[3],16,FW_NORMAL,hot?C_WHITE:C_STEEL,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);}
     if(RR_FOLDER_LINK&&!busy&&!data_root_given){   /* where it installs, changeable before anything is installed */
         double f[4];folder_rect(f);int hot=hover_hit==HIT_FOLDER;wchar_t shown[64],line[200];if(!PathCompactPathExW(shown,store,44,0))wcsncpy(shown,store,63),shown[63]=0;
         double g=free_gb(store);swprintf(line,200,L"Install to: %ls (%.0f GB free)   \u2022   Change",shown,g<0?0:g);

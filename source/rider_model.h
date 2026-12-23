@@ -175,9 +175,10 @@ static void rm_tri(const RmVtx*a,const RmVtx*b,const RmVtx*c,const RmMat*mt,uint
 static const unsigned char*rm_tex_override;static const uint16_t*rm_pal_override;
 /* A bike paint scheme: the bike drawn in that PBNK slot's colours (rr_paint_scheme). */
 static int rm_bike_scheme=-1;
+static const RmModel*rm_rider_override;   /* a rider model of the caller's (rr3d_riders.h), or NULL */
 static int rm_render(int body,unsigned set_id,int slot,int paint_hue,double yaw,uint32_t*out,unsigned w,unsigned h,int ss){
  if(!rm.ready||!look_tex||!out||!w||!h||w>2048||h>2048)return 0;if(ss<1)ss=1;if(ss>3)ss=3;
- const RmModel*rider=rm.rider+(body!=0),*bike=&rm.bike;
+ const RmModel*rider=rm_rider_override?rm_rider_override:rm.rider+(body!=0),*bike=&rm.bike;
  /* Pose (frame 0 of the riding loop). */
  RmXf rx[17],bx[RM_PARTS];const short*fr=rm.frames[0];
  rm_quat(fr+3,rx[0].m);for(int i=0;i<3;i++)rx[0].t[i]=fr[i];

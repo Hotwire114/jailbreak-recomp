@@ -17,6 +17,9 @@
 #include "gpu.h"
 #include "owner_assets.h"
 #include "present_image_ring.h"
+#include "gpu_hd_textures.h"
+#include "texture_image_decode.h"
+#include <string>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -30,9 +33,13 @@
 #include <vector>
 #include "hd_font_data.h"
 #include <SDL3/SDL.h>
+extern "C" int rr_gp0_free(void);   // gpu_geometry.py GP0_FREE
 extern "C" CPUState*debug_cpu_ptr;
 extern "C" uint8_t*memory_get_ram_ptr(void);
 extern "C" bool SDLCALL __real_SDL_GL_SwapWindow(SDL_Window*);
+#ifdef __ANDROID__
+extern "C" void rr_touch_draw(SDL_Window*);
+#endif
 extern "C" void __real_gpu_vblank_tick(void);
 extern "C" void rr_ws_tag_text(uint32_t prim,int own,double anchor);   // gpu_geometry.py
 static std::atomic<bool> upscale{false};
@@ -149,6 +156,9 @@ static void finish(LabelSpan span,uint32_t end){
  // inside its stretched box. The tag lasts as long as the packet, so a label
  // the game redraws for several VBlanks never flips back to stretched.
  double anchor=std::min<double>(std::max(span.x,left),right);
+ // The race results (state 6) are laid out about the middle of the screen: narrowed from the left of each line,
+ // titles and columns slid to the left of their panel (owner, 22 Dec). All of it narrows about the middle instead.
+ if(const uint32_t state=word(0x8005B2F8);ram(state,4)&&memory_get_ram_ptr()[state&0x1fffff]==6)anchor=gpu_ws_display_width()/2.0;
  for(uint32_t p=span.start;p<end;p+=40)rr_ws_tag_text(p,1,anchor);
  psx_mod_counter_add("rr.ui.frontend_labels",1);
 }
@@ -206,7 +216,28 @@ struct HdGlyph{int px,py,cx,cy,u,v,w,h;char ch;int fill,ring,bg;uint64_t key;int
 // Shapes drawn in code instead of a font letter (ch below RR_HD_FIRST).
 // RR_HD_ART: a multi-colour picture upscaled from its own texels (rr_text_hd_apply).
 // RR_HD_SKULL: the knock-off skull redrawn as vector shapes (hd_skull).
-enum:char{RR_HD_BALL=1,RR_HD_HOOP=2,RR_HD_ART=3,RR_HD_SKULL=4};
+// RR_HD_CROSS, RR_HD_WRENCH: the health and bike signs beside the HUD's bars (owner, 18 Dec).
+// RR_HD_UP, RR_HD_DOWN: the arrows beside the gap time, green up and red down (owner, 23 Dec).
+enum:char{RR_HD_BALL=1,RR_HD_HOOP=2,RR_HD_ART=3,RR_HD_SKULL=4,RR_HD_CROSS=5,RR_HD_WRENCH=6,RR_HD_UP=7,RR_HD_DOWN=8};
+// Distance to the sign's edge in texels (inside positive), x,y from its 12 x 12 box's corner.
+static float hd_sign(char kind,float x,float y){
+ auto box=[&](float x0,float y0,float x1,float y1,float r){
+  const float qx=std::fabs(x-0.5f*(x0+x1))-0.5f*(x1-x0)+r,qy=std::fabs(y-0.5f*(y0+y1))-0.5f*(y1-y0)+r;
+  return r-std::hypot(std::max(qx,0.0f),std::max(qy,0.0f))-std::min(std::max(qx,qy),0.0f);};
+ if(kind==RR_HD_CROSS)return std::max(box(4,1,8,11,0.3f),box(1,4,11,8,0.3f));
+ // The wrench: the original's own outline, its pixel steps drawn as straight edges and nothing else
+ // changed (owner, 19 Dec: "It needs to look like the original"; trace: rr3d/study/wrtrace.py).
+ static const float WR[][2]={{5.4f,1},{8,1},{8,1.9f},{6,3.5f},{6,4.9f},{7.1f,6},{8.6f,6},{10.2f,4},{11,4},{11,6.5f},{9.6f,8},{6.6f,8},{4,11},{1,11},{1,8.3f},{4,5.5f},{4,2.4f}};
+ // The gap arrows, in their 8 x 9 boxes, the originals' outlines (texel rows read from VRAM, 23 Dec): up: a head 1, 3, 5, 7
+ // texels wide over a stem 3 wide; down: the stem first, then the head 7, 5, 3, 1.
+ static const float UP[][2]={{3.5f,0},{7,4},{5,4},{5,9},{2,9},{2,4},{0,4}},DN[][2]={{2,0},{5,0},{5,4},{7,4},{3.5f,8},{0,4},{2,4}};
+ const float(*P)[2]=kind==RR_HD_UP?UP:kind==RR_HD_DOWN?DN:WR;
+ const int n=kind==RR_HD_UP?(int)(sizeof UP/sizeof*UP):kind==RR_HD_DOWN?(int)(sizeof DN/sizeof*DN):(int)(sizeof WR/sizeof*WR);float best=99;bool in=false;
+ for(int i=0;i<n;i++){const float ax=P[i][0],ay=P[i][1],bx=P[(i+1)%n][0],by=P[(i+1)%n][1],dx=bx-ax,dy=by-ay;
+  const float k=std::min(1.0f,std::max(0.0f,((x-ax)*dx+(y-ay)*dy)/(dx*dx+dy*dy)));best=std::min(best,std::hypot(x-ax-k*dx,y-ay-k*dy));
+  if((ay<=y)!=(by<=y)&&x<ax+(y-ay)/(by-ay)*(bx-ax))in=!in;}
+ return in?best:-best;
+}
 // The knock-off skull and crossbones, redrawn in code after the game's 32 x 32
 // sprite (same outline, shapes and lighting; prototype and side-by-side check:
 // work/claude/skull_proto.py). x,y in texels from the sprite's top-left corner.
@@ -301,7 +332,10 @@ static void seed_hud(){   // hd_mu held
  const int tp=0x0f,big=(151<<6)|(976>>4),small=(151<<6)|(1008>>4);
  const char*digits="1234567890";
  for(int i=0;i<10;i++){hd_add(tp,big,12*i,94,12,16,digits[i],0,1);hd_add(tp,small,48+6*i,112,6,9,digits[i],0,-1);}
- hd_add(tp,small,108,112,6,9,'/',0,-1);hd_add(tp,small,119,112,2,9,'.',0,-1);
+ hd_add(tp,small,108,112,6,9,'/',0,-1);
+ // The slash's own texels are 5 wide (108-112; the '+' starts at 113, VRAM read 16 Dec): the position
+ // counter's "/" samples that box, so it is paired too (owner, 16 Dec: the slash was still the blurry one).
+ hd_add(tp,small,108,112,5,9,'/',0,-1);hd_add(tp,small,119,112,2,9,'.',0,-1);
  // The clocks' separator (Time Trial, Five-O: 00:07:3): the 8 x 16 box after
  // the large strip's 0, drawn like the digits beside it.
  hd_add(tp,big,120,94,8,16,':',0,1);
@@ -315,6 +349,14 @@ static void seed_hud(){   // hd_mu held
  // (a shaded red ball), 16,52 the empty outline beside it.
  const int nitro=(155<<6)|(960>>4);
  hd_add(tp,nitro,20,52,4,5,RR_HD_BALL,3,7);hd_add(tp,nitro,16,52,4,5,RR_HD_HOOP,7,7);
+ // The gap arrows beside the position panel's time (HUD sprite list entries 31 and 32, 8 x 9, the same CLUT): gaining, a green
+ // arrow up (index 6) at 8,48; losing, a red arrow down (index 1) at 0,48; each with a black shadow (index 7). Keyed as a sprite
+ // and as a quad (UV span one less), like the pictures below.
+ for(int q=0;q<2;q++){hd_add_in(tp,nitro,8,48,8-q,9-q,8,48,8,9,RR_HD_UP,6,7,-1);hd_add_in(tp,nitro,0,48,8-q,9-q,0,48,8,9,RR_HD_DOWN,1,7,-1);}
+ // The signs beside the health and bike bars: a red cross and a red wrench (CLUT index 0)
+ // on the panel's grey (index 2), 12 x 12 each, CLUT 992,151 (HUD sprite list entries 16 and 37).
+ const int sign=(151<<6)|(992>>4);
+ hd_add_in(tp,sign,80,76,12,12,80,76,12,12,RR_HD_CROSS,0,-1,2);hd_add_in(tp,sign,80,64,12,12,80,64,12,12,RR_HD_WRENCH,0,-1,2);
  // Pictures from the game's HUD sprite list (RAM 0x800D45D0, 16 bytes each:
  // id, w, h, then the corners' UV/CLUT/page): the skull shown when you knock a
  // rider off (id 10, 32 x 32, CLUT 992,152), redrawn in code (RR_HD_SKULL), and
@@ -612,6 +654,23 @@ extern "C" int rr_text_hd_apply(const uint16_t*vram,int px,int py,int cx,int cy,
    rect[0]=std::min(rect[0],fx0);rect[1]=std::min(rect[1],fy0);rect[2]=std::max(rect[2],fx1);rect[3]=std::max(rect[3],fy1);drawn++;
    continue;
   }
+  if(g.ch==RR_HD_CROSS||g.ch==RR_HD_WRENCH){   // one colour on the panel's grey, as the boxed letters below
+   const int fx0=g.u*K,fy0=g.v*K,fx1=std::min(FW,(g.u+g.w)*K),fy1=std::min(FW,(g.v+g.h)*K);
+   for(int fy=fy0;fy<fy1;fy++)for(int fx=fx0;fx<fx1;fx++){
+    uint8_t*o=out+((size_t)fy*FW+fx)*4;o[0]=enc(hd_sign(g.ch,(fx+0.5f)/K-g.u,(fy+0.5f)/K-g.v));o[1]=(uint8_t)(g.fill|0x40);o[2]=255;o[3]=(uint8_t)g.bg;
+   }
+   rect[0]=std::min(rect[0],fx0);rect[1]=std::min(rect[1],fy0);rect[2]=std::max(rect[2],fx1);rect[3]=std::max(rect[3],fy1);drawn++;
+   continue;
+  }
+  if(g.ch==RR_HD_UP||g.ch==RR_HD_DOWN){   // the arrow in its colour, with the original's dark shadow to the right and below (the outline index)
+   const int fx0=g.u*K,fy0=g.v*K,fx1=std::min(FW,(g.u+g.w)*K),fy1=std::min(FW,(g.v+g.h)*K);
+   for(int fy=fy0;fy<fy1;fy++)for(int fx=fx0;fx<fx1;fx++){
+    const float x=(fx+0.5f)/K-g.u,y=(fy+0.5f)/K-g.v,in=hd_sign(g.ch,x,y),outer=std::max(in,hd_sign(g.ch,x-0.9f,y-0.5f));
+    uint8_t*o=out+((size_t)fy*FW+fx)*4;o[0]=enc(in);o[1]=(uint8_t)(g.fill|0x40);o[2]=enc(outer);o[3]=(uint8_t)g.ring;
+   }
+   rect[0]=std::min(rect[0],fx0);rect[1]=std::min(rect[1],fy0);rect[2]=std::max(rect[2],fx1);rect[3]=std::max(rect[3],fy1);drawn++;
+   continue;
+  }
   if(g.ch==RR_HD_BALL||g.ch==RR_HD_HOOP){
    const float cx0=g.u+0.5f*g.w,cy0=g.v+0.5f*g.h,ax=0.5f*g.w,ay=0.5f*g.h,W=0.7f;
    const int fx0=g.u*K,fy0=g.v*K,fx1=std::min(FW,(g.u+g.w)*K),fy1=std::min(FW,(g.v+g.h)*K);
@@ -800,6 +859,7 @@ extern "C" int rr_banner_build(const uint16_t*vram,int x,int y,int w,int h,const
 extern "C" int rr_ui_wide_frontend(void){return wide_frontend.load();}
 extern "C" int rr_ui_race_active(void){return in_race.load()&&wide.load();}
 extern "C" int rr_ui_in_race(void){return in_race.load();}
+extern "C" int rr_ui_aspect(void){return aspect.load();}   // 0 4:3, 1 16:9, 2 21:9 (solo_modes.cpp: the picture slot)
 extern "C" int rr_ui_preview(int ww,int wh,const uint32_t**pixels,int*w,int*h,int*x,int*y,int*dw,int*dh){
  if(rrpc::online_overlay(ww,wh,pixels,w,h,x,y,dw,dh))return 1;     // the Online screens (online_screen.cpp)
  if(rrpc::showroom_overlay(ww,wh,pixels,w,h,x,y,dw,dh))return 1;   // Rider look showroom: its panel or loading cover
@@ -826,6 +886,9 @@ extern "C" bool SDLCALL __wrap_SDL_GL_SwapWindow(SDL_Window*w){
   if(present_image_ring_get_sequence_rgb(last,&rgb,&width,&height,&frame)){for(size_t i=0;i<(size_t)width*height*3;i++){hash^=rgb[i];hash*=1099511628211ull;}std::free(rgb);}else hash=0;
   std::fprintf(trace,"%llu,%u,%llu\n",(unsigned long long)stamp,last,(unsigned long long)hash);
  }
+#ifdef __ANDROID__
+ rr_touch_draw(w);   // on-screen touch pad over the finished frame (android/android_touch.c)
+#endif
  return __real_SDL_GL_SwapWindow(w);
 }
 extern "C" int rr_fast_get_mode(void);   // race_timing.py: 0 = Frame rate Original
@@ -901,7 +964,7 @@ static void picture_region(){
 }
 // RR_PIC_TRACE=<file>: one line per player step, hold, copy and frame publish
 // (diagnostics only).
-static int page_slot_xy(int&x,int&y);   // below
+static int page_slot_xy(int&x,int&y,bool*list=nullptr);   // below
 static FILE*pic_trace(){static FILE*f=[](){const char*p=std::getenv("RR_PIC_TRACE");FILE*t=p?std::fopen(p,"w"):nullptr;if(t)std::setvbuf(t,nullptr,_IOLBF,4096);return t;}();return f;}
 static void picture_pace(CPUState*c,uint32_t pc){
  if(word(0x800627BC)!=0x27BDFFB0u||word(0x80062800)!=0x18E0014Cu)return;
@@ -954,7 +1017,7 @@ static void picture_pace(CPUState*c,uint32_t pc){
  // slot at 230,111, page_slot_xy) and a full-screen movie while the display
  // scans out 24-bit (the movie's frame at the buffer origin). Any other
  // rectangle, e.g. a movie frame held into a 15-bit menu page, is refused.
- int px=0,py=0;const bool panel=page_slot_xy(px,py)==1&&x==px&&y==py&&w==256&&h==112;
+ int px=0,py=0;bool list=false;const bool panel=page_slot_xy(px,py,&list)==1&&!list&&x==px&&y==py&&w==256&&h==112;
  GpuDisplayInfo di{};gpu_get_display_info(&di);
  const bool movie=di.depth24&&!di.disabled&&x==0&&y<=16&&w>=256;
  if(!panel&&!movie){
@@ -962,12 +1025,58 @@ static void picture_pace(CPUState*c,uint32_t pc){
   if(FILE*t=pic_trace())std::fprintf(t,"%u refuse key=%08x %d,%d -> %d,%d %dx%d depth24=%d slot=%d,%d\n",vbl,key,x+sx,y+sy,x+dx,y+dy,w,h,di.depth24,px,py);
   return;
  }
+ if(!rr_gp0_free())return;   // the game is sending a picture of its own: the next step shows it
  gpu_write_gp0(0x80000000u);
  gpu_write_gp0((uint32_t)(((y+sy)&0x1ff)<<16|((x+sx)&0x3ff)));
  gpu_write_gp0((uint32_t)(((y+dy)&0x1ff)<<16|((x+dx)&0x3ff)));
  gpu_write_gp0((uint32_t)(h<<16|w));
  psx_mod_counter_add("rr.menu.picture_copies",1);
  if(FILE*t=pic_trace())std::fprintf(t,"%u copy key=%08x %d,%d -> %d,%d %dx%d\n",vbl,key,x+sx,y+sy,x+dx,y+dy,w,h);
+}
+// New skies (owner, 23 Dec). The race sky's cloud layer is one 252 x 63 panorama per track (page
+// rows 192..254) drawn as 64-texel strips, upright: row 192 is the top (usually above the screen),
+// row 254 the bottom edge, a straight line just above the far horizon (striped test picture, 23
+// Dec). The game's own clouds stand on that edge. gpu_geometry.py SKYLINE names its page and CLUT, a key of its words,
+// and its 16 colours with how many texels use each. The renderer asks here for every textured
+// draw (gpu_presentation.py hd_sky) and samples our picture instead of the strip's texels.
+// A track's picture is skies\<key>.png beside the game: a new painting in the character of that
+// track's clouds (nothing of the game's), as it looks on screen, with real transparency: its
+// edges fade into the sky and its lowest rows are clear, so the clouds never end on the strip's
+// bottom edge (owner: a cut there looks like a picture stuck in the sky). It is drawn as the game draws its
+// strip: where the track's cloud colours are the semi-transparent kind, half see-through.
+// No picture for a key: the game's own clouds. [display] new_skies=0 (pc_services.cpp) or
+// RR_SKY_HD=0 turns it off. Renderer thread.
+static std::atomic<int> sky_wanted{1};
+extern "C" void rr_sky_hd_set(int on){sky_wanted.store(on?1:0,std::memory_order_relaxed);}
+extern "C"{extern volatile uint64_t rr_sky_key;extern volatile int rr_sky_tp,rr_sky_clut,rr_sky_semi;extern volatile uint16_t rr_sky_colours[16];extern volatile uint32_t rr_sky_counts[16];}
+namespace{
+struct SkyPic{uint64_t key=0;std::vector<uint8_t> rgba;uint32_t w=0,h=0;int mode=5;};   // mode 6: semi-transparent colours
+std::vector<SkyPic*> sky_pics;
+const SkyPic*sky_pic(uint64_t key){
+ for(const SkyPic*p:sky_pics)if(p->key==key)return p->w?p:nullptr;
+ size_t held=0;for(SkyPic*p:sky_pics)if(p->w)held++;
+ if(held>=4)for(SkyPic*p:sky_pics)if(p->w){p->rgba=std::vector<uint8_t>();p->key=0;p->w=0;break;}   // a session's few tracks; the oldest goes
+ auto*p=new SkyPic;p->key=key;sky_pics.push_back(p);
+ wchar_t path[32768];DWORD n=GetModuleFileNameW(nullptr,path,32768);wchar_t*s=n&&n<32700?wcsrchr(path,L'\\'):nullptr;if(!s)return nullptr;
+ swprintf(s+1,64,L"skies\\%016llx.png",(unsigned long long)key);
+ FILE*f=_wfopen(path,L"rb");if(!f){std::fprintf(stderr,"rr sky: no picture skies/%016llx.png\n",(unsigned long long)key);return nullptr;}
+ std::vector<uint8_t> b;uint8_t chunk[65536];size_t got;while((got=std::fread(chunk,1,sizeof chunk,f))>0&&b.size()<(32u<<20))b.insert(b.end(),chunk,chunk+got);std::fclose(f);
+ DecodedTextureImage im;std::string err;
+ if(!texture_image_decode(b.data(),b.size(),TEXTURE_IMAGE_DEFAULT_DECODED_BUDGET,im,err)||!im.width||!im.height){std::fprintf(stderr,"rr sky: skies/%016llx.png not read: %s\n",(unsigned long long)key,err.c_str());return nullptr;}
+ p->rgba=std::move(im.rgba);
+ uint64_t semi=0,total=0;for(int i=0;i<16;i++){const uint16_t c=rr_sky_colours[i];if(!c)continue;total+=rr_sky_counts[i];if(c&0x8000)semi+=rr_sky_counts[i];}
+ p->mode=total&&semi*2>=total?6:5;p->w=im.width;p->h=im.height;
+ std::fprintf(stderr,"rr sky: skies/%016llx.png %ux%u, mode %d, semi prims %d\n",(unsigned long long)key,p->w,p->h,p->mode,(int)rr_sky_semi);return p;
+}
+}
+extern "C" int rr_sky_hd_draw(uint16_t texpage,uint16_t clut_x,uint16_t clut_y,const int*lim,GpuHdTextureImage*out){
+ const int tp=rr_sky_tp,clut=rr_sky_clut;
+ if(tp<0||(texpage&0x1f)!=(tp&0x1f)||clut_x!=(clut&63)*16||clut_y!=((clut>>6)&511)||!lim||lim[1]<192||lim[3]>254)return 0;
+ static int on=-1;if(on<0){const char*e=std::getenv("RR_SKY_HD");on=!(e&&e[0]=='0');}
+ const uint64_t key=rr_sky_key;if(!on||!key||!sky_wanted.load(std::memory_order_relaxed))return 0;
+ const SkyPic*p=sky_pic(key);if(!p)return 0;
+ *out={};out->rgba=p->rgba.data();out->width=p->w;out->height=p->h;out->stride=p->w*4;out->cache_key=key^0x534B590000000000ull;out->generation=1;
+ out->origin_u=0;out->origin_v=192;out->source_width=252;out->source_height=63;out->alpha_mode=p->mode;return 1;
 }
 // Widescreen horizon (race overlay). The game builds just enough of the far
 // horizon for its 4:3 view, so in 16:9 / 21:9 it ended inside the picture (the
@@ -1120,7 +1229,12 @@ static bool dir_picture_256x112(uint32_t name){
 }
 // 1: the current page has a slot at x,y (draw-buffer coordinates); 0: it has
 // none; -1: no page (not a steady menu).
-static int page_slot_xy(int&x,int&y){
+// A list that slides in over the picture (Time Trials > Race Options, 0x8009912C) is a page
+// of its own: a dark panel (type 11 first) and rows, no backdrop and no picture. The page it
+// opened from is still drawn under it, so that page's slot counts (list = true): without it
+// the picture and its frame jumped to the full stretched width while the list was open.
+static std::atomic<int> under_list{0};
+static int page_slot_xy(int&x,int&y,bool*list){
  const uint32_t ctx=word(0x8005B2F8),m=word(0x8009C5C8);
  if(!ram(ctx,4)||memory_get_ram_ptr()[ctx&0x1fffff]!=2||!ram(m,0x14))return -1;
  const uint32_t table=word(m+0x10);const int count=(uint16_t)half(m+8);
@@ -1129,7 +1243,11 @@ static int page_slot_xy(int&x,int&y){
   if(half(r+8)==8){x=half(r+16);y=half(r+18);}
   else if(half(r+8)==7&&dir_picture_256x112(word(r+16))){x=half(r+24);y=half(r+26);}
   else continue;
-  if(x==230&&y==111)return 1;}
+  if(x==230&&y==111){under_list.store(1);return 1;}}
+ bool over=half(table+8)==11;
+ for(int i=0;i<count&&over;i++){const int t=half(table+i*120+8);if(t==7||t==8)over=false;}
+ if(over){if(list)*list=true;if(under_list.load()!=1)return 0;x=230;y=111;return 1;}
+ under_list.store(0);
  return 0;
 }
 // The slot in both draw buffers (DRAWENV +8 x, +10 y offsets).
@@ -1191,6 +1309,16 @@ extern "C" int rr_ui_picture_at(int x0,int y0,int x1,int y1,int*rx0,int*ry0,int*
   for(int by:{0,256})if(x0>=230&&x1<486&&y0>=111+by&&y1<223+by){*rx0=230;*ry0=111+by;*rx1=486;*ry1=223+by;*f=aspect.load()==2?4.0f/7.0f:0.75f;return 1;}
  return 0;
 }
+// Renderer query (gpu_geometry.py rr_list_quad): is this drawn from the corner of a list over
+// the picture slot? The list's panel and rows are laid out from their own corner, which the
+// game slides in from the right to the slot (230,111) as the draw offset. The whole list
+// narrows about its middle by the picture's factor, so it covers the narrowed picture.
+extern "C" int rr_ui_list_at(int ox,int oy){
+ if(!enabled||!wide.load()||in_race.load()||!frontend.load()||frame_slot.load()<=0||word(0x800627BC)!=0x27BDFFB0u)return 0;
+ int px[2],py[2];if(word(0x8005B46C)-frame_vbl.load()>8u||!slot_buffers(230,111,px,py))return 0;
+ for(int k=0;k<2;k++)if(oy==py[k]&&ox>=px[k]&&ox<=px[k]+290)return 1;
+ return 0;
+}
 // Renderer query (gpu_geometry.py rr_panel_backdrop): the picture slot inside
 // rows [y0,y1) of a full-screen backdrop sprite, in a stretched widescreen
 // screen. The slot's frame is part of the backdrop; it narrows with the picture
@@ -1225,4 +1353,5 @@ extern "C" int rr_ui_panel(int y0,int y1,uint32_t src,int*rx0,int*ry0,int*rx1,in
 // Online also the PC layer's game-state ticks (netplay_session.cpp): the
 // emulated VBlank is the same guest moment on both PCs.
 namespace rrpc{void big_world_tick();}   // pc_services.cpp: more road loaded ahead
-extern "C" void __wrap_gpu_vblank_tick(){menu_uncap();__real_gpu_vblank_tick();rrpc::net_guest_tick();rrpc::demo_tick();rrpc::jail_tick();rrpc::unblink_players();rrpc::grid_tick();rrpc::big_world_tick();}
+extern "C" void rr_path_trace(void);
+extern "C" void __wrap_gpu_vblank_tick(){menu_uncap();__real_gpu_vblank_tick();rr_path_trace();rrpc::net_guest_tick();rrpc::demo_tick();rrpc::jail_tick();rrpc::unblink_players();rrpc::grid_tick();rrpc::big_world_tick();}

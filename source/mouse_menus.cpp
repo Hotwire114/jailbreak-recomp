@@ -26,6 +26,8 @@
 #include <cmath>
 #include <cstring>
 extern "C" uint8_t*memory_get_ram_ptr(void);
+extern "C" uint64_t s_frame_count;   // the framework's game frame number
+extern "C" int rr_ui_aspect(void);   // native_ui.cpp: 0 4:3, 1 16:9, 2 21:9
 namespace {
 constexpr uint32_t MENU=0x8009C5C8,CFG=0x8005B2F8;
 constexpr int UP=4,DOWN=6,TRIANGLE=12,CROSS=14;
@@ -37,7 +39,7 @@ uint8_t byte(uint32_t p){return memory_get_ram_ptr()[p&0x1fffff];}
 // From the event thread to the pad poll: the pointer in native pixels
 // (stretched, and from the centre for the pause panel), and counts of what
 // happened since.
-std::atomic<int> at_x{-9999},at_y{-9999},at_cx{-9999};
+std::atomic<int> at_x{-9999},at_y{-9999},at_cx{-9999},at_u{-1},at_v{-1};   // u, v: the window, 0-65535
 std::atomic<unsigned> moves{0},lefts{0},rights{0};std::atomic<int> wheel{0};
 std::atomic<bool> in_menu{false},over_row{false};
 std::atomic<uint64_t> last_move{0};
@@ -51,17 +53,26 @@ bool record_rows(rrpc::MouseRows&m,int nw,int nh){
     const int count=half(menu+8),last=half(menu+6);const uint32_t rows=word(menu+0x10);
     m.count=0;m.current=half(menu+4);m.centred=false;
     if(count<1||count>40||!ram(rows,120u*count))return true;
+    // A list over the picture (Time Trials > Race Options): its rows count from its own corner, which slides in to
+    // 230,111 (0x8009C5F4 x, F6 y), and it is narrowed about its middle with the picture (native_ui.cpp rr_ui_list_at).
+    const bool list=byte(rows+8)==11;const int lx=list?half(0x8009C5F4):0,ly=list?half(0x8009C5F6):0;
+    const float f=!list||!rr_ui_aspect()?1.f:rr_ui_aspect()==2?4.f/7:.75f;
     for(int i=0;i<count&&m.count<16;i++){
-        const uint32_t r=rows+120u*i;const int type=byte(r+8),lit=half(r+18),x=half(r+36)-17,y=half(r+38)-4;   // the bar around the label
+        const uint32_t r=rows+120u*i;const int type=byte(r+8),lit=half(r+18),bx=half(r+36)-17,y=half(r+38)-4+ly;   // the bar around the label
+        const int x=list?lx+(int)(128+(bx-128)*f):bx,wide=list?(int)(216*f):164;   // a list's row reaches over its value
         // +6 is the stock list's last row: the Solo page's More Modes row (solo_modes.cpp, its rows at
         // 0x801FA800) is row 10, past it (owner, 29 Nov: the mouse could not point at it).
         if((type!=12&&type!=13)||lit<0||(i>last&&rows!=kSoloRows)||x<0||x>=nw||y<0||y>=nh)continue;   // +18 < 0: a hidden row
-        m.row[m.count++]={x,y,164,18,i};
+        m.row[m.count++]={x,y,wide,18,i};
     }
     return true;
 }
 
-// Buttons sent as presses: held 4 polls, then 4 released, so the game sees each edge.
+// Buttons sent as presses, timed in game frames: the pad is read twice a frame and some menus look at it every 4th
+// frame, so 3 reads could be missed (owner, 18 Dec). Cross / Triangle are held kHold frames, Up / Down until the row
+// changes (kHold at most: one step a press), then kGap released, so the game sees each edge.
+constexpr int kHold=8,kGap=5,kAnswer=10;
+uint64_t last_frame;int pulse_from;
 int queue[4],queued,pulse_bit=-1,pulse_left,gap_left;
 void push(int bit){if(queued<4)queue[queued++]=bit;}
 int target=-1,last_current,wait_left,tries;bool click_pending;
@@ -107,6 +118,7 @@ void rrpc::mouse_event(const SDL_Event&e){
     else return;
     SDL_Window*w=SDL_GetWindowFromID(id);int ww=0,wh=0,pw=0,ph=0;if(!w||!SDL_GetWindowSize(w,&ww,&wh)||!SDL_GetWindowSizeInPixels(w,&pw,&ph)||ww<1||wh<1)return;
     const float px=fx*pw/ww,py=fy*ph/wh;
+    at_u.store(std::clamp((int)(fx*65536/ww),-1,65536));at_v.store(std::clamp((int)(fy*65536/wh),-1,65536));
     int lx=0,ly=0,lw=pw,lh=ph;GlPresEvent p{};const uint64_t n=gl_renderer_pres_total();
     if(n&&gl_renderer_pres_get(n-1,&p)&&p.lw>0&&p.lh>0&&p.path!=GL_PRES_BLANK){lx=p.lx;ly=p.ly;lw=p.lw;lh=p.lh;}
     const int nw=(int)psx_mod_display_width(),nh=(int)psx_mod_display_height();if(nw<1||nh<1)return;
@@ -134,29 +146,37 @@ void rrpc::mouse_menu_shown(bool over){in_menu.store(true);over_row.store(over);
 uint16_t rrpc::mouse_pad(uint16_t buttons){
     if(rrpc::netplay())return buttons;
     const int nw=(int)psx_mod_display_width(),nh=(int)psx_mod_display_height();
-    MouseRows m;const bool menu=nw>0&&nh>0&&(rrpc::menu_mouse_rows(m)||record_rows(m,nw,nh));
+    const bool tick=last_frame!=s_frame_count;last_frame=s_frame_count;   // once a game frame
+    MouseRows m;const bool ours=nw>0&&nh>0&&rrpc::solo_mouse_rows(m),menu=ours||(nw>0&&nh>0&&(rrpc::menu_mouse_rows(m)||record_rows(m,nw,nh)));
     in_menu.store(menu);
     const unsigned mv=moves.load(),l=lefts.load(),r=rights.load();const int wh=wheel.exchange(0);
     if(!menu){seen_moves=mv;seen_lefts=l;seen_rights=r;over_row.store(false);target=-1;click_pending=false;queued=0;
-        if(pulse_bit>=0&&pulse_left-->0)buttons&=(uint16_t)~(1u<<pulse_bit);else pulse_bit=-1;return buttons;}
-    const int x=m.centred?at_cx.load()+nw/2:at_x.load(),y=at_y.load();int hit=-1;
+        if(pulse_bit>=0&&pulse_left>0){if(tick)pulse_left--;buttons&=(uint16_t)~(1u<<pulse_bit);}else pulse_bit=-1;return buttons;}
+    const int x=m.pw?(int)((int64_t)at_u.load()*m.pw/65536):m.centred?at_cx.load()+nw/2:at_x.load(),y=m.pw?(int)((int64_t)at_v.load()*m.ph/65536):at_y.load();int hit=-1;
     for(int i=0;i<m.count;i++){const auto&w=m.row[i];const int rx=m.centred?w.x+nw/2:w.x;if(x>=rx&&x<rx+w.w&&y>=w.y&&y<w.y+w.h){hit=i;break;}}
     over_row.store(hit>=0);
+    if(ours){target=-1;click_pending=false;
+        if(m.current==-2){seen_moves=mv;seen_lefts=l;seen_rights=r;queued=0;}
+        if(mv!=seen_moves){seen_moves=mv;if(hit>=0)rrpc::solo_mouse(m.row[hit].id,false);}
+        if(l!=seen_lefts){seen_lefts=l;if(hit>=0?rrpc::solo_mouse(m.row[hit].id,true):m.count==0)push(CROSS);}}
     if(mv!=seen_moves){seen_moves=mv;if(hit>=0&&m.row[hit].id!=m.current){target=m.row[hit].id;tries=0;wait_left=0;}}
     if(l!=seen_lefts){seen_lefts=l;if(hit>=0){target=m.row[hit].id;click_pending=true;tries=0;}else if(m.count==0&&!m.centred)push(CROSS);}
     if(r!=seen_rights){seen_rights=r;push(TRIANGLE);}
     for(int i=0;i<std::min(std::abs(wh),3);i++)push(wh<0?UP:DOWN);
     if(wh){target=-1;click_pending=false;}
     // One press at a time.
-    if(pulse_bit>=0){if(pulse_left>0){pulse_left--;buttons&=(uint16_t)~(1u<<pulse_bit);return buttons;}if(gap_left-->0)return buttons;pulse_bit=-1;}
+    if(pulse_bit>=0){
+        if(pulse_left>0&&(pulse_bit==UP||pulse_bit==DOWN)&&m.current!=pulse_from)pulse_left=0;   // the row has changed
+        if(pulse_left>0){if(tick)pulse_left--;buttons&=(uint16_t)~(1u<<pulse_bit);return buttons;}
+        if(gap_left>0){if(tick)gap_left--;return buttons;}pulse_bit=-1;}
     int next=-1;
     if(queued){next=queue[0];std::memmove(queue,queue+1,sizeof(int)*--queued);}
     else if(target>=0){
         if(m.current==target){if(click_pending)next=CROSS;target=-1;click_pending=false;}
-        else if(wait_left>0&&m.current==last_current)wait_left--;
+        else if(wait_left>0&&m.current==last_current){if(tick)wait_left--;}
         else if(++tries>12){target=-1;click_pending=false;}   // the row cannot be reached by stepping
-        else{next=target>m.current?DOWN:UP;last_current=m.current;wait_left=15;}
+        else{next=target>m.current?DOWN:UP;last_current=m.current;wait_left=kAnswer;}
     }
-    if(next>=0){pulse_bit=next;pulse_left=3;gap_left=4;buttons&=(uint16_t)~(1u<<next);psx_mod_counter_add("rr.mouse.presses",1);}
+    if(next>=0){pulse_bit=next;pulse_left=kHold;gap_left=kGap;pulse_from=m.current;buttons&=(uint16_t)~(1u<<next);psx_mod_counter_add("rr.mouse.presses",1);}
     return buttons;
 }

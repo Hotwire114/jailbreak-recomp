@@ -2,6 +2,7 @@
  * LGPL-2.1-or-later. No original game code or assets. */
 #include "pc_services.h"
 #include "cpu_state.h"
+struct CPUState;extern "C" CPUState* debug_cpu_ptr;
 extern "C" int psx_ram_8mb_active(void);
 extern "C" int psx_netplay_active(void);
 #include "model_detail.h"
@@ -24,6 +25,7 @@ extern "C" int psx_netplay_active(void);
 #include "netplay_session.h"
 #include "showroom.h"
 #include "solo_modes.h"
+#include <algorithm>
 #include <SDL3/SDL.h>
 #include <windows.h>
 // A char string in a wide format: "%hs" on Windows; glibc takes "%s" (ISO C).
@@ -58,6 +60,7 @@ extern "C" void gr_set_texture_filter(int);
 extern "C" void gl_renderer_rr_post_set(int,int,int,int);   // gpu_presentation.py post_effects
 extern "C" void gl_renderer_rr_post_time(int);
 extern "C" void gl_renderer_rr_shadow_set(int);   // gpu_presentation.py shadow_smoothing
+extern "C" void rr_sky_hd_set(int);   // native_ui.cpp: the new sky paintings
 // Launcher Display > Movies: Widescreen ([display] fmv_wide). Read once, on the
 // first call, from the render thread's movie present (gpu_presentation.py);
 // a function-local static is initialised thread-safely.
@@ -114,6 +117,7 @@ void load(){
     options.aa=step(L"antialiasing",rr_aa_steps);options.scanlines=step(L"scanlines",rr_scanline_steps);options.draw=step(L"draw_distance",rr_draw_steps);
     for(int e=0;e<rr_post_effects;e++){wchar_t key[16];std::swprintf(key,16,RR_WFMT_CHARS,rr_post_key(e));options.post[e]=step(key,rr_post_steps);}
     options.shadow=step(L"shadow",rr_shadow_steps);
+    rr_sky_hd_set(GetPrivateProfileIntW(L"display",L"new_skies",1,settings)!=0);   // [display] new_skies=0: the game's own clouds (no menu row yet)
     // Online: the host's settings that change game state (netplay_session.cpp);
     // texture correction (GTE geometry correction) off on both PCs.
     if(rrpc::netplay()){if(const auto*s=rrpc::net_session()){if(s->motion>=0)options.motion=s->motion;if(s->aspect>=0)options.aspect=s->aspect;if(s->draw>=0&&s->draw<rr_draw_steps)options.draw=s->draw;}
@@ -386,10 +390,21 @@ constexpr uint32_t lod_tables=0x80054178;constexpr int lod_words=16;
 const int32_t lod_stock[lod_words]={512,-2147483647,768,448,960,704,2147483647,832,     // bikes
     384,-2147483647,768,256,1280,640,2147483647,1088};                                  // riders
 void lod_scaled(int percent,int32_t*out){for(int i=0;i<lod_words;i++){int32_t v=lod_stock[i];out[i]=v==2147483647||v==-2147483647?v:(int32_t)((int64_t)v*percent/100);}}
+// Two players: the camera sits further back (about 360-400 from the player's own rider; solo about 250),
+// so at the stock distances nobody's own rider ever got the full model. Scaled to the same view as solo.
+extern "C" int rr_full_models_late(void);
+constexpr int kTwoPlayerLod=175,kFullLod=400;
 int lod_percent(){static int env=[]{const char*e=std::getenv("RR_LOD_SCALE");int p=e?std::atoi(e):0;return p>=100&&p<=10000?p:0;}();
     // Online: the host's switch distance (its tuning.ini steps may differ from ours).
-    if(rrpc::netplay())if(const auto*s=rrpc::net_session();s&&s->lod_percent>=100)return s->lod_percent;
-    return env?env:rrpc::model_detail_percent(options.detail);}
+    int p=env?env:rrpc::model_detail_percent(options.detail);
+    if(rrpc::netplay()){if(const auto*s=rrpc::net_session();s&&s->lod_percent>=100)p=s->lod_percent;}
+    // From the recommended step up riders and bikes keep the full model as far as they are drawn (owner, 21 Dec:
+    // "Other riders should be in their full model at a distance if a person has set it"). far_draw below makes
+    // that possible past 2,048; not online, where every PC must run the same frame.
+    // A PC that cannot hold the frame rate with them (stall_hunter.cpp) gets the setting's own distance for that race.
+    else if(!env&&p>=kFullLod&&!rr_full_models_late())p=10000;
+    return rrpc::two_player_match()?p*kTwoPlayerLod/100:p;}
+bool more_detail(){const int p=lod_percent();return p>(rrpc::two_player_match()?kTwoPlayerLod:100);}
 void apply_detail(){
     static int last=-1;static int32_t target[lod_words];int p=lod_percent();if(p!=last){lod_scaled(p,target);last=p;}
     auto*r=memory_get_ram_ptr()+(lod_tables&0x1fffff);int32_t now[lod_words];std::memcpy(now,r,sizeof now);
@@ -398,6 +413,7 @@ void apply_detail(){
     // (any menu step, e.g. from a savestate made with another setting).
     // Percent of the scale they hold, from the rider level-0 threshold.
     int held=(int)((int64_t)now[8]*100/lod_stock[8]);int32_t check[lod_words];lod_scaled(held,check);
+    if(std::memcmp(now,check,sizeof now))lod_scaled(held+1,check);   // the division rounded down (262%)
     if(std::memcmp(now,check,sizeof now)){psx_mod_counter_add("rr.lod.foreign",1);return;}
     std::memcpy(r,target,sizeof target);psx_mod_counter_add("rr.lod.applied",1);
 }
@@ -409,7 +425,8 @@ void apply_detail(){
 // types 0-2, 4 and 5, 12480 for type 3, 6400 for type 6 (32000 further when
 // object +8 is 0). From the object census: type 1 riders, 2 bikes, 3 traffic
 // (single-model vehicles, no level-of-detail table), 4 roadside objects. Only
-// riders, bikes and traffic are scaled; scenery and roadside models stream in
+// riders, bikes and traffic are scaled at first; types 0, 4, 5 since 26 Nov and 6 (roadside pieces the game
+// keeps ready out to 14,400: half of all pop-in at 3x, measured 19 Dec) since; their models stream in
 // with the road (see level of detail). The table is race-overlay data (zeros
 // in the menus), so it is only written while it holds the stock values or a
 // step written here. RR_DRAW_SCALE=<percent> overrides the setting for tests.
@@ -428,7 +445,7 @@ const int32_t cull_stock[cull_words]={7680,7680,7680,12480,7680,7680,6400};
 // keeps them at the stock cull.
 bool scenery_stock(){static const bool s=[]{const char*e=std::getenv("RR_SCENERY_STOCK");return e&&e[0]=='1';}();return s;}
 void cull_scaled(int percent,int32_t*out){for(int i=0;i<cull_words;i++){
-    out[i]=(i>=1&&i<=3)||((i==0||i==4||i==5)&&!scenery_stock())?cull_stock[i]*percent/100:cull_stock[i];
+    out[i]=(i>=1&&i<=3)||((i==0||i==4||i==5||i==6)&&!scenery_stock())?cull_stock[i]*percent/100:cull_stock[i];
     if((i==1||i==2)&&out[i]>kRiderCullMax)out[i]=kRiderCullMax;}}
 int draw_percent(){static int env=[]{const char*e=std::getenv("RR_DRAW_SCALE");int p=e?std::atoi(e):0;return p>=100&&p<=1000?p:0;}();
     return env?env:rr_draw_percent(options.draw);}
@@ -451,7 +468,13 @@ constexpr uint32_t kActors=0x8005B3A0,kFrameCounter=0x8005AC8C+0x7E0;
 constexpr uint32_t kActorStride=0x448,kRiderStride=0x274;constexpr int kRaceRiders=16,kFrozenFrames=30;constexpr int32_t kFar=0x10000,kFrozenMin=21000;
 uint32_t ram_word(uint32_t a){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(a&0x1fffff),4);return v;}
 bool ram_ptr(uint32_t a){return a>=0x80010000u&&a<0x801FF000u&&!(a&3);}
-int object_type(uint32_t object){const uint32_t mesh=ram_word(object);if(!ram_ptr(mesh))return -1;uint16_t f;std::memcpy(&f,memory_get_ram_ptr()+((mesh+0x0E)&0x1fffff),2);return (f&0x78)>>3;}
+// A model's flag half (+0x0E): type in bits 3-6, unit shift in bits 12-15. Road Rash 3D riders' models are in mod memory (0x9F000000); -1 for neither.
+int mesh_flags(uint32_t mesh){
+    if(ram_ptr(mesh)){uint16_t f;std::memcpy(&f,memory_get_ram_ptr()+((mesh+0x0E)&0x1fffff),2);return f;}
+    if(!(mesh&3)&&mesh>=0x9F000000u&&mesh<0x9F100000u&&debug_cpu_ptr)return (int)(debug_cpu_ptr->read_word(mesh+0x0C)>>16);
+    return -1;
+}
+int object_type(uint32_t object){const int f=mesh_flags(ram_word(object));return f<0?-1:(f&0x78)>>3;}
 void hide_frozen(){
     struct Seen{uint32_t object=0;int32_t d[2]{};uint32_t since[2]{};};
     static Seen seen[2*kRaceRiders+1];
@@ -518,7 +541,87 @@ void leap_draw(uint32_t object,uint32_t view){
     uint8_t*r=memory_get_ram_ptr();leap_hidden=object;std::memcpy(&leap_words[0],r+((object+0x34)&0x1fffff),4);std::memcpy(&leap_words[1],r+((object+0xB0)&0x1fffff),4);
     const uint32_t zero=0,none=0xffffffffu;std::memcpy(r+((object+0x34)&0x1fffff),&zero,4);std::memcpy(r+((object+0xB0)&0x1fffff),&none,4);
 }
+// Steady bikes and riders (owner, 19 Dec: the bike jitters). The draw 0x80067AC4 turns an object's place
+// into a place in front of the camera (+0x50) after dropping the low 10 bits of it (0x800681A0: +0xB8, x1024)
+// and then shifts it up by the mesh's unit shift, so bikes were drawn on a grid of 16 units: several pixels
+// at 1440p, and at 60 FPS that changes 60 times a second. The rider is hung on the bike's cut-off place
+// (0x80066E24), so it shook along. The same sum without the cut, at the draw's return block, for what is
+// drawn only: nothing in the race reads it back. Only where the game's own value agrees within the cut.
+// Offline only for now (draw-time RAM writes stay off the shared online game). RR_NO_STEADY=1 (tests): off.
+uint32_t steady_object,steady_view;
+void steady_draw(){
+    const uint32_t o=steady_object,view=steady_view;steady_object=0;
+    static const bool off=[]{const char*e=std::getenv("RR_NO_STEADY");return e&&e[0]=='1';}();
+    if(off||!ram_ptr(o)||view>1||rrpc::netplay())return;
+    uint8_t*r=memory_get_ram_ptr();if(!(r[(o+9)&0x1fffff]&(1u<<view)))return;   // not in view: not placed this time
+    const uint32_t mesh=ram_word(o),cam=ram_word(0x8005AEC0u+4*view);const int f=mesh_flags(mesh);if(f<0||!ram_ptr(cam))return;
+    const int shift=f>>12;if(shift>10)return;bool wraps=false;
+    const int state=(int8_t)r[(o+0x48)&0x1fffff];int64_t p[3];   // the place, x1024 of the coarse unit
+    if(state==1){   // carried: the rider on a bike
+        const uint32_t actors=ram_word(kActors);if(!ram_ptr(actors)||!ram_ptr(actors+kActorStride*kRaceRiders))return;
+        uint32_t bike=0;for(int k=0;k<kRaceRiders&&!bike;k++)if(ram_word(actors+kActorStride*k+0x38)==o)bike=actors+kActorStride*k;
+        if(!bike)return;
+        for(int i=0;i<3;i++){const int64_t cut=(int64_t)(int32_t)ram_word(bike+0xB8+4*i)-((int64_t)(int32_t)ram_word(bike+0x0C+4*i)<<10);
+            if(cut<-1024||cut>2048)return;
+            p[i]=((int64_t)(int32_t)ram_word(o+0x0C+4*i)<<(10-shift))+cut;}
+    }else if(state==3)return;
+    else for(int i=0;i<3;i++)p[i]=(int32_t)ram_word(o+0xB8+4*i);
+    int16_t m[9];std::memcpy(m,r+((cam+0x5C)&0x1fffff),sizeof m);int64_t d[3];for(int i=0;i<3;i++)d[i]=p[i]-(int32_t)ram_word(cam+0x10+4*i);
+    // A rider on a bike: the game's sum is 16 bits of the fine unit and wraps past 2,048 away, where only ours is right.
+    if(state==1)for(int i=0;i<3;i++){const int64_t w=d[i]>>(10-shift);if(w>32000||w<-32000)wraps=true;}
+    int32_t to[3];const int64_t limit=(int64_t)3<<shift;
+    for(int i=0;i<3;i++){const int down=22-shift;const int64_t v=m[3*i]*d[0]+m[3*i+1]*d[1]+m[3*i+2]*d[2];to[i]=(int32_t)((v+((int64_t)1<<(down-1)))>>down);
+        const int64_t off_by=(int64_t)to[i]-(int32_t)ram_word(o+0x50+4*i);if(!wraps&&(off_by>limit||off_by<-limit)){psx_mod_counter_add("rr.draw.steady_skipped",1);return;}}
+    std::memcpy(r+((o+0x50)&0x1fffff),to,sizeof to);psx_mod_counter_add("rr.draw.steady",1);
+}
+// Traffic is created 180 x 64 = 11,520 ahead (its settings word 0x800D872C) and everything else by the road at
+// about 12,400: the game has no road further out. Tried 220 (19 Dec): almost no cars came at all. Leave it.
+// Roadside pieces exist only near a player (owner, 20 Dec: "things are popping in like distant builds"). Exe
+// 0x80013110 works out how far a placement is, in units of 64, and the game makes it (0x8009C5BC) inside 200
+// and lets it go (0x8003A190) past 230 for kinds 4 and 5, inside 80 and past 100 for kind 6 (the word 0x8005AD58).
+// Farther with Draw distance: that word x the setting, and the measured distance shortened at the test
+// (0x800131DC: t1 the kind, t0 letting go, v1 the distance). Kinds 4 and 5 share 8,344 bytes and 18 places
+// (0x800D1814 free; places in use: top index +1 of 0x800CD6C8 and 0x800CE598), kind 6 has 24 places: far pieces
+// only while there is room to spare, so one never keeps a near one out. Offline only; Original: the game's own.
+constexpr uint32_t kFarKind6=0x8005AD58,kFarFree=0x800D1814;constexpr uint32_t kKind6Stock=0x500000;
+uint32_t far_word=0;int far_units=0;bool far_tight=false;   // what we wrote; how far kinds 4 and 5 are made now (0: as the game)
+// With the lists in the extra memory (big_lists below) each kind has 32 places and room for all of them.
+// Traffic (21 Dec): the game makes a car 0x800D872C metres ahead (180), every 0x800D871C seconds, and drops it at once
+// when the road there is not loaded yet, trying again the next frame: that is why 220 alone gave no cars. With the
+// bigger road pool there is road further out. While a car is due, the distance starts at the far one and comes down
+// 20 a try (the game's timer moves at each) to the game's own, so a car is made as far out as there is road. It is let go 60 past the far one.
+constexpr uint32_t kCarAhead=0x800D872C,kCarEvery=0x800D871C,kCarTimer=0x8005B210;
+int far_cars=0;uint32_t car_word=0;bool big_lists_on();
+void far_traffic(bool on,int p){
+    const uint32_t now=ram_word(kCarAhead);
+    if(now!=180&&now!=car_word){far_cars=0;return;}   // not a race's settings
+    uint32_t want=180;far_cars=0;
+    if(on){far_cars=std::min(180*p/100,380);static uint32_t tried=0;const uint32_t t=ram_word(kCarTimer);
+        want=(int32_t)t<=(int32_t)(ram_word(kCarEvery)<<16)||now<=180?(uint32_t)far_cars:t!=tried?std::max(now-20,180u):now;tried=t;}
+    if(now!=want)psx_mod_write_word(kCarAhead,want);
+    car_word=want;
+}
+int places_used(uint32_t desc){const int top=(int32_t)ram_word(desc+8);return top<0||top>63?0:top+1;}
+void far_tick(){
+    static const bool off=[]{const char*e=std::getenv("RR_ROADSIDE_STOCK");return e&&e[0]=='1';}();
+    const uint32_t now=ram_word(kFarKind6);const int p=draw_percent();
+    const bool big=big_lists_on();far_traffic(big&&!off&&p>100,p);
+    if(now!=kKind6Stock&&now!=far_word){far_units=0;return;}
+    uint32_t want=kKind6Stock;far_units=0;far_tight=false;
+    if(big&&!off&&p>100&&ram_word(0x80013110)==0x00804821u){
+        const int used6=places_used(0x800CD6A8),far6=std::min(80*p/100,240),used=std::max(places_used(0x800CD6C8),places_used(0x800CE598)),most=std::min(200*p/100,400);
+        want=(uint32_t)(used6>=22?std::min(far6,100):used6>=18?std::min(far6,150):far6)<<16;
+        far_units=used<=23?most:used<=26?std::min(most,260):200;far_tight=used>=29;}
+    else if(!off&&p>100&&!rrpc::netplay()&&ram_word(0x80013110)==0x00804821u){
+        const int used6=places_used(0x800CD6A8),far6=std::min(80*p/100,240);
+        want=(uint32_t)(used6>=22?std::min(far6,100):used6>=18?std::min(far6,150):far6)<<16;
+        const int room=(int)ram_word(kFarFree),used=places_used(0x800CD6C8)+places_used(0x800CE598),most=std::min(std::max(120*p/100,200),320);
+        if(room>=0&&room<=8344){far_units=room>=2400&&used<=12?most:room>=1500&&used<=14?std::min(most,250):200;far_tight=room<700||used>=17;}}
+    if(now!=want){psx_mod_write_word(kFarKind6,want);psx_mod_counter_add("rr.draw.roadside_range",1);}
+    far_word=want;
+}
 void apply_draw(){
+    far_tick();
     static int last=-1;static int32_t target[cull_words];int p=draw_percent();if(p!=last){cull_scaled(p,target);last=p;}
     auto*r=memory_get_ram_ptr()+(cull_table&0x1fffff);int32_t now[cull_words];std::memcpy(now,r,sizeof now);
     if(!std::memcmp(now,target,sizeof now)){if(p>100)hide_frozen();return;}
@@ -530,17 +633,195 @@ void apply_draw(){
 }
 namespace rrpc {
 int model_detail_percent(int step){return rr_detail_percent[step>=0&&step<rr_detail_steps?step:0];}
+// Cars keep their full model as far as traffic exists (20 Dec: "cars still morph when getting closer"). Stock:
+// a squarer model from 1,792 ahead and the squarest from 5,760. Every level of a race's cars is in RAM for the
+// whole race. Two traps, both seen on screen: the game's own code also uses the model a car has (with the full
+// one it threw bikes into the air), and the full model is stored 16 times finer, so past 4,096 its depth runs
+// out of the GTE's 16 bits and the car hangs in the sky. So the game chooses, places and culls the car as it
+// always did; only between the start and the end of the drawing (exe 0x80035958 / 0x80035E30) does it have the
+// full model, with its view matrix (+0x88) divided by the 16. The car keeps its own mesh header, filled with the
+// full model's lists but not its scale (top 4 bits of +12, the drawing's depth order) nor its radius (+16).
+namespace {
+struct CarDraw{uint32_t object,view,mesh,parts;uint32_t list[8];uint16_t turn[9];int n;bool on;};
+CarDraw cars_out[16];int cars_out_n=0;
+struct CarHead{uint32_t at,was[13];};CarHead heads_out[16];int heads_out_n=0;   // 52 bytes; cars of a kind share it
+uint8_t ram_byte(uint32_t a){return memory_get_ram_ptr()[a&0x1fffff];}
+void car_placed(uint32_t o,uint32_t view){
+    if(view>1||!ram_ptr(o)||object_type(o)!=3||!ram_byte(o+8)||!(ram_byte(o+9)>>view&1)||!more_detail())return;   // already full, or not in view
+    int k=0;while(k<cars_out_n&&!(cars_out[k].object==o&&cars_out[k].view==view))k++;
+    if(k==16)return;
+    if(k==cars_out_n)cars_out_n++;
+    cars_out[k].object=o;cars_out[k].view=view;cars_out[k].on=false;
+}
+void cars_full(uint32_t view){
+    for(int k=0;k<cars_out_n;k++){CarDraw&c=cars_out[k];const uint32_t o=c.object;
+        if(c.view!=view||c.on||!ram_byte(o+8)||object_type(o)!=3)continue;
+        const uint32_t desc=ram_word(o+0x60),mesh=ram_word(o),parts=ram_word(o+4);
+        if(!ram_ptr(desc)||!ram_ptr(mesh)||!ram_ptr(parts)||ram_byte(desc+6)!=1)continue;   // all its models are in RAM
+        const uint32_t levels=ram_word(desc+8);if(!ram_ptr(levels))continue;
+        const uint32_t best=ram_word(levels),lists=ram_word(levels+4);if(!ram_ptr(best)||!ram_ptr(lists))continue;
+        const uint32_t n=ram_word(mesh+0x18)&0xffff;
+        const int fine=(int)(ram_word(best+12)>>28)-(int)(ram_word(mesh+12)>>28);   // 4: sixteen times finer
+        if(!n||n>8||(ram_word(best+0x18)&0xffff)!=n||fine<0||fine>6)continue;
+        int h=0;while(h<heads_out_n&&heads_out[h].at!=mesh)h++;
+        if(h==heads_out_n&&best!=mesh){CarHead&m=heads_out[heads_out_n++];m.at=mesh;
+            for(uint32_t i=0;i<13;i++){m.was[i]=ram_word(mesh+4*i);const uint32_t w=ram_word(best+4*i);
+                psx_mod_write_word(mesh+4*i,i==4?m.was[i]:i==3?(w&0x0FFFFFFFu)|(m.was[i]&0xF0000000u):w);}}
+        c.mesh=mesh;c.parts=parts;c.n=(int)n;c.on=true;
+        for(uint32_t i=0;i<n;i++){c.list[i]=ram_word(parts+24*i);psx_mod_write_word(parts+24*i,ram_word(lists+4*i));}
+        std::memcpy(c.turn,memory_get_ram_ptr()+((o+0x88)&0x1fffff),sizeof c.turn);
+        for(int i=0;i<9;i++)psx_mod_write_half(o+0x88+2*(uint32_t)i,(uint16_t)(((int16_t)c.turn[i]+((1<<fine)>>1))>>fine));
+        psx_mod_counter_add("rr.lod.cars",1);}
+}
+void cars_restore(uint32_t view){
+    int keep=0;
+    for(int k=0;k<cars_out_n;k++){CarDraw&c=cars_out[k];
+        if(c.view!=view){cars_out[keep++]=c;continue;}
+        if(!c.on)continue;
+        for(int i=0;i<c.n;i++)psx_mod_write_word(c.parts+24*(uint32_t)i,c.list[i]);
+        for(int i=0;i<9;i++)psx_mod_write_half(c.object+0x88+2*(uint32_t)i,c.turn[i]);}
+    cars_out_n=keep;
+    while(heads_out_n){const CarHead&m=heads_out[--heads_out_n];for(uint32_t i=0;i<13;i++)psx_mod_write_word(m.at+4*i,m.was[i]);}
+}
+}
+// Riders, bikes and what they carry (21 Dec). Their full models are stored 16 times finer than the far ones, so
+// past 4,096 the depth of one runs out of the GTE's 16 bits. The game draws an object with 0x80068468 (a0; each
+// rider from its bike's call, each weapon from its rider's): from its start to its end (0x80068CF8, or the call
+// for what it carries) a far one has its view matrix (+0x88) and place (+0x50) divided by 2, 4, 8 or 16, and
+// from 0x80068C6C (its polygons) a copy of its mesh header with that much less unit shift, which is what the
+// drawing order goes by. What it carries hangs on the matrix and joints already divided. Effects hung on it
+// (+0x49: dust, sparks) are left out that far away. Never online.
+// The same calls tell the depth test (gpu_geometry.py RIDER_DEPTH) which polygons in the ring are a rider's or a
+// bike's, and in which unit their depth is, so every rider is sorted against every bike. That part writes nothing.
+extern "C" uint32_t psx_mod_memory_alloc(uint32_t size,uint32_t align);extern "C" void rr_depth_range(uint32_t from,uint32_t to,int up);extern "C" void rr_depth_frame(void);
+extern "C" uint32_t rr_ring_top(void);   // the end of the polygon ring (__wrap_func_8001447C)
+namespace {
+struct FarDraw{uint32_t object=0,start=0,mesh=0;int shift=0,cut=0;uint16_t turn[9];uint32_t at[3];bool placed=false;}far_now;
+int far_cuts[8],far_depth=0;uint32_t far_head=0;
+struct FarFx{uint32_t at;uint8_t was;};FarFx far_fx[48];int far_fx_n=0;
+uint32_t ring_end(){const uint32_t arena=ram_word(0x8005B470);return ram_ptr(arena)?ram_word(arena+0x10C):0;}
+void far_close(){
+    FarDraw&f=far_now;if(!f.object)return;
+    // The ring goes back to its start when it is full, now and then in the middle of a rider: then both ends are marked
+    // (22 Dec: those riders lost their sorting for a frame, a flicker).
+    {const uint32_t end=ring_end();const int up=4-(f.shift-f.cut);
+        if(end>=f.start)rr_depth_range(f.start,end,up);
+        else if(const uint32_t top=rr_ring_top()){rr_depth_range(f.start,top,up);rr_depth_range(ram_word(ram_word(0x8005B470)+0xF0),end,up);}}
+    if(f.cut){const uint32_t o=f.object;if(f.mesh)psx_mod_write_word(o,f.mesh);
+        for(int i=0;i<9;i++)psx_mod_write_half(o+0x88+2*(uint32_t)i,f.turn[i]);
+        for(int i=0;i<3;i++)psx_mod_write_word(o+0x50+4*(uint32_t)i,f.at[i]);}
+    f.object=0;
+}
+void far_open(uint32_t o){
+    const int parent=far_depth>0&&far_depth<=8?far_cuts[far_depth-1]:0;if(far_depth<8)far_cuts[far_depth]=0;
+    if(!ram_ptr(o))return;const int fl=mesh_flags(ram_word(o));if(fl<0)return;
+    const int type=(fl&0x78)>>3;if(type!=1&&type!=2&&type!=5)return;
+    FarDraw&f=far_now;f.object=o;f.start=ring_end();f.shift=fl>>12;f.cut=0;f.mesh=0;
+    if(rrpc::netplay()||!far_head||f.shift>4)return;
+    const bool carried=(int8_t)ram_byte(o+0x48)==1,joint=carried&&type==5;   // a weapon: its place is a joint of the rider, already divided
+    if(carried)f.cut=std::min(parent,f.shift);
+    else{int32_t most=0;for(int i=0;i<3;i++){const int32_t v=(int32_t)ram_word(o+0x50+4*(uint32_t)i);most=std::max(most,v<0?-v:v);}
+        while(f.cut<f.shift&&(most>>f.cut)>28000)f.cut++;}
+    const int turn=carried?f.cut-parent:f.cut;   // how much of the division its matrix still needs
+    if(!f.cut&&!turn)return;
+    std::memcpy(f.turn,memory_get_ram_ptr()+((o+0x88)&0x1fffff),sizeof f.turn);for(int i=0;i<3;i++)f.at[i]=ram_word(o+0x50+4*(uint32_t)i);
+    if(turn)for(int i=0;i<9;i++){const int v=(int16_t)f.turn[i];psx_mod_write_half(o+0x88+2*(uint32_t)i,(uint16_t)(turn>0?(v+((1<<turn)>>1))>>turn:v*(1<<-turn)));}
+    if(!joint)for(int i=0;i<3;i++)psx_mod_write_word(o+0x50+4*(uint32_t)i,(uint32_t)((int32_t)f.at[i]>>f.cut));
+    if(far_depth<8)far_cuts[far_depth]=f.cut;
+    if(!f.cut){f.cut=0;return;}
+    if(ram_byte(o+0x49)!=0xFF&&far_fx_n<48){far_fx[far_fx_n++]={o+0x49,ram_byte(o+0x49)};psx_mod_write_byte(o+0x49,0xFF);}
+    psx_mod_counter_add("rr.lod.far_full",1);
+}
+void far_header(uint32_t o){
+    FarDraw&f=far_now;if(f.object!=o||!f.cut||f.mesh||!debug_cpu_ptr)return;
+    f.mesh=ram_word(o);
+    for(uint32_t i=0;i<16;i++){uint32_t w=debug_cpu_ptr->read_word(f.mesh+4*i);if(i==3)w=(w&0x0FFFFFFFu)|(uint32_t)(f.shift-f.cut)<<28;psx_mod_write_word(far_head+4*i,w);}
+    psx_mod_write_word(o,far_head);
+}
+}
+void far_observe(uint32_t pc,CPUState*c){
+    if(!c)return;
+    // Only while the race's own code is there: the menus load theirs over it, and 0x80068468 is then the routine that
+    // draws each menu item (22 Dec: the boxes behind the rows and the button icons were gone).
+    if(ram_word(0x80068468u)!=0x27BDFF78u||ram_word(0x80068CF8u)!=0x8FBF0084u){far_now.object=0;far_depth=0;rr_depth_frame();return;}
+    if(pc==0x80068468u){far_close();far_open(c->gpr[4]);far_depth++;}
+    else if(pc==0x80068C6Cu)far_header(c->gpr[17]);   // s1: the object
+    else if(pc==0x80068CF8u){far_close();if(far_depth>0)far_depth--;}
+    else if(pc==0x80035958u){far_now.object=0;far_depth=0;if(c->gpr[4]==0)rr_depth_frame();}
+    else if(pc==0x80035E30u)while(far_fx_n)--far_fx_n,psx_mod_write_byte(far_fx[far_fx_n].at,far_fx[far_fx_n].was);
+}
+void far_reserve(){if(!far_head&&!netplay())far_head=psx_mod_memory_alloc(64,16);}
 // The object draw 0x80067AC4 (a0 object, a1 view) and its return block (rider_enhancements.cpp observer).
+void roadside_observe(uint32_t pc,CPUState*c){
+    if(pc!=0x800131DCu||!c)return;
+    const uint32_t d=c->gpr[3];if(d<200||d>100000)return;
+    if(c->gpr[9]==3){if(far_cars){const uint32_t stock=c->gpr[8]?230u:200u,ours=(uint32_t)far_cars+(c->gpr[8]?60u:30u);c->gpr[3]=d*stock/ours;if(d>=stock&&c->gpr[3]<stock)psx_mod_counter_add(c->gpr[8]?"rr.draw.far_cars":"rr.draw.far_cars_made",1);}return;}   // a new car is asked the making distance
+    if(!far_units||(c->gpr[9]!=4&&c->gpr[9]!=5))return;
+    if(c->gpr[8]){const int most=big_lists_on()?std::min(200*draw_percent()/100,400):std::min(std::max(120*draw_percent()/100,200),320);const uint32_t keep=far_tight?230u:(uint32_t)most+30u;c->gpr[3]=d*230u/keep;if(d>=230&&c->gpr[3]<230)psx_mod_counter_add("rr.draw.far_kept",1);}
+    else{c->gpr[3]=d*200u/(uint32_t)far_units;if(c->gpr[3]<200)psx_mod_counter_add("rr.draw.far_made",1);}
+}
 void draw_observe(uint32_t pc,uint32_t a0,uint32_t a1){
     if(pc!=0x80067AC4u&&pc!=0x80068438u)return;
-    if(pc==0x80068438u||ram_word(0x80067AC4)!=0x27BDFF88u||ram_word(0x80068438)!=0x8FBF0074u){leap_unhide();return;}
+    if(pc==0x80068438u||ram_word(0x80067AC4)!=0x27BDFF88u||ram_word(0x80068438)!=0x8FBF0074u){if(pc==0x80068438u&&steady_object){const uint32_t o=steady_object;steady_draw();car_placed(o,steady_view);}leap_unhide();return;}
+    steady_object=a0;steady_view=a1;
     // RR_WORLD_PROBE=1 (tests): scenery / roadside objects (types 0, 4, 5) offered for drawing past the stock cull.
     {static const bool probe=[]{const char*e=std::getenv("RR_WORLD_PROBE");return e&&e[0]=='1';}();
      if(probe&&a1==0&&ram_ptr(a0)){const int t=object_type(a0);if(t==0||t==4||t==5){const int32_t d=(int32_t)ram_word(a0+0x2C);
          if(d>7680&&d<=15360)psx_mod_counter_add("rr.world.scenery_7680_15360",1);else if(d<=7680)psx_mod_counter_add("rr.world.scenery_near",1);}}}
     leap_draw(a0,a1);
 }
+// The lean the bike and its rider are drawn with (0x8007B484, a2; bike in s2). The game runs every other
+// rider's through a smoother (0x8007B3E0: +0x288 = half of itself and half of the lean less the road's tilt
+// +0x29C) and skips it for the players' own seats, whose lean (+0x28C) trembles from frame to frame: at about
+// 20 frames a second it passed, at 60 the rider buzzes (owner, 19 Dec). The same smoother for them, with the
+// game's own three rates. The lean the bike steers with (+0x28C) is untouched. Offline only, as steady_draw.
+uint32_t steady_lean(uint32_t actor,uint32_t lean){
+    static const bool off=[]{const char*e=std::getenv("RR_NO_STEADY");return e&&e[0]=='1';}();
+    if(off||rrpc::netplay()||!ram_ptr(actor)||ram_word(0x8005B220))return lean;   // the demo rides already went through it
+    const uint32_t cfg=ram_word(0x8005B2F8);if(!ram_ptr(cfg))return lean;
+    uint16_t seat;int16_t slow;const uint8_t*r=memory_get_ram_ptr();std::memcpy(&seat,r+((actor+0xAC)&0x1fffff),2);std::memcpy(&slow,r+((actor+0x3B0)&0x1fffff),2);
+    if(seat>=ram_word(cfg+0x30))return lean;
+    const int64_t keep=options.motion==2?8:options.motion==1?4:2;   // half a frame at the original rate is a quarter at 60, an eighth at 120
+    const int64_t tilt=(int32_t)ram_word(actor+0x29C),was=(int32_t)ram_word(actor+0x288),now=(int32_t)lean-tilt;
+    const int64_t next=(ram_word(actor+0x238)&0x7FF)?(was+3*now)/4:(!ram_word(actor+0x294)&&slow)?(3*was+now)/4:((keep-1)*was+now)/keep;
+    psx_mod_write_word(actor+0x288,(uint32_t)(int32_t)next);psx_mod_counter_add("rr.draw.steady_lean",1);return (uint32_t)(int32_t)(next+tilt);
+}
+// The end of the same routine (0x8007B818): the three directions of the players' bikes (+0x1B0, what bike and
+// rider are drawn with) are meant to be 4096 long, but the game lets them creep up by 0.7% and snaps them back
+// every few frames, so bike and rider swell and shrink by a few pixels. Brought to their length each frame.
+void steady_size(){
+    static const bool off=[]{const char*e=std::getenv("RR_NO_STEADY");return e&&e[0]=='1';}();
+    const uint32_t cfg=ram_word(0x8005B2F8),actors=ram_word(kActors);if(off||rrpc::netplay()||!ram_ptr(cfg)||!ram_ptr(actors)||ram_word(0x8005B220))return;
+    const uint32_t players=ram_word(cfg+0x30);if(players<1||players>2)return;
+    for(uint32_t i=0;i<players;i++){
+        uint8_t*at=memory_get_ram_ptr()+((actors+kActorStride*i+0x1B0)&0x1fffff);int16_t m[9];std::memcpy(m,at,sizeof m);bool good=true;
+        for(int k=0;k<3&&good;k++){const double l=std::sqrt((double)m[3*k]*m[3*k]+(double)m[3*k+1]*m[3*k+1]+(double)m[3*k+2]*m[3*k+2]);
+            if(l<3900.0||l>4300.0)good=false;else for(int j=0;j<3;j++)m[3*k+j]=(int16_t)std::lround(m[3*k+j]*4096.0/l);}
+        if(good){std::memcpy(at,m,sizeof m);psx_mod_counter_add("rr.draw.steady_size",1);}
+    }
+}
 GraphicsOptions& graphics_options(){load();return options;}
+}   // namespace rrpc
+// Phones: stall_hunter.cpp's frame-rate guard. One step down (120 -> 60 -> Original), saved like
+// the Options > Display change it stands for; -1 when already at Original.
+// The resolution one step down, not under 720p (the next is the original 240 lines); kept in the settings. -1 = already there.
+extern "C" int rr_phone_resolution_step_down(void){
+    using namespace rrpc;load();int next=-1;
+    for(int r=0;r<5;r++)if(rr_render_lines(r)<rr_render_lines(options.resolution)&&rr_render_lines(r)>=720&&(next<0||rr_render_lines(r)>rr_render_lines(next)))next=r;
+    if(next<0||!apply_render(next,options.aa))return -1;
+    write_int(L"display",L"resolution",next,settings);options.resolution=next;return next;
+}
+// Precise vertices off (about a sixth of the game thread), before the frame rate is touched. 1 when it was on.
+extern "C" int rr_phone_correction_off(void){
+    using namespace rrpc;load();if(options.texture_correction<=0||netplay())return 0;
+    write_int(L"display",L"texture_correction",0,settings);options.texture_correction=0;apply_correction(0);return 1;
+}
+extern "C" int rr_phone_rate_step_down(void){
+    using namespace rrpc;load();if(options.motion<=0||netplay())return -1;   // online the frame rate is the session's
+    const int next=options.motion-1;if(!apply_motion(next))return -1;
+    write_int(L"display",L"native_60fps",next,settings);options.motion=next;return next;
+}
+namespace rrpc {
 bool change_graphics(int item,int dir){
     load();auto cycle=[dir](int v,int n){return (v+(dir<0?n-1:1))%n;};
     // Online these are the session's (texture correction, aspect, frame rate, draw distance).
@@ -722,7 +1003,11 @@ extern "C" int __wrap_gl_renderer_init_context(SDL_Window*w){
     // before the start reserves what it draws, up to 3840 lines (the renderer
     // still clamps to the GPU's size and memory limits). Supersampling picked
     // later in game is limited to the surface reserved here.
-    if(rrpc::rider_options().menu){auto&o=rrpc::graphics_options();int s=rr_render_scale(o.resolution,o.aa);if(s<9)s=9;
+    if(rrpc::rider_options().menu){auto&o=rrpc::graphics_options();int s=rr_render_scale(o.resolution,o.aa);
+#ifndef __ANDROID__
+        if(s<9)s=9;
+#endif   // phones: only the chosen resolution (a 4K reserve is ~160 MB of a phone GPU's memory)
+        
         if(const char*e=std::getenv("RR_ALLOC_SCALE")){int v=std::atoi(e);if(v>=1&&v<=rr_ss_max_scale)s=v;}
         gr_set_scale(s);gl_renderer_set_dynamic_resolution(1);}
     return __real_gl_renderer_init_context(w);
@@ -780,32 +1065,106 @@ extern "C" SDL_Window*SDLCALL __wrap_SDL_CreateWindow(const char*title,int width
 // with the music streamer on 30-31 (+0xA50 / +0xA54), two players 0-15 and 16-31 (+0xA48 / +0xA4C).
 // The pool (32 slots, 512 KB) is taken once, at boot, from the game's heap (RASHCDI 0x8005D368, malloc
 // 0x8001447C); a race has about 11 KB of that heap free.
-// [display] road_ahead=1 (or RR_ROAD_AHEAD=1), offline: the runtime's 8 MB main RAM is switched on at
+// On by default since 21 Dec (owner: "fix the memory limit. I dont want to be emulating that anymore");
+// [display] road_ahead=0 (or RR_ROAD_AHEAD=0) is the PS1's memory. Offline: the runtime's 8 MB main RAM is switched on at
 // boot (as the PS1 dev kits had; retail is 2 MB mirrored), the pool's allocation is served at
 // 0x80200000 above the retail 2 MB (64 slots, 1 MB: the game's own heap keeps the 512 KB it no longer
 // gives the pool), and at each race's start the game's 32-slot ranges become 64: one player 0-61 with
 // the music on 62-63, two players 0-31 and 32-63. The new slots' records are made as the game's own
 // builder (RASHCDI 0x8005D38C) makes them. Online never (both PCs must match).
 namespace {
+constexpr uint32_t kList=0x80300000u,kListEnd=kList+0xA000u;   // the roadside lists, below
+constexpr uint32_t kRingStock=2000,kRingBig=7000;   // __wrap_func_8001447C
 constexpr uint32_t kPoolMgrPtr=0x8005ACBC,kBigPool=0x80200000u,kPoolCallRet=0x8005D370u;constexpr int kBigSlots=64;
 int road_ahead_setting(){
     static const int on=[]{const char*e=std::getenv("RR_ROAD_AHEAD");if(e)return e[0]=='1'?1:0;
         wchar_t path[32768],ini[32768];DWORD n=GetModuleFileNameW(nullptr,path,32768);if(!n||n>=32768)return 0;
         auto*slash=std::wcsrchr(path,L'\\');if(!slash)return 0;std::wcscpy(slash+1,L"..\\launcher.ini");GetFullPathNameW(path,32768,ini,nullptr);
-        return GetPrivateProfileIntW(L"display",L"road_ahead",0,ini)==1?1:0;}();
+        return GetPrivateProfileIntW(L"display",L"road_ahead",1,ini)==1?1:0;}();
     return on;
 }
 uint32_t mem_word(uint32_t a){uint32_t v=0;const uint32_t o=a&0x7fffff;if(psx_ram_8mb_active()||o<0x200000)std::memcpy(&v,memory_get_ram_ptr()+o,4);return v;}
+bool big_lists_on(){return psx_ram_8mb_active()&&mem_word(0x800CD6D4)==kList;}
+}
+// ---- Two players drawn as one player is (owner, 18 Dec: split screen "one for one" with solo) ----
+// The PS1 game drew less with two players, to hold its frame rate. Four places, all in the drawing code:
+//  - scenery detail (exe 0x80035680): the far detail layers stop at 4800 instead of 9600 (s4);
+//  - riders and bikes 129-767 from the camera (race code 0x80067DEC): the solo branch turns on the real
+//    shadow (flag 0x80, the mesh's list at +0x2C) for the object and what is attached to it (the rider on the
+//    bike), and counts them in +9 bits 4-5; the two-player branch (0x80067EA0) only flags the object: a flat blob;
+//  - the shadow itself (exe 0x80025E88): the real one for one player, a flat blob for two (fast_timing.py
+//    match_solo makes that test ask rr_two_player_match);
+//  - model levels: the camera is further back (lod_percent above).
+// Online is the same two-player race: every build does this, with no setting, so all PCs stay in step.
+// RR_TWO_PLAYER_STOCK=1 (tests, offline) keeps the PS1's two-player drawing.
+namespace rrpc {
+bool two_player_match(){
+    static const bool stock=[]{const char*e=std::getenv("RR_TWO_PLAYER_STOCK");return e&&e[0]=='1';}();
+    if(stock&&!psx_netplay_active())return false;
+    const uint32_t cfg=mem_word(0x8005B2F8);return cfg>=0x80010000u&&cfg<0x801FFFC0u&&mem_word(cfg+0x30)==2;
+}
+extern "C" int rr_two_player_match(void){return two_player_match()?1:0;}
+// World detail tried and left alone (20 Dec): the road sections' detailed layer (flags at +52 of 0x800D87EC, 4 bits a
+// piece) is drawn within 9,600 of the 12,400 the road has. Raising the limits in exe 0x80035680 hung far cars in the
+// air (the game reads the flags too); setting them for the drawing only took the walls off far houses. No gain seen.
+void match_solo_observe(uint32_t pc,CPUState*c){
+    static uint32_t pending=0;
+    if(pc==0x80068468u||pc==0x80068C6Cu||pc==0x80068CF8u||pc==0x80035958u||pc==0x80035E30u)far_observe(pc,c);
+    if(pc!=0x800356D4u&&pc!=0x80035958u&&pc!=0x80035E30u&&pc!=0x80067EA0u&&pc!=0x80067EC0u)return;
+    if(!c)return;
+    if(pc==0x80035958u){if(c->gpr[4]<2)cars_full(c->gpr[4]);return;}   // a0: the view
+    if(pc==0x80035E30u){cars_restore(c->gpr[20]);return;}   // s4: the view just drawn
+    if(pc==0x800356D4u){if(c->gpr[20]==4800&&two_player_match())c->gpr[20]=9600;
+        return;}
+    const uint32_t obj=c->gpr[19];
+    if(pc==0x80067EA0u){pending=c->gpr[23]!=3&&two_player_match()?obj:0;return;}   // type 3: the same branch in solo
+    if(!pending)return;
+    const bool ours=pending==obj;pending=0;if(!ours)return;
+    const auto ok=[](uint32_t p){return !(p&3)&&((p>=0x80010000u&&p<0x80200000u)||(p>=0x9F000000u&&p<0x9F100000u));};   // 0x9F: the 3D riders' models
+    const auto has=[&](uint32_t o){const uint32_t mesh=mem_word(o);return ok(mesh)&&(mesh>=0x9F000000u?c->read_word(mesh+0x2C):mem_word(mesh+0x2C))!=0;};
+    uint32_t flags=mem_word(obj+0x24)&~0x80u,n=0;
+    if(has(obj)){flags|=0x80u;n=1;}
+    psx_mod_write_word(obj+0x24,flags);
+    for(uint32_t i=0;i<2;i++){const uint32_t part=mem_word(obj+0x38+8*i);
+        if(ok(part)&&mem_word(part+0x64)&&has(part)){psx_mod_write_word(part+0x24,mem_word(part+0x24)|0x80u);n++;}}
+    psx_mod_write_byte(obj+9,(uint8_t)(((mem_word(obj+8)>>8)&0xCFu)|(n<<4)));
+}
 }
 extern "C" void __real_psx_ram_apply_size_request(void);
+extern "C" void rr3d_reserve_memory(void);extern "C" void own_bike_reserve(void);
 extern "C" void __wrap_psx_ram_apply_size_request(void){
+    rrpc::far_reserve();own_bike_reserve();   // Big Game: your own bike in another rank's race (rider_enhancements.cpp)
+    rr3d_reserve_memory();   // Road Rash 3D riders (rr3d_race.h; online only when every PC has them)
     if(road_ahead_setting()&&!psx_netplay_active()){psx_mod_set_main_ram_8mb(1);std::printf("rr-world: 8 MB main RAM (more road loaded ahead)\n");std::fflush(stdout);}
     __real_psx_ram_apply_size_request();
 }
 // The game's malloc: the pool's one allocation (from RASHCDI 0x8005D368) is served above 2 MB.
 extern "C" void __real_func_8001447C(CPUState*);
+// The buffer a frame's polygons are written into: one from start-up to exit, 60 x 2,000 bytes (0x8001C0EC). When it is
+// full the game waits for the GPU, and with every rider's full model that halved its own frame rate (56 to 35 a second),
+// so a race gets one of 7,000. Only a race: the menus need the heap (22 Dec: with the big one there all the time their
+// boxes and button pictures no longer fitted). Taken when the race makes its road pool, handed back when that is let go;
+// the stock one stays allocated. Set up as 0x8001C0F4 does: base, next free, the GPU's place, the last polygon's place.
+constexpr uint32_t kArenaPtr=0x8005B470u;
+static uint32_t ring_big=0,ring_stock=0;
+// The end of the ring in use (its last place at 0x8001C0F4 is one polygon, 60 bytes, before it).
+extern "C" uint32_t rr_ring_top(void){
+    const uint32_t arena=mem_word(kArenaPtr);if((arena&0xFFE00000u)!=0x80000000u)return 0;
+    const uint32_t base=mem_word(arena+0xF0);return base?base+60u*(base==ring_big?kRingBig:kRingStock):0;
+}
+static void ring_use(uint32_t base,uint32_t count){
+    const uint32_t arena=mem_word(kArenaPtr),at=base&0xFFFFFFu,last=(base+count*60u-60u)&0xFFFFFFu;
+    psx_mod_write_word(arena+0xF0,base);psx_mod_write_word(arena+0x10C,at);
+    psx_mod_write_word(0x800D75B0u,at);psx_mod_write_word(0x800D75B4u,at);
+    psx_mod_write_word(0x8005B4DCu,last);psx_mod_write_word(0x8005B4D0u,last);
+}
 extern "C" void __wrap_func_8001447C(CPUState*c){
     if((!c->pc||c->pc==0x8001447Cu)&&c->gpr[31]==kPoolCallRet&&psx_ram_8mb_active()&&c->gpr[4]<=(uint32_t)kBigSlots<<14){
+        // The race's polygon buffer comes from the heap room the pool gave up.
+        if(!ring_big&&!psx_netplay_active()){const uint32_t ret=c->gpr[31];c->gpr[4]=kRingBig*60u;__real_func_8001447C(c);
+            if(c->pc==ret&&c->gpr[2]){ring_big=c->gpr[2];ring_stock=mem_word(mem_word(kArenaPtr)+0xF0);ring_use(ring_big,kRingBig);psx_mod_counter_add("rr.draw.ring_big",1);}
+            else psx_mod_counter_add("rr.draw.ring_stock",1);
+            c->gpr[31]=ret;}
         c->gpr[2]=kBigPool;c->pc=c->gpr[31];psx_mod_counter_add("rr.world.pool_high",1);
         std::printf("rr-world: stream pool at 0x%08X (%u slots of 16 KB)\n",kBigPool,(unsigned)kBigSlots);std::fflush(stdout);return;}
     __real_func_8001447C(c);
@@ -813,10 +1172,50 @@ extern "C" void __wrap_func_8001447C(CPUState*c){
 // The game's free: our pool is never handed to its heap.
 extern "C" void __real_func_800144B8(CPUState*);
 extern "C" void __wrap_func_800144B8(CPUState*c){
-    if((!c->pc||c->pc==0x800144B8u)&&c->gpr[4]>=kBigPool&&c->gpr[4]<kBigPool+((uint32_t)kBigSlots<<14)){c->pc=c->gpr[31];return;}
+    if((!c->pc||c->pc==0x800144B8u)&&c->gpr[4]>=kBigPool&&c->gpr[4]<kBigPool+((uint32_t)kBigSlots<<14)){
+        if(ring_big){const uint32_t big=ring_big,ret=c->gpr[31];ring_big=0;ring_use(ring_stock,kRingStock);c->gpr[4]=big;__real_func_800144B8(c);c->gpr[31]=ret;psx_mod_counter_add("rr.draw.ring_back",1);}
+        c->pc=c->gpr[31];return;}
+    if((!c->pc||c->pc==0x800144B8u)&&(c->gpr[4]&0xFFF00000u)==0x9F000000u){c->pc=c->gpr[31];return;}   // mod memory (rr3d_race.h): never the game's heap
     __real_func_800144B8(c);
 }
+// ---- Roadside lists out of the PS1's memory (21 Dec) ----
+// The game keeps big roadside pieces (kinds 4 and 5) back to back in one 8,344 byte block with 18 handles, and small
+// ones (kind 6) in 24 places on its heap. Its numbers (kind << 5 | place) have room for 32 of each, and the last two
+// (0x1E, 0x1F) mean other things in places, so 30 are used. The lists are used
+// through their descriptors (+0 in use, +4 first free, +8 top one, base at +12 / +28) and the walk table at 0x800CE4D0
+// {base, stride, count, top}, so an empty list can be moved: into the 8 MB map, above the road pool. It is done when the
+// game asks for a place (0x8008CDF4 a0 = kind; 0x800A2630 / 0x800A2448 make a kind 4 / 5), before the first piece.
+// The room word 0x800D1814 becomes "is there a place"; each piece gets its own handle (+4), at the end of the making
+// (0x800A27B4 / 0x800A25B8, a1), and the 18-handle table's first-free word stays 0. The handles start a multiple of 24
+// from the old table: the game divides by 24 when one is let go, and never stores what comes out (it is above 0).
+namespace {
+constexpr uint32_t kList5=kList+0x6000u,kHandles=kList+0x10000u+((0x800D1664u-(kList+0x10000u))%24u);
+constexpr uint32_t kSize4=0x254,kSize5=0x1C4,kTop5=kList5+31u*kSize5;
+bool list_empty(uint32_t desc){return !mem_word(desc)&&!mem_word(desc+4)&&(int32_t)mem_word(desc+8)<0;}
+void list_clear(uint32_t at,uint32_t n){for(uint32_t i=0;i<n;i+=4)psx_mod_write_word(at+i,0);}
+void lists_move(){
+    if(mem_word(0x800CD6D4)==0x800D1818u&&mem_word(0x800CE5A4)==0x800D36ECu&&mem_word(0x800CE510)==0x800D1818u&&mem_word(0x800CE520)==0x800D36ECu&&list_empty(0x800CD6C8)&&list_empty(0x800CE598)){
+        list_clear(kList,32*kSize4);list_clear(kList5,32*kSize5);list_clear(kHandles,64*24);
+        psx_mod_write_word(0x800CD6D4,kList);psx_mod_write_word(0x800CE510,kList);psx_mod_write_word(0x800CE5A4,kTop5);psx_mod_write_word(0x800CE520,kTop5);
+        psx_mod_counter_add("rr.world.lists_big",1);}
+    // The small ones (kind 6) stay in their 24 places: the game also chains them by place through a second table
+    // (0x800D5CF8, 24 entries on its heap), and a 25th place wrote past it: a race hung in 0x8008DE6C (21 Dec).
+}
+}
 namespace rrpc {
+void lists_observe(uint32_t pc,CPUState*c){
+    if(pc!=0x8008CDF4u&&pc!=0x800A2630u&&pc!=0x800A2448u&&pc!=0x800A27B4u&&pc!=0x800A25B8u)return;
+    if(!c||!psx_ram_8mb_active())return;
+    static const bool off=[]{const char*e=std::getenv("RR_LISTS_STOCK");return e&&e[0]=='1';}();
+    if(pc==0x800A27B4u||pc==0x800A25B8u){const uint32_t o=c->gpr[5];
+        if(!big_lists_on()||o<kList||o>=kListEnd)return;
+        const uint32_t place=mem_word(o+0xAC)&0x1Fu;psx_mod_write_word(o+4,kHandles+24u*(place+(pc==0x800A25B8u?32u:0u)));return;}
+    const uint32_t kind=pc==0x8008CDF4u?c->gpr[4]:pc==0x800A2630u?4u:5u;if(kind<4||kind>5)return;
+    if(!off)lists_move();
+    if(!big_lists_on())return;
+    psx_mod_write_word(0x800D1660,0);
+    psx_mod_write_word(0x800D1814,(int32_t)mem_word((kind==4?0x800CD6C8u:0x800CE598u)+8)<29?0x4000u:0u);
+}
 // Every VBlank: a race's fresh 32-slot ranges become 64 (only with the pool at kBigPool).
 void big_world_tick(){
     if(!psx_ram_8mb_active())return;

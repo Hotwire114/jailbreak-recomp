@@ -133,17 +133,28 @@ int own_slot(unsigned seat){
 // (start address 16) instead of SPU RAM; the game's ADSR and pitch stay (every
 // taunt clip carries the same attributes). Banks 24-31, one per clip, kept.
 constexpr uint32_t FIRST_BANK=24,BANKS=8;
-struct Private{const unsigned char*clip;uint32_t bank;};Private privates[BANKS];unsigned private_count;
-uint32_t private_bank(const Clip&c){
- for(unsigned i=0;i<private_count;i++)if(privates[i].clip==c.data)return privates[i].bank;
- if(private_count==BANKS)return 0;
- std::vector<unsigned char>data(16+((c.bytes+15)&~15u));std::memcpy(data.data()+16,c.data,c.bytes);
- uint32_t bank=FIRST_BANK+private_count;if(!spu_register_sample_bank(bank,data.data(),(uint32_t)data.size()))return 0;
- privates[private_count++]={c.data,bank};return bank;}
+// A bank can not be changed once it is there, so each voice gets one with all its lines (512 KB at most: what is over stays out).
+struct Private{unsigned key;std::vector<uint32_t>at;};Private privates[BANKS];unsigned private_count;
+const Private*private_lines(unsigned kind,unsigned variant,uint32_t&bank){
+ const unsigned key=kind<<8|variant;
+ for(unsigned i=0;i<private_count;i++)if(privates[i].key==key){bank=FIRST_BANK+i;return &privates[i];}
+ if(private_count==BANKS)return nullptr;
+ std::vector<unsigned char>data(16);Private made{key,{}};
+ for(const Clip&c:pool(kind,variant)){const uint32_t at=(uint32_t)data.size();if(at+((c.bytes+15)&~15u)>0x80000u)break;
+  data.resize(at+((c.bytes+15)&~15u));std::memcpy(data.data()+at,c.data,c.bytes);made.at.push_back(at);}
+ bank=FIRST_BANK+private_count;if(made.at.empty()||!spu_register_sample_bank(bank,data.data(),(uint32_t)data.size()))return nullptr;
+ privates[private_count]=std::move(made);return &privates[private_count++];}
 bool substitute(unsigned channel,const Binding&b,Clip&used){
- Clip a,c;if(!pick(b.voice,b.seat,1,a,c))return false;static unsigned turn[2];used=(turn[b.seat&1]++&1)?c:a;
- uint32_t bank=private_bank(used);if(!bank)return false;
- __real_spu_write(0x1f801c06+channel*16,16>>3);   // start address (8-byte units) inside the bank
+ // Every line the voice has, in turn (owner, 22 Dec: Cp Helmut's never changed in a race: the slot keeps two until the
+ // game happens to stream another). A step with no common factor reaches them all and keeps neighbours apart.
+ unsigned kind,variant;if(!rr_voice_role((int)b.voice,(int)b.seat,&kind,&variant))return false;
+ uint32_t bank=0;const Private*lines=private_lines(kind,variant,bank);if(!lines)return false;
+ const auto&p=pool(kind,variant);const unsigned n=(unsigned)lines->at.size();
+ static unsigned turn[2],voice[2];unsigned&t=turn[b.seat&1];
+ if(voice[b.seat&1]!=b.voice){voice[b.seat&1]=b.voice;t=rrpc::netplay()?0:(unsigned)(SDL_GetTicks()%n);}
+ unsigned step=n>4?n/2-1:1;const auto common=[](unsigned x,unsigned y){while(y){const unsigned z=x%y;x=y;y=z;}return x;};while(common(step,n)!=1)step--;
+ const unsigned at=t%n;used=p[at];t=(at+step)%n;psx_mod_counter_add("rr.voice.turn_lines",1);
+ __real_spu_write(0x1f801c06+channel*16,lines->at[at]>>3);   // start address (8-byte units) inside the bank
  return spu_bind_next_voice_bank(channel,bank)!=0;}
 // The request -> allocation -> KEYON windows below: the wall clock offline, the
 // game's VBlank counter online, so both PCs bind the same lines (netplay_session.h).
@@ -180,14 +191,15 @@ void voice_observe(uint32_t pc){
   bool pain=word(sp+0x84)!=0||kind==3||kind==0xB;
   int moved=-1;bool own=false;unsigned voice=player&&!five_o()&&!pain&&!(jail_mode()&&rrpc::jail_stock_seat(seat))?rider_options().voice[seat]:0;
   if(voice){
-   int slot=own_slot(seat);
+   int slot=own_slot(seat);   // only heard if the line of our own (substitute()) can not be played
    if(slot>=0&&kind!=(seat<<4|6)){
     // The player's line from a shared slot: play it from the player's own rebuilt
     // slot instead (alternating its two lines when it has two).
     static unsigned turn[2];uint32_t s=SLOTS+slot*32;unsigned v=word(s+12+4*(turn[seat]&1))==(seat<<4|6)?turn[seat]&1:0;turn[seat]++;
     psx_mod_write_word(sp+68,word(s));psx_mod_write_word(sp+72,word(s+20+4*v));moved=slot;
     psx_mod_counter_add(seat?"rr.voice.p2_moved_lines":"rr.voice.p1_moved_lines",1);
-   }else if(slot<0){init();own=true;psx_mod_counter_add(seat?"rr.voice.p2_bank_lines":"rr.voice.p1_bank_lines",1);}   // substitute() at its KEYON
+   }
+   init();own=true;{psx_mod_counter_add(seat?"rr.voice.p2_bank_lines":"rr.voice.p1_bank_lines",1);}   // substitute() at its KEYON
   }
   if(player)speaking={true,seat,voice,clock_ms(),word(sp+68),own};
   if(FILE*f=vlog()){std::fprintf(f,"t=%llu actor=%d seat=%d kind=%02x hit=%u slot=%u variant=%u bank=%08x sample=%08x moved_to=%d%s\n",(unsigned long long)SDL_GetTicks(),rider>=base?(int)((rider-base)/0x448):-1,player?(int)seat+1:0,kind,word(sp+0x84)!=0,c->gpr[20],c->gpr[22],word(sp+68),word(sp+72),moved,own?" own_bank":"");std::fflush(f);}
@@ -218,9 +230,8 @@ void voice_observe(uint32_t pc){
 }
 }
 extern "C" void __wrap_spu_write(uint32_t addr,uint32_t value){
+ if((addr==0x1f801d80||addr==0x1f801d82)&&rrpc::showroom_volume(addr,value))return;   // kept for when the cover goes
  if(addr!=0x1f801d88&&addr!=0x1f801d8a){__real_spu_write(addr,rrpc::mod_sound_register(addr,value));return;}   // sound packs: mod_assets.cpp
- // The Rider look showroom presses through menus behind its cover: no sound starts then (showroom.cpp).
- if(rrpc::showroom_mute()){psx_mod_counter_add("rr.showroom.muted_keyons",1);return;}
  unsigned first=addr==0x1f801d88?0:16,limit=first?8:16;
  // Before the KEYON: a player's line with no rebuilt slot reads the chosen clip.
  Clip used[24];bool swapped_in[24]{};

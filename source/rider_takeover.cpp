@@ -324,4 +324,4 @@ extern "C" void __wrap_func_80039F68(CPUState*c){
 extern "C" void __wrap_func_80050678(CPUState*c){
     if(psx_mod_local_view_scope()&&(!c->pc||c->pc==0x80050678u)){c->gpr[2]=0;c->pc=c->gpr[31];return;}
     __real_func_80050678(c);
-}
+}

@@ -49,7 +49,24 @@ def extend(source, query_reads=False):
     source=image_uploads(source)
     source=sharp_present(source)
     source=text_sdf(source)
-    return record_trim(shadow_smoothing(post_effects(prompt_glyphs(exact_hud(source)))))
+    source=rider_depth(source)
+    return record_trim(hd_sky(shadow_smoothing(post_effects(prompt_glyphs(exact_hud(source))))))
+
+# The depth buffer as the players' riders and bikes use it (gpu_geometry.py RIDER_DEPTH; only they reach it): tested
+# and written in the one colour pass, so the triangles of a batch are sorted against each other too (the framework's
+# two passes keep a batch in painter's order), at every distance, and cleared with the drawing area only.
+def rider_depth(source):
+    def sub(old, new):
+        nonlocal source
+        if source.count(old) != 1: raise ValueError('Depth buffer interface changed')
+        source = source.replace(old, new)
+    sub('        glDepthMask(GL_FALSE);\n        glDepthFunc(GL_LEQUAL);\n        p_glUniform1f(tex ? s_tex_uZbias : s_geo_uZbias, pgxp_depth_tol());\n',
+        '        glDepthMask(GL_TRUE);\n        glDepthFunc(GL_LEQUAL);\n')
+    sub('    if (mode == 0) return;\n    if (mode == 1) {\n        p_glUniform1f(tex ? s_tex_uZbias : s_geo_uZbias, 0.0f);\n',
+        '    if (mode == 0) return;\n    if (0) {\n        p_glUniform1f(tex ? s_tex_uZbias : s_geo_uZbias, 0.0f);\n')
+    sub('static float   s_pgxp_depth_threshold = 4096.0f;', 'static float   s_pgxp_depth_threshold = 0.0f;')
+    sub('(float)atof(e) : 1024.0f;\n    }\n    const float zmin', '(float)atof(e) : 1.0f;\n    }\n    const float zmin')
+    return source
 
 # Fewer render-thread records per triangle (PROGRESS-0.15-speed.md). The emulation thread
 # records every GPU call for the render thread; in a 16-rider race that recording was ~9% of
@@ -1330,6 +1347,53 @@ RR_PROMPTS_BRANCH = r'''
     else { if (gc.a < 0.004) discard; rr_cov = gc.a; }
     rgb = gc.rgb / gc.a;
 '''
+# New skies (owner, 23 Dec; native_ui.cpp rr_sky_hd_draw). The cloud strips of the race sky sample a
+# picture of ours through the renderer's own HD-texture slot: no texture-pack session, no tracking.
+# Shader mode 5: the strips' texel windows are 0..63 of 64 (and rows 192..254 of 63), so a strip
+# never shows its last texel; the picture is mapped across the whole strip instead, which leaves no
+# step at the seams. Smoothed over four texels, wrapping sideways. Mode 6: the picture's colours
+# carry the game's semi-transparency flag (the strips are semi-transparent prims, so the sky's
+# colour comes through the clouds). On the dual-source blend path (semi-transparent prims, no mask
+# check) the picture's alpha is real cover: the game's own blend for the texel, faded in by alpha,
+# so the clouds' edges dissolve into the sky. Elsewhere it is a cut-out at half alpha, as the
+# game's texels are.
+def hd_sky(source):
+    def sub(old,new,what):
+        nonlocal source
+        if source.count(old)!=1:raise ValueError(what+' changed')
+        source=source.replace(old,new)
+    anchor='static GLuint hd_gl_texture(const GpuHdTextureImage* image) {\n'
+    sub(anchor,'int rr_sky_hd_draw(uint16_t texpage, uint16_t clut_x, uint16_t clut_y, const int *lim, GpuHdTextureImage *image);\n'+anchor,'HD texture upload (sky)')
+    sub('    if (s_hd_native_authority && !s_selected_bank_tex) {\n        uint32_t window = ',
+        '    if (rr_sky_hd_draw(texpage, clut_x, clut_y, lim, &hd)) {\n'
+        '        hd_tex = hd_gl_texture(&hd);\n'
+        '        if (!hd_tex) hd.alpha_mode = 0;\n'
+        '    } else if (s_hd_native_authority && !s_selected_bank_tex) {\n        uint32_t window = ','HD texture draw (sky)')
+    sub('    "  return texelFetch(u_hd_texture,at,0);\\n"\n    "}\\n"\n',
+        '    "  return texelFetch(u_hd_texture,at,0);\\n"\n    "}\\n"\n'
+        '    "float rr_sky_a;\\n"\n'
+        '    "vec4 rr_sky_texel(vec2 uv){\\n"\n'
+        '    "  float u0=min(floor(uv.x/64.0),3.0)*64.0;\\n"\n'
+        '    "  vec2 s=vec2(u0+(uv.x-u0)*(u0>=192.0 ? 60.0/59.0 : 64.0/63.0),(uv.y-192.0)*63.0/62.0);\\n"\n'
+        '    "  ivec2 size=textureSize(u_hd_texture,0);\\n"\n'
+        '    "  vec2 q=s/vec2(252.0,63.0)*vec2(size)-0.5; vec2 f=fract(q); ivec2 a=ivec2(floor(q));\\n"\n'
+        '    "  int x0=(a.x+size.x)%size.x, x1=(x0+1)%size.x;\\n"\n'
+        '    "  int y0=clamp(a.y,0,size.y-1), y1=clamp(a.y+1,0,size.y-1);\\n"\n'
+        '    "  vec4 c00=texelFetch(u_hd_texture,ivec2(x0,y0),0), c10=texelFetch(u_hd_texture,ivec2(x1,y0),0);\\n"\n'
+        '    "  vec4 c01=texelFetch(u_hd_texture,ivec2(x0,y1),0), c11=texelFetch(u_hd_texture,ivec2(x1,y1),0);\\n"\n'
+        '    "  return mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);\\n"\n'
+        '    "}\\n"\n','HD texel fetch (sky)')
+    sub('    "    if(v_hd_mode==1){\\n"\n',
+        '    "    if(v_hd_mode>=5){\\n"\n'
+        '    "      hd=rr_sky_texel(uv); rgb=hd.rgb; rr_sky_a=hd.a; stp=v_hd_mode==6 ? 1 : 0;\\n"\n'
+        '    "      if(hd.a<((u_semimode==4 && v_semi!=0) ? 0.004 : 0.5)) discard;\\n"\n'
+        '    "    } else if(v_hd_mode==1){\\n"\n','HD alpha modes (sky)')
+    sub('    "  frag = vec4(rgb, (stp == 1 || u_maskset == 1) ? 1.0 : 0.0);\\n"\n    "  blend_factor = vec4(0.0, 0.0, 0.0, dst_factor);\\n"\n',
+        '    "  if (v_hd_mode >= 5 && u_semimode == 4 && v_semi != 0) { rgb *= rr_sky_a; dst_factor = 1.0 - rr_sky_a + rr_sky_a * dst_factor; }\\n"\n'
+        '    "  frag = vec4(rgb, (stp == 1 || u_maskset == 1) ? 1.0 : 0.0);\\n"\n    "  blend_factor = vec4(0.0, 0.0, 0.0, dst_factor);\\n"\n','Textured output (sky)')
+    return source
+
+
 def prompt_glyphs(source):
     def sub(old,new,what):
         nonlocal source

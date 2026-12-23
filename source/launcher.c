@@ -150,9 +150,18 @@ static void mod_reload(void){
 #define RR_PAD_ACTIONS 16
 #define RR_KEY_ACTIONS 18
 static const wchar_t *control_names[]={L"Accelerate",L"Brake",L"Steer left",L"Steer right",L"Primary attack",L"Alternate attack",L"Kick",L"Pause",L"Change camera",
-    L"Up (menus)",L"Down (nitro, menus)",L"Look back",L"Cycle weapon",L"Taunt",L"L3",L"R3",L"PC menu",L"Import music (Jukebox)"};
+    L"Menu up",L"Nitro / menu down",L"Look back",L"Cycle weapon",L"Taunt",L"L3",L"R3",L"PC menu",L"Import music (Jukebox)"};
 static const char *control_buttons[]={"cross","square","left","right","r1","l1","r2","start","select","up","down","circle","triangle","l2","l3","r3"};
 static wchar_t controls[RR_KEY_ACTIONS][40]={L"X",L"Z",L"Left",L"Right",L"W",L"Q",L"R",L"Return",L"Right Shift",L"Up",L"Down",L"S",L"A",L"E",L"T",L"Y",L"F6",L"F7"};
+/* Key layouts (GitHub issue, 15 Dec: one recommended scheme on the arrow keys, one on WASD, each
+   playing races and menus without a clash). Arrow keys = the defaults above. In menus the arrows,
+   Enter and Esc always work too (controls_screen.cpp menu keys). */
+static const wchar_t *key_layouts[2][RR_KEY_ACTIONS]={
+    {L"X",L"Z",L"Left",L"Right",L"W",L"Q",L"R",L"Return",L"Right Shift",L"Up",L"Down",L"S",L"A",L"E",L"T",L"Y",L"F6",L"F7"},
+    {L"Space",L"Left Shift",L"A",L"D",L"J",L"K",L"L",L"Return",L"C",L"W",L"S",L"Q",L"E",L"R",L"1",L"2",L"F6",L"F7"}};
+static const wchar_t *key_layout_names[]={L"Arrow keys",L"WASD",L"Custom"};
+static int key_layout(void){for(int l=0;l<2;l++){int same=1;for(int i=0;i<RR_KEY_ACTIONS&&same;i++)same=!_wcsicmp(controls[i],key_layouts[l][i]);if(same)return l;}return 2;}
+static void key_layout_apply(int l){for(int i=0;i<RR_KEY_ACTIONS;i++)wcscpy(controls[i],key_layouts[l][i]);}
 static __attribute__((unused)) int key_bound(const wchar_t *name){   /* public release: config.ini */for(int i=0;i<RR_KEY_ACTIONS;i++)if(controls[i][0]&&!_wcsicmp(controls[i],name))return 1;return 0;}
 static wchar_t padcontrols[RR_PAD_ACTIONS][40]={L"a",L"x",L"dpleft",L"dpright",L"rightshoulder",L"leftshoulder",L"righttrigger",L"start",L"back",L"dpup",L"dpdown",L"b",L"y",L"lefttrigger",L"leftstick",L"rightstick"};
 static const wchar_t *resolution_names[]={L"Native",L"720p",L"1080p",L"1440p",L"4K"};
@@ -316,7 +325,12 @@ static int preset_value(int p,int k){int v=tn_live.preset[p][k];if(k!=8){const i
 static int current_preset(void){for(int p=0;p<3;p++){int same=1;for(int k=0;k<PRESET_FIELDS&&same;k++)same=*preset_field(k)==preset_value(p,k);if(same)return p;}return PRESET_CUSTOM;}
 static void save_settings(void);
 static void apply_preset(int p){if(p<0||p>2)return;for(int k=0;k<PRESET_FIELDS;k++)*preset_field(k)=preset_value(p,k);save_settings();}
-static void mark_preset_chosen(void){preset_chosen=1;WritePrivateProfileStringW(L"launcher",L"preset_chosen",L"1",ini);}
+/* A new install (this is its first-run page) starts on the game's Digital 1 controls: A / Cross accelerates, the left stick
+   still steers (owner, 20 Dec; the US game's own start is Analog 1, right stick up). The game's Controllers screen still
+   switches, and an existing install keeps what it has. */
+static void default_controls(void){const wchar_t*k[]={L"p1_pad_config",L"p2_pad_config"};
+    for(int i=0;i<2;i++)if((int)GetPrivateProfileIntW(L"controls",k[i],-1,ini)<0)WritePrivateProfileStringW(L"controls",k[i],L"0",ini);}
+static void mark_preset_chosen(void){if(!preset_chosen)default_controls();preset_chosen=1;WritePrivateProfileStringW(L"launcher",L"preset_chosen",L"1",ini);}
 /* Why a file is not the supported disc, in the player's words. */
 static void not_a_disc(const wchar_t*path){
     unsigned char m[8]={0};FILE*f=_wfopen(path,L"rb");
@@ -504,13 +518,24 @@ static void toolkit_python(wchar_t*out){wchar_t ws[32768];if(workspace[0])wcscpy
 #else
     swprintf(out,32768,L"%ls\\work\\tooling\\toolchain\\python\\bin\\python3",ws);}
 #endif
+#ifdef _WIN32
+/* What the launcher starts hidden (setup, the Android build, mods) stops when the launcher does. Before, closing
+ * the launcher left a setup running unseen, and starting it again ran two at once in one folder (22 Dec). */
+static HANDLE helper_job(void){static HANDLE job;if(!job){job=CreateJobObjectW(NULL,NULL);
+    if(job){JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;memset(&li,0,sizeof li);li.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;SetInformationJobObject(job,JobObjectExtendedLimitInformation,&li,sizeof li);}}return job;}
+#endif
 /* A hidden process with its output in store\<log> (NULL: no log). */
 static int run_logged(wchar_t*cmd,const wchar_t*logname,HANDLE*process){
     STARTUPINFOW si={0};PROCESS_INFORMATION pi={0};si.cb=sizeof si;HANDLE log=INVALID_HANDLE_VALUE;
     if(logname){wchar_t path[32768];join(path,store,logname);SECURITY_ATTRIBUTES sa={sizeof sa,NULL,TRUE};
         log=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ,&sa,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
         if(log!=INVALID_HANDLE_VALUE){si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=si.hStdError=log;}}
+#ifdef _WIN32
+    BOOL ok=CreateProcessW(NULL,cmd,NULL,NULL,log!=INVALID_HANDLE_VALUE,CREATE_NO_WINDOW|CREATE_SUSPENDED,NULL,appdir,&si,&pi);
+    if(ok){HANDLE job=helper_job();if(job)AssignProcessToJobObject(job,pi.hProcess);ResumeThread(pi.hThread);}   /* in the job before it can start anything itself */
+#else
     BOOL ok=CreateProcessW(NULL,cmd,NULL,NULL,log!=INVALID_HANDLE_VALUE,CREATE_NO_WINDOW,NULL,appdir,&si,&pi);
+#endif
     if(log!=INVALID_HANDLE_VALUE)CloseHandle(log);if(!ok)return 0;CloseHandle(pi.hThread);*process=pi.hProcess;return 1;
 }
 /* toolkit.json: a field of one archive pin ("toolchain"), as text. */
@@ -536,7 +561,26 @@ static int file_sha256(const wchar_t*path,char*hex,unsigned long long*bytes){
 }
 static int archive_ok(const wchar_t*path,const char*size,const char*sha){char hex[65];unsigned long long n;return file_sha256(path,hex,&n)&&n==_strtoui64(size,NULL,10)&&!strcmp(hex,sha);}
 /* HTTPS GET (redirects followed) into a file. */
+#ifndef _WIN32
+#include <errno.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <sys/stat.h>
+extern char**environ;
+/* Linux: run a program found on PATH and wait for it; 1 when it exits with 0. */
+static int lx_run(char*const argv[]){pid_t pid;if(posix_spawnp(&pid,argv[0],NULL,NULL,argv,environ))return 0;int st=0;
+    while(waitpid(pid,&st,0)<0)if(errno!=EINTR)return 0;return WIFEXITED(st)&&WEXITSTATUS(st)==0;}
+/* A launcher path (\\ separators) as a Linux one. */
+static void lx_path(const wchar_t*w,char*out,size_t cap){WideCharToMultiByte(CP_UTF8,0,w,-1,out,(int)cap,NULL,NULL);for(char*p=out;*p;p++)if(*p=='\\')*p='/';}
+#endif
 static int http_download(const char*url,const wchar_t*out){
+#ifndef _WIN32
+    /* Linux (no WinHTTP): curl, else wget, HTTPS only as on Windows. */
+    if(strncmp(url,"https://",8))return 0;char o[4096];lx_path(out,o,sizeof o);
+    {char*c[]={"curl","-fsSL","--proto","=https","--proto-redir","=https","--connect-timeout","20","-A","JailbreakRecomp-setup","-o",o,(char*)url,NULL};if(lx_run(c))return 1;}
+    {char*w[]={"wget","-q","--https-only","-U","JailbreakRecomp-setup","-O",o,(char*)url,NULL};if(lx_run(w))return 1;}
+    DeleteFileW(out);return 0;
+#endif
     wchar_t wurl[2048],host[256],pathq[2048];MultiByteToWideChar(CP_UTF8,0,url,-1,wurl,2048);
     URL_COMPONENTS u;memset(&u,0,sizeof u);u.dwStructSize=sizeof u;u.lpszHostName=host;u.dwHostNameLength=256;u.lpszUrlPath=pathq;u.dwUrlPathLength=2048;
     if(!WinHttpCrackUrl(wurl,0,0,&u)||u.nScheme!=INTERNET_SCHEME_HTTPS)return 0;
@@ -621,6 +665,26 @@ static void build_game(void){
     wchar_t status[32768];join(status,store,L"build-status.txt");DeleteFileW(status);
     uintptr_t t=_beginthreadex(NULL,0,setup_worker,NULL,0,NULL);if(!t){notice(L"Local build tools are unavailable. See the setup guide.");return;}
     builder=(HANDLE)t;builder_thread=1;busy=2;build_percent=-1;notice(L"PREPARING YOUR LOCAL NATIVE BUILD \u2014 THIS MAY TAKE A FEW MINUTES");
+}
+/* Game installation > Make the Android app (tools/build_android.py, PROGRESS-android.md): the
+   installed game compiled for phones. Google's NDK is downloaded once, after its licence. */
+static void make_android(void){
+    if(busy)return;
+    wchar_t python[32768],script[32768],cmd[65536],status[32768],accepted[32768],licence[32768];toolkit_python(python);join(script,appdir,L"tools\\build_android.py");
+    if(!installed||!exists(python)){notice(L"Set up the PC game first (Game installation), then make the Android app.");return;}
+    join(accepted,store,L"android-kit\\licence-accepted.txt");join(licence,appdir,L"licences\\android-sdk-license.txt");int accept=0;
+    if(!exists(accepted)){
+        int r=MessageBoxW(mainwindow,L"The Android app is built on this PC from your installed game with Google's Android NDK (about 730 MB, downloaded once). "
+            L"It takes about 20-40 minutes the first time.\n\nThe NDK comes under Google's Android Software Development Kit License Agreement. "
+            L"Do you accept it?\n\nYes: accept and start.   No: read it first.",L"Make the Android app",MB_YESNOCANCEL|MB_ICONQUESTION);
+        if(r==IDNO){ShellExecuteW(mainwindow,L"open",licence,NULL,NULL,SW_SHOWNORMAL);return;}
+        if(r!=IDYES)return;accept=1;}
+    join(status,store,L"android-status.txt");DeleteFileW(status);
+    swprintf(cmd,65536,L"\"%ls\" \"%ls\" --data-root \"%ls\"%ls",python,script,store,accept?L" --accept-licence":L"");
+    {wchar_t ws[32768];wcscpy(ws,python);wchar_t*cut=wcsstr(ws,L"\\work\\tooling\\");if(cut)*cut=0;   /* the toolkit folder holding that Python */
+     size_t n=wcslen(cmd);swprintf(cmd+n,65536-n,L" --workspace \"%ls\"",ws);}
+    if(!run_logged(cmd,L"android.log",&builder)){notice(L"The Android build could not start. See android.log.");return;}
+    builder_thread=0;busy=6;build_percent=-1;notice(L"MAKING THE ANDROID APP \u2014 KEEP THE LAUNCHER OPEN");
 }
 static void run_mod(const wchar_t*operation,const wchar_t*value){
     if(busy)return;
@@ -709,6 +773,18 @@ static void import_from(wchar_t*chosen){
 }
 #include "launcher_update.h"
 #include "launcher_folder.h"
+/* Optional: the player's own Road Rash 3D (USA) disc image, launcher.ini [rr3d] disc. Its gang riders
+ * become Rider look outfits for Player 1 (owner_assets.c, rr3d_riders.h), read from that image on this
+ * PC and never copied; without it they stay hidden. Checked like the main disc (its exe's SHA-256). */
+static void lb_bikes_changed(void);   /* lobby_page.h: a room we joined hears our settings again */
+static void rr3d_disc_pick(void){
+    if(busy)return;wchar_t chosen[32768]={0},now[1024];GetPrivateProfileStringW(L"rr3d",L"disc",L"",now,1024,ini);
+    if(now[0]&&MessageBoxW(mainwindow,L"Choose another Road Rash 3D disc image?\n\nNo forgets this one (its riders are hidden again).",L"Road Rash 3D disc",MB_YESNO|MB_ICONQUESTION)==IDNO){WritePrivateProfileStringW(L"rr3d",L"disc",NULL,ini);rr_rr3d_use(L"");lb_bikes_changed();notice(L"Road Rash 3D disc forgotten.");return;}
+    OPENFILENAMEW dialog={0};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=mainwindow;dialog.lpstrFilter=L"Road Rash 3D disc (*.bin;*.cue)\0*.bin;*.cue\0";dialog.lpstrFile=chosen;dialog.nMaxFile=32768;dialog.lpstrTitle=L"Choose your Road Rash 3D (USA) disc image";dialog.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+    if(!GetOpenFileNameW(&dialog))return;
+    if(!resolve_cue(chosen)||wcslen(chosen)>=1024||!rr_rr3d_check(chosen)){notice(L"That is not a Road Rash 3D (USA) disc image.");return;}
+    WritePrivateProfileStringW(L"rr3d",L"disc",chosen,ini);rr_rr3d_use(chosen);lb_bikes_changed();notice(L"Road Rash 3D riders added to Rider look.");
+}
 #include "launcher_skin.h"
 
 /* Per-monitor DPI awareness where available (Windows 10 1703+), otherwise
@@ -797,13 +873,17 @@ static void edit_rider_name(int seat){
  * host's port (TCP + UDP) and the next one on the joining PC (UDP). */
 static SOCKET net_listen=INVALID_SOCKET,net_conn=INVALID_SOCKET;static volatile LONG net_cancelled;
 static wchar_t net_error[200];
-static int mmr_get(void);static int lb_bike(int r);static int lb_voted_race;static unsigned lb_seed;   /* lobby_page.h: rating, bikes per rank, the room's vote */
+static int mmr_get(void);static int lb_bike(int r);static int lb_voted_race,lb_rr3d_room=1;static unsigned lb_seed;   /* lobby_page.h: rating, bikes per rank, the room's vote, every PC in the room has the same Road Rash 3D riders */
+/* The outfit's part and pattern colours ([riders], set in the game; owner, 22 Dec: an outfit looks the same online). */
+static const char*const net_parts[]={"jacket","trousers","gloves","boots","helmet","skin","jacketpat","trouserspat","helmetpat"};
+#define NET_PARTS ((int)(sizeof net_parts/sizeof*net_parts))
 static void net_message(char*out,size_t cap,int slot){
     char name[40]={0};WideCharToMultiByte(CP_UTF8,0,rider_names[0],-1,name,sizeof name,NULL,NULL);
-    int n=snprintf(out,cap,"RRJB-NET 1\nfingerprint=%s\nslot=%d\nudp=%d\nname=%s\nrename=%d\nvoice=%d\npaint=%d\ntag=%d\noutfit=%d\ncolour=%d\nmmr=%d\nbike_r0=%d\nbike_r1=%d\nbike_r2=%d\n",
-        online_fp,slot,online_port+slot,name,rename_riders,voices[0],paints[0],tags[0],outfits[0],colours[0],mmr_get(),lb_bike(0),lb_bike(1),lb_bike(2));
-    if(!slot&&n>0&&(size_t)n<cap)n+=snprintf(out+n,cap-n,"delay=%d\nnative_60fps=%d\naspect=%d\nlod_percent=%d\ndraw_distance=%d\nfast_loading=%d\nlarger_text=%d\nrace=%d\nseed=%u\n",
-        online_delay,smooth_motion,aspect,det_percent(model_detail),draw_mode,fast_loading,larger_text,lb_voted_race,lb_seed);
+    int n=snprintf(out,cap,"RRJB-NET 1\nfingerprint=%s\nslot=%d\nudp=%d\nname=%s\nrename=%d\nvoice=%d\npaint=%d\ntag=%d\noutfit=%d\ncolour=%d\nmmr=%d\nbike_r0=%d\nbike_r1=%d\nbike_r2=%d\nrr3d=%s\n",
+        online_fp,slot,online_port+slot,name,rename_riders,voices[0],paints[0],tags[0],outfits[0],colours[0],mmr_get(),lb_bike(0),lb_bike(1),lb_bike(2),rr_rr3d_signature());
+    for(int k=0;k<NET_PARTS&&n>0&&(size_t)n<cap;k++){wchar_t key[24];swprintf(key,24,L"%hs1",net_parts[k]);n+=snprintf(out+n,cap-n,"%s=%d\n",net_parts[k],(int)GetPrivateProfileIntW(L"riders",key,0,ini));}
+    if(!slot&&n>0&&(size_t)n<cap)n+=snprintf(out+n,cap-n,"delay=%d\nnative_60fps=%d\naspect=%d\nlod_percent=%d\ndraw_distance=%d\nfast_loading=%d\nlarger_text=%d\nrace=%d\nseed=%u\nrr3d_room=%d\n",
+        online_delay,smooth_motion,aspect,det_percent(model_detail),draw_mode,fast_loading,larger_text,lb_voted_race,lb_seed,lb_rr3d_room);
     if(n>0&&(size_t)n<cap)snprintf(out+n,cap-n,"end\n");
 }
 /* One "key=value" line of a message (up to cap-1 characters). */
@@ -814,20 +894,33 @@ static int net_get(const char*msg,const char*key,char*out,size_t cap){
 }
 static int net_int(const char*msg,const char*key,int fallback){char v[16];return net_get(msg,key,v,sizeof v)&&v[0]?atoi(v):fallback;}
 static int net_exchange(SOCKET s,const char*mine,char*theirs,size_t cap){
-    DWORD t=15000;setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(const char*)&t,sizeof t);setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(const char*)&t,sizeof t);
+#ifdef _WIN32
+    DWORD t=15000;
+#else
+    struct timeval t={15,0};
+#endif
+    setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(const char*)&t,sizeof t);setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(const char*)&t,sizeof t);
     int n=(int)strlen(mine);if(send(s,mine,n,0)!=n)return 0;
     size_t got=0;theirs[0]=0;
     while(got<cap-1){int r=recv(s,theirs+got,(int)(cap-1-got),0);if(r<=0)break;got+=(size_t)r;theirs[got]=0;if(strstr(theirs,"\nend\n"))return !strncmp(theirs,"RRJB-NET 1\n",11);}
     return 0;
 }
+/* Road Rash 3D riders come from each player's own optional disc: shown when Player 1 or 2
+ * wears one and every PC has the same ones, else every PC shows the original rider.
+ * 1 shown, 0 someone lacks them, -1 nobody wears one. */
+static int net_rr3d(const char*host,const char*guest){
+    char a[24],b[24];net_get(host,"rr3d",a,sizeof a);net_get(guest,"rr3d",b,sizeof b);
+    if(rr_rr3d_index(net_int(host,"outfit",0))<0&&rr_rr3d_index(net_int(guest,"outfit",0))<0)return -1;
+    return a[0]&&!strcmp(a,b)&&net_int(host,"rr3d_room",0)==1;}
 /* Session file for this seat (two launchers on one PC write their own). */
 static int net_write_session(int slot,const char*host,const char*guest){
     join(online_session,store,slot?L"netplay-session-p2.ini":L"netplay-session-p1.ini");DeleteFileW(online_session);int ok=1;
     for(int seat=0;seat<2;seat++){const char*m=seat?guest:host;wchar_t sec[8];swprintf(sec,8,L"seat%d",seat+1);
         const char*keys[]={"name","rename","voice","paint","tag","outfit","colour","bike_r0","bike_r1","bike_r2"};
-        for(int k=0;k<10;k++){char v[96];wchar_t key[16],w[96];net_get(m,keys[k],v,sizeof v);MultiByteToWideChar(CP_UTF8,0,keys[k],-1,key,16);if(!MultiByteToWideChar(CP_UTF8,0,v,-1,w,96))w[0]=0;ok=WritePrivateProfileStringW(sec,key,w,online_session)&&ok;}}
+        for(int k=0;k<10+NET_PARTS;k++){const char*const name=k<10?keys[k]:net_parts[k-10];char v[96];wchar_t key[16],w[96];net_get(m,name,v,sizeof v);MultiByteToWideChar(CP_UTF8,0,name,-1,key,16);if(!MultiByteToWideChar(CP_UTF8,0,v,-1,w,96))w[0]=0;ok=WritePrivateProfileStringW(sec,key,w,online_session)&&ok;}}
     const char*host_keys[]={"native_60fps","aspect","lod_percent","draw_distance","fast_loading","larger_text","delay","race","seed"};
     for(int k=0;k<9;k++){wchar_t key[24],w[16];MultiByteToWideChar(CP_UTF8,0,host_keys[k],-1,key,24);swprintf(w,16,L"%d",net_int(host,host_keys[k],-1));ok=WritePrivateProfileStringW(L"host",key,w,online_session)&&ok;}
+    ok=WritePrivateProfileStringW(L"host",L"rr3d",net_rr3d(host,guest)==1?L"1":L"0",online_session)&&ok;
     wchar_t w[160];swprintf(w,160,L"%d",slot);ok=WritePrivateProfileStringW(L"session",L"slot",w,online_session)&&ok;
     swprintf(w,160,L"%hs",online_fp);ok=WritePrivateProfileStringW(L"session",L"fingerprint",w,online_session)&&ok;
     /* For reference (the launcher passes these as PSX_NET_*). */
@@ -844,7 +937,8 @@ static int net_handshake(int slot){
         SOCKET l=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_port=htons((u_short)online_port);a.sin_addr.s_addr=htonl(INADDR_ANY);
         if(l==INVALID_SOCKET||bind(l,(struct sockaddr*)&a,sizeof a)||listen(l,1)){swprintf(net_error,200,L"PORT %d IS IN USE — CHOOSE ANOTHER",online_port);if(l!=INVALID_SOCKET)closesocket(l);WSACleanup();return 0;}
         net_listen=l;struct sockaddr_in peer;int len=sizeof peer;
-        for(int waited=0;waited<300&&!net_cancelled;waited++){fd_set r;FD_ZERO(&r);FD_SET(l,&r);struct timeval tv={0,500000};int s=select(0,&r,NULL,NULL,&tv);if(s<0)break;if(s==0)continue;
+        for(int waited=0;waited<300&&!net_cancelled;waited++){fd_set r;FD_ZERO(&r);FD_SET(l,&r);struct timeval tv={0,500000};int s=select((int)l+1,&r,NULL,NULL,&tv);   /* the count matters on Linux only */
+            if(s<0)break;if(s==0)continue;
             net_conn=accept(l,(struct sockaddr*)&peer,&len);break;}
         net_listen=INVALID_SOCKET;closesocket(l);
         if(net_conn==INVALID_SOCKET){wcscpy(net_error,net_cancelled?L"HOSTING CANCELLED":L"NOBODY JOINED WITHIN 2.5 MINUTES");WSACleanup();return 0;}
@@ -945,13 +1039,13 @@ static void native_action(void){
     if(page==7){const int destinations[]={2,8,13,11};open_page(destinations[selected]);return;}
     if(page==8){const int destinations[]={6,14,10,15};open_page(destinations[selected&3]);return;}
     if(page==14){if(selected<2){voices[selected]=rr_owner_voice_next(discfile,voices[selected],selected);voice_preview(voices[selected],selected);}else voices[0]=voices[1]=0;save_settings();InvalidateRect(mainwindow,NULL,FALSE);return;}
-    if(page==15){if(selected<2*RR_LOOK_KINDS){int*v=look_setting(selected);*v=(*v+1)%rr_look_count(selected/2);}else for(int r=0;r<2*RR_LOOK_KINDS;r++)*look_setting(r)=0;save_settings();InvalidateRect(mainwindow,NULL,FALSE);return;}
+    if(page==15){if(selected<2*RR_LOOK_KINDS){int*v=look_setting(selected);*v=rr_look_step(selected/2,*v,1);}else for(int r=0;r<2*RR_LOOK_KINDS;r++)*look_setting(r)=0;save_settings();InvalidateRect(mainwindow,NULL,FALSE);return;}
     if(page==13){if(selected==0){if(music_count)music_custom=!music_custom;else notice(L"ADD YOUR OWN WAV TRACKS FIRST");}else if(selected==1){if(music_count)music_index=(music_index+1)%music_count;}else music_add();save_settings();InvalidateRect(mainwindow,NULL,FALSE);return;}
     /* System: rows 1 Loading, 2 Intro movies, 3 Controls, 4 Start-up (row numbers as in tuning.h; row 0, Discord, is not shown). */
     if(page==11){if(selected==0)return;if(selected==1){fast_loading=!fast_loading;save_settings();}else if(selected==2){skip_intro=!skip_intro;save_settings();}else if(selected==3)open_page(1);else{start_game_directly=!start_game_directly;save_settings();if(start_game_directly)notice(L"NEXT TIME THE GAME STARTS STRAIGHT AWAY — HOLD SHIFT WHILE OPENING FOR THE LAUNCHER");}InvalidateRect(mainwindow,NULL,FALSE);return;}
     if(page==SETUP_PAGE){apply_preset(selected);mark_preset_chosen();page=selected=list_first=nav_depth=0;notice(L"PRESET APPLIED — CHANGE IT ANY TIME IN OPTIONS > DISPLAY");InvalidateRect(mainwindow,NULL,FALSE);return;}
     if(page==10){if(selected>=RR_ACH_COUNT)ach_reset();InvalidateRect(mainwindow,NULL,FALSE);return;}
-    if(page==1){if(selected==0){device=!device;if(!device&&p2_device==2)p2_device=1;}else if(selected==1)p2_cycle(1);else if(selected==2)p3_device=!p3_device;else if(selected==3)p4_device=!p4_device;else if(selected==4)gamepad_map=!gamepad_map;else if(gamepad_map){int row=selected-5,index=0;if(row>=RR_PAD_ACTIONS)return;while(index<16&&wcscmp(pad_sources[index],padcontrols[row]))index++;wcscpy(padcontrols[row],pad_sources[(index+1)%16]);}else binding=selected-5;save_settings();}
+    if(page==1){if(selected==0){device=!device;if(!device&&p2_device==2)p2_device=1;}else if(selected==1)p2_cycle(1);else if(selected==2)p3_device=!p3_device;else if(selected==3)p4_device=!p4_device;else if(selected==4)gamepad_map=!gamepad_map;else if(!gamepad_map&&selected==5+RR_KEY_ACTIONS)key_layout_apply(key_layout()==0?1:0);else if(gamepad_map){int row=selected-5,index=0;if(row>=RR_PAD_ACTIONS)return;while(index<16&&wcscmp(pad_sources[index],padcontrols[row]))index++;wcscpy(padcontrols[row],pad_sources[(index+1)%16]);}else binding=selected-5;save_settings();}
     if(page==2&&selected>=21&&selected<=24){open_page(DISPLAY_GROUP_FIRST+selected-21);return;}   /* Screen, Picture, Detail, Effects */
     if(page==2&&selected==15){int p=current_preset();apply_preset(p==PRESET_CUSTOM?0:(p+1)%3);InvalidateRect(mainwindow,NULL,FALSE);return;}
     if(page==2){if(selected==0)resolution=(resolution+1)%5;else if(selected==1)filter=(filter+1)%rr_filter_steps;else if(selected==2)fullscreen_mode=!fullscreen_mode;else if(selected==3)texture_correction=(texture_correction+1)%rr_tc_offered;else if(selected==4)hd_ui=!hd_ui;else if(selected==5)larger_text=!larger_text;else if(selected==6)aspect=(aspect+1)%3;else if(selected==7)smooth_motion=(smooth_motion+1)%3;else if(selected==8)fmv_wide=!fmv_wide;else if(selected==9)model_detail=(model_detail+1)%tn_live.lod_n;
@@ -959,7 +1053,7 @@ static void native_action(void){
         else if(selected==13)scanline_mode=(scanline_mode+1)%rr_scanline_steps;else if(selected==14)draw_mode=(draw_mode+1)%rr_draw_steps;
         else if(selected>=16&&selected<20)post_fx[selected-16]=(post_fx[selected-16]+1)%rr_post_steps;else if(selected==20)shadow_mode=(shadow_mode+1)%rr_shadow_steps;save_settings();}
     if(page==3){if(selected==0)import_mod();else if(selected==1){wchar_t path[32768];join(path,store,L"mods");ensure(path);ShellExecuteW(mainwindow,L"open",path,NULL,NULL,SW_SHOWNORMAL);}else if(selected==2)run_mod(L"dump",NULL);else if(selected-3<mod_count)run_mod(L"toggle",mod_ids[selected-3]);}
-    if(page==4){if(selected==0)import_disc();else if(selected==1)ShellExecuteW(mainwindow,L"open",store,NULL,NULL,SW_SHOWNORMAL);else if(selected==2)run_setup_again();else if(selected==3)report_problem();else if(selected==4){if(update_version[0])update_install();else update_check(1);}else if(selected==5)folder_change(1);else if(selected==6)un_open();}
+    if(page==4){if(selected==0)import_disc();else if(selected==1)ShellExecuteW(mainwindow,L"open",store,NULL,NULL,SW_SHOWNORMAL);else if(selected==2)run_setup_again();else if(selected==3)report_problem();else if(selected==4){if(update_version[0])update_install();else update_check(1);}else if(selected==5)folder_change(1);else if(selected==6)make_android();else if(selected==7)un_open();else if(selected==8)rr3d_disc_pick();}
     if(page==6){if(selected==0){rename_riders=!rename_riders;save_settings();}else edit_rider_name(selected-1);}
     InvalidateRect(mainwindow,NULL,FALSE);
 }
@@ -1004,7 +1098,7 @@ static void native_adjust(int dir){
     else if(page==1&&(selected==2||selected==3)){if(selected==2)p3_device=!p3_device;else p4_device=!p4_device;save_settings();}
     else if(page==13&&selected==1){if(music_count){music_index=(music_index+(dir>0?1:music_count-1))%music_count;save_settings();}}
     else if(page==14&&selected<2){voices[selected]=rr_owner_voice_step(discfile,voices[selected],selected,dir);voice_preview(voices[selected],selected);save_settings();}
-    else if(page==15&&selected<2*RR_LOOK_KINDS){int*v=look_setting(selected),n=rr_look_count(selected/2);*v=(*v+(dir>0?1:n-1))%n;save_settings();}
+    else if(page==15&&selected<2*RR_LOOK_KINDS){int*v=look_setting(selected);*v=rr_look_step(selected/2,*v,dir>0?1:-1);save_settings();}
     else if(page!=3){wchar_t label[160],value[160];if(row_is_value(launcher_row(selected,label,value,160)))native_action();}
     InvalidateRect(mainwindow,NULL,FALSE);
 }
@@ -1045,19 +1139,35 @@ static void capture_binding(WPARAM key,LPARAM lp){
 }
 static LRESULT CALLBACK proc(HWND window,UINT msg,WPARAM wp,LPARAM lp){
     if(msg==WM_DESTROY){lb_close();lb_unmap();PostQuitMessage(0);return 0;}
-    if(msg==WM_CLOSE){if(dev_leave_ok())DestroyWindow(window);return 0;}
+    if(msg==WM_CLOSE){
+#ifdef _WIN32
+        if((busy==2||busy==6)&&MessageBoxW(window,busy==2?L"Setup is still running. Closing the launcher stops it.\n\nClose anyway? You can run setup again later.":L"The Android app is still being made. Closing the launcher stops it.\n\nClose anyway?",L"Jailbreak Recomp",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)return 0;
+#endif
+        if(dev_leave_ok())DestroyWindow(window);return 0;}
     if(msg==WM_ERASEBKGND)return 1;
     if(msg==WM_TIMER&&wp==2){sb_pad_poll(window);lb_poll(window);ol_poll();if(busy&&!mo_toast_refresh())InvalidateRect(window,NULL,FALSE);return 0;}
     if(msg==WM_TIMER&&wp==3){mo_tick();return 0;}          /* launcher_motion.h: something is moving */
     if(msg==WM_TIMER&&wp==4){mo_glint_timer();return 0;}   /* an occasional glint */
     if(msg==WM_TIMER){
-        if(builder){wchar_t path[32768];join(path,store,busy==3?L"mods\\status.txt":busy==4?L"launch-status.txt":L"build-status.txt");FILE*f=_wfopen(path,L"rb");if(f){char line[1024]={0};size_t n=fread(line,1,sizeof(line)-1,f);fclose(f);
+        if(builder){wchar_t path[32768];join(path,store,busy==3?L"mods\\status.txt":busy==4?L"launch-status.txt":busy==6?L"android-status.txt":L"build-status.txt");FILE*f=_wfopen(path,L"rb");if(f){char line[1024]={0};size_t n=fread(line,1,sizeof(line)-1,f);fclose(f);
             /* install_game.py's compile progress: a second line "progress=<0-100>" (no line: the moving bar). */
-            if(n){char*p=strstr(line,"\nprogress=");build_percent=busy==2&&p?atoi(p+10):-1;line[strcspn(line,"\r\n")]=0;MultiByteToWideChar(CP_UTF8,0,line,-1,status_text,256);}}
+            if(n){char*p=strstr(line,"\nprogress=");build_percent=(busy==2||busy==6)&&p?atoi(p+10):-1;line[strcspn(line,"\r\n")]=0;MultiByteToWideChar(CP_UTF8,0,line,-1,status_text,256);}}
             const wchar_t*av=setup_antivirus_note();if(av&&wcsncmp(status_text,L"SETUP FAILED",12))wcscpy(status_text,av);}
         update_poll();folder_poll();un_poll();
-        if(builder){DWORD code;if(builder_exit(&code)&&code!=STILL_ACTIVE){int was_mod=busy==3,was_original=busy==4;CloseHandle(builder);builder=NULL;busy=0;
-            if(was_mod||was_original){
+        if(builder){DWORD code;if(builder_exit(&code)&&code!=STILL_ACTIVE){int was_mod=busy==3,was_original=busy==4,was_android=busy==6;CloseHandle(builder);builder=NULL;busy=0;
+            if(was_android){   /* build_android.py: "ANDROID READY: <apk>" / "ANDROID FAILED: <why>" */
+                wchar_t path[32768],line_w[1100]=L"";join(path,store,L"android-status.txt");FILE*f=_wfopen(path,L"rb");
+                if(f){char line[2048]={0};size_t n=fread(line,1,sizeof(line)-1,f);fclose(f);line[strcspn(line,"\r\n")]=0;if(n)MultiByteToWideChar(CP_UTF8,0,line,-1,line_w,1100);}
+                if(!code&&!wcsncmp(line_w,L"ANDROID READY: ",15)){notice(L"ANDROID APP READY \u2014 COPY THE .APK TO YOUR PHONE AND OPEN IT");
+                    
+#ifdef _WIN32
+                    wchar_t args[1200];swprintf(args,1200,L"/select,\"%ls\"",line_w+15);ShellExecuteW(mainwindow,L"open",L"explorer.exe",args,NULL,SW_SHOWNORMAL);
+#else
+                    ShellExecuteW(mainwindow,L"open",store,NULL,NULL,SW_SHOWNORMAL);   /* the folder that holds the .apk */
+#endif
+                }
+                else{const wchar_t*why=!wcsncmp(line_w,L"ANDROID FAILED: ",16)?line_w+16:L"The Android build stopped. See android-build.log in the installation folder.";notice(why);MessageBoxW(mainwindow,why,L"Make the Android app",MB_ICONWARNING);}
+            }else if(was_mod||was_original){
                 if(was_mod)mod_reload();
                 if(code){wchar_t reason[256]=L"";if(was_mod){wchar_t path[32768];join(path,store,L"mods\\status.txt");FILE*f=_wfopen(path,L"rb");if(f){char line[1024]={0};size_t n=fread(line,1,sizeof(line)-1,f);fclose(f);if(n)MultiByteToWideChar(CP_UTF8,0,line,-1,reason,256);}}
                     notice(was_original?L"Original mode could not be prepared. See launch.log for details.":reason[0]?reason:L"The mod was not applied. See mods.log for details.");play_after_mod_check=0;online_launch=0;original_done();}
@@ -1128,6 +1238,7 @@ static LRESULT CALLBACK proc(HWND window,UINT msg,WPARAM wp,LPARAM lp){
         int row,hit=mouse_hit(lp,&row);
         if(hit==HIT_FIND)action();
         if(hit==HIT_FOLDER)folder_change(2);   /* first run: choose the game folder, then find the game */
+        else if(hit==HIT_RR3D){rr3d_disc_pick();InvalidateRect(window,NULL,FALSE);}   /* first run: the optional Road Rash 3D disc */
         else if(binding>=0){if(hit!=HIT_ROW||row!=selected)binding=-1;}
         else if(hit==HIT_ROW){selected=row;action();}
         else if(hit==HIT_BACK)go_back();
@@ -1231,6 +1342,10 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR line,int show){
     if(selected<0||selected>=row_count())selected=0;   /* after settings(): the rows come from tuning.ini */
     if(import_path){wchar_t source[32768];GetFullPathNameW(import_path,32768,source,NULL);if(!resolve_cue(source)||!validate_disc(source)||!CopyFileW(source,discfile,FALSE)){fprintf(stderr,"%s\n",error_text);LocalFree(argv);return 10;}}
     installed=exists(discfile)&&validate_disc(discfile);if(installed)artwork();
+    {wchar_t rr3d[1024];GetPrivateProfileStringW(L"rr3d",L"disc",L"",rr3d,1024,ini);if(rr3d[0])rr_rr3d_use(rr3d);   /* Road Rash 3D riders (optional) */
+     /* Once, for players who installed before the Road Rash 3D disc option (owner, 17 Dec: "when they update, it should show
+      * somewhere on the launcher that they can ... add the ISO"); the main page's Game installation row says it too. */
+     if(installed&&!rr3d[0]&&!preview_only&&!GetPrivateProfileIntW(L"launcher",L"rr3d_tip",0,ini)){notice(L"NEW: ADD YOUR ROAD RASH 3D DISC FOR EXTRA RIDER LOOKS \u2014 GAME INSTALLATION > ROAD RASH 3D DISC");WritePrivateProfileStringW(L"launcher",L"rr3d_tip",L"1",ini);}}
     if(preview_voice){unsigned ms=installed?voice_preview(preview_voice,0):0;if(ms)Sleep(ms+300);LocalFree(argv);return ms?0:23;}
     mod_reload();load_project_logo();if(selected>=row_count())selected=0;
     if(net_test){int slot=net_test-1;if(net_test_address)wcsncpy(online_address,net_test_address,63);if(net_test_port>=1024&&net_test_port<=65534)online_port=net_test_port;
@@ -1243,6 +1358,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR line,int show){
     /* The tuning file with every built-in value, so it can be found and edited;
        a broken one is announced (its problems keep their built-in values). */
     if(installed&&!exists(tuning_path)&&tn_save(tuning_path,&tn_live))tuning_stamp=file_stamp(tuning_path);else tuning_load(1);
+    /* Once: settings still exactly the old Recommended move to the new one (tuning.h tn_recommended_old). */
+    if(installed&&preset_chosen&&GetPrivateProfileIntW(L"launcher",L"recommended_v",1,ini)<2){
+        int same=1;for(int k=0;k<PRESET_FIELDS&&same;k++)same=*preset_field(k)==tn_recommended_old[k];
+        if(same&&memcmp(tn_live.preset[0],tn_recommended_old,sizeof tn_recommended_old))apply_preset(0);
+        WritePrivateProfileStringW(L"launcher",L"recommended_v",L"2",ini);}
     HWND previous_window=second_instance?NULL:FindWindowW(L"RoadRashJailbreakLauncher",NULL);if(previous_window){ShowWindow(previous_window,SW_RESTORE);SetForegroundWindow(previous_window);LocalFree(argv);return 0;}
     if(cli_window>=0){fullscreen_mode=cli_window;WritePrivateProfileStringW(L"display",L"fullscreen",fullscreen_mode?L"1":L"0",ini);}   /* --fullscreen / --windowed */
     WNDCLASSW wc={0};wc.lpfnWndProc=proc;wc.hInstance=instance;wc.lpszClassName=L"RoadRashJailbreakLauncher";wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101));wc.hCursor=LoadCursorW(NULL,IDC_ARROW);if(!RegisterClassW(&wc)){LocalFree(argv);return 12;}
@@ -1255,11 +1375,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR line,int show){
     if(cli_play&&!quick_start&&installed&&preset_chosen&&!show_launcher&&!(GetAsyncKeyState(VK_SHIFT)&0x8000))play_on_start=1;
     place_main_window();SetTimer(mainwindow,1,500,NULL);SetTimer(mainwindow,2,50,NULL);SetTimer(mainwindow,4,6500,NULL);if(!quick_start){ShowWindow(mainwindow,show);UpdateWindow(mainwindow);}
     if(quick_start)play_game();
-#ifdef _WIN32
-    {uintptr_t t=_beginthreadex(NULL,0,update_cleanup_worker,NULL,0,NULL);if(t)CloseHandle((HANDLE)t);}if(!cli_no_update)update_check_daily();   /* launcher_update.h */
-#else
-    (void)cli_no_update;   /* Linux: no self-update (a new release is a new download) */
-#endif
+    /* Both Windows and Linux update themselves (launcher_update.h; Linux: the _Linux.tar.gz package). */
+    {uintptr_t t=_beginthreadex(NULL,0,update_cleanup_worker,NULL,0,NULL);if(t)CloseHandle((HANDLE)t);}if(!cli_no_update)update_check_daily();
     if(installed&&!preset_chosen&&!play_on_start&&page==0)open_page(SETUP_PAGE);   /* first run: choose a preset */
     if(setup_on_start&&installed)build_game();
     if(find_game&&!installed)import_disc();

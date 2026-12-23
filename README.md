@@ -18,8 +18,10 @@ Road Rash: Jailbreak was one of my favourite games from my youth, and even after
 
 | | |
 | --- | --- |
-| ![A race in 16:9 at 60 FPS](docs/screenshots/race-widescreen-60fps.jpg) | ![The Rider look showroom: bike paint, name tag, outfit and colours](docs/screenshots/rider-look.jpg) |
-| *Widescreen race at 60 FPS, 1440p* | *Rider look: customise your bike and rider, shown live* |
+| ![A race in 16:9 at 60 FPS](docs/screenshots/race-widescreen-60fps.jpg) | ![The Rider look showroom with the colour wheel open](docs/screenshots/rider-look.jpg) |
+| *Widescreen race at 60 FPS, 1440p* | *The new Rider look showroom: pick any colour on the wheel, shown live* |
+| ![A Road Rash 3D rider in the showroom](docs/screenshots/road-rash-3d-rider.jpg) | ![A Road Rash 3D rider in a Big Game race](docs/screenshots/road-rash-3d-race.jpg) |
+| *Road Rash 3D riders as outfits, read from your own Road Rash 3D disc* | *The same riders in a race, here in Big Game (Beta)* |
 | ![Two-player split screen on the coast road](docs/screenshots/split-screen-two-player.jpg) | ![Time Trial at the stadium](docs/screenshots/time-trial-stadium.jpg) |
 | *Two-player split screen, filling the whole width* | *Time Trial with the HD HUD* |
 | ![The game's main menu with HD lettering](docs/screenshots/main-menu-hd.jpg) | ![The launcher's main menu](docs/screenshots/launcher.jpg) |
@@ -35,9 +37,11 @@ Get the latest **JailbreakRecomp_x.y.zip** from the [Releases](../../releases) p
 
 Requirements: Windows 10 or 11 (64-bit), about 10 GB of disk space, and an internet connection for the first setup (and for online play). After that the game runs offline and the disc image is no longer needed. Data lives in `%LOCALAPPDATA%\RoadRashJailbreak` unless you choose another folder or drive: click **Install to: … Change** under **Find your game** before installing, or use **Game installation → Change game folder** later (your saves, settings and mods move with it).
 
-**Coming from 1.0 or 1.1?** Unzip 1.2 to a new folder and run it. The first **Play** rebuilds your game with the 1.2 changes (the tools are already there, so it's quicker), and your saves and settings stay. From 1.2 on, the launcher updates itself: **Game installation → Check for updates** (it also checks once a day).
+**Coming from 1.0 or 1.1?** Unzip the new version to a new folder and run it. The first **Play** rebuilds your game with the new changes (the tools are already there, so it's quicker), and your saves and settings stay. From 1.2 on, the launcher updates itself: **Game installation → Check for updates** (it also checks once a day).
 
 **On Linux or Steam Deck?** There's a native Linux version (preview) from 1.2.6: get **JailbreakRecomp_x.y_Linux.tar.gz** from the same page, extract it and run `RoadRashJailbreak`. Same launcher and same steps; `README-LINUX.md` inside has the details, including Steam Deck.
+
+**On Android?** (beta) Once the game is installed on your PC, **Game installation → Make the Android app** builds an app for your own phone (64-bit, Android 10 or newer) from your copy. The first time it downloads Google's Android tools (about 730 MB, under Google's licence) and takes about 20-40 minutes. Copy the .apk to your phone and open it: it asks for your disc image once. Online play and mods aren't in the phone version yet, and it isn't in any app store.
 
 Some antivirus programs (Norton, for example) hold a newly built, unsigned exe on its first launch, so the game looks frozen. The launcher warns you when that can happen. Wait, or close it and press Play again, or add an exclusion for that folder.
 
@@ -72,11 +76,14 @@ Some antivirus programs (Norton, for example) hold a newly built, unsigned exe o
 - **Robustness.** If the game reaches code the static recompile missed, it keeps running (that code is interpreted) and logs the address, instead of crashing.
 
 ### Additions
+- **Big Game (Beta)**, a career on the Solo menu: start with $5,000, buy a bike, race for cash and work up through four levels. Top three qualifies a course; qualify them all to move up (the last level has to be won). Wrecks cost repairs and getting busted costs a fine. Twelve bikes in the shop, and you pick your starting weapon. It has its own save, so your other modes aren't touched.
 - **Six beta courses restored.** The disc holds six courses the retail game never offered: **Meadows, Countryside, Alpine, Rash City, Cactus Hills and Coast**. They're raceable in Time Trial with their own records, and previewed with their original "polaroid" loading cards, also never shown in the retail game. Being unfinished beta courses, they appear to use their own fixed camera angles, which can't be changed, so a couple of the races are tricky to ride.
 - **Your own rider name.** It always seemed odd that you were just "Player 1" or "Player 2" in races, so both riders can now have a proper name of your own, shown on the race HUD and results.
 - **Taunt voices.** There are so many voice lines in the game, yet you were stuck with the default one (unless you were Player 2). You can now choose which character's voice lines your rider uses, with a preview of each.
 - **Outfits.** Pick a gang and choose the rank appearance you'd like to ride as.
 - **Rider colours.** A lot of rider textures on the disc go unused. These are now all selectable.
+- **Custom colours.** A colour wheel for each part of your rider (jacket, trousers, gloves, boots, helmet, skin), and colours or fades for your health and bike bars, shown live in the Rider look showroom.
+- **Road Rash 3D riders (optional):** own Road Rash 3D (USA) too? Add your disc image in **Game installation > Road Rash 3D disc** and its gang riders become extra outfits for Players 1 and 2. They're read from your own disc on your PC; nothing from that game is in this download. Online they show when everyone in the room has the disc, otherwise you ride as the original rider.
 - **Bike paint and name tags.** A new colour for your bike's bodywork (chrome, tyres and decals keep theirs), and for your name under the health bars.
 - **Your own music.** Import WAV tracks to replace the race music, also playable from the game's Jukebox.
 - **Mods.** `.rrmod` packs can replace textures and UI art, sounds and 3D models, each switched on or off in the launcher. *Dump for modding* exports what your game uses. See [MODDING.md](MODDING.md).
@@ -227,6 +234,7 @@ This repository is the release source: the launcher, the PC adapters that extend
 | `source/` | Launcher (`launcher.c`, `launcher_skin.h`, `save_browser.h` ...) and the runtime adapters (`pc_services.cpp`, `rider_menu.cpp`, `native_ui.cpp`, `taunt_voices.cpp`, `demo_courses.cpp`, `mod_assets.cpp` ...) |
 | `tools/` | Installer, framework recipes (`gpu_presentation.py`, `race_timing.py`, `fast_timing.py` ...), mod tools (`mod_manager.py`, `models.py`) |
 | `recipe/` | Pinned toolkit and framework revision, the online libraries' pins (`netplay.json`), recompiler seeds, overlay profile, speed profile (`game.profdata`) |
+| `source/android/`, `android-kit/` | The Android app: its activities, touch buttons and first-run settings, and the two pre-made app pieces (`base.apk`, `classes.dex`, no game code) |
 | `licences/` | LGPL-2.1, psxrecomp's licence, SIL OFL for Roboto Flex, MIT for recomp-net and rbengine |
 
 Never commit game files: disc images, extracted data, generated code, compiled game builds or saves. `.gitignore` blocks the usual ones.

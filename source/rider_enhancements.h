@@ -7,7 +7,9 @@ namespace rrpc {
 // original_rate / original_quit: Original game options (rider-options.ini
 // [original], written by the launcher only for Original): frame rate 0 the
 // game's own, 1 60 FPS, 2 120 FPS; Esc closes the game.
-struct RiderOptions {bool names=false,large=false,menu=false,hd=true;int voice[2]{},paint[2]{},tag[2]{},outfit[2]{},colour[2]{};char name[2][9]{};int original_rate=0;bool original_quit=false;bool random_riders=false;char menu_key[24]="F6",music_key[24]="F7";};
+struct RiderOptions {bool names=false,large=false,menu=false,hd=true;int voice[2]{},paint[2]{},tag[2]{},outfit[2]{},colour[2]{};char name[2][9]{};int original_rate=0;bool original_quit=false;bool random_riders=false;char menu_key[24]="F6",music_key[24]="F7";
+    int more[18][2]{};   // look kinds RR_LOOK_JACKET.. (owner_assets.h): part colours, then HUD bar colours; per seat
+};
 RiderOptions& rider_options();
 bool save_rider_options(const RiderOptions&);
 void look_tick();   // rider look in races (bike paint, outfit); call once per host frame

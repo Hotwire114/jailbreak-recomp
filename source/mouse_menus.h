@@ -7,7 +7,11 @@ namespace rrpc {
 // (Cross), a right click goes back (Triangle), the wheel steps Up / Down. The
 // pointer is drawn in the menus' gold and hidden in races and when idle.
 struct MouseRow{int x,y,w,h,id;};          // native screen pixels; id = the selection that lights the row
-struct MouseRows{MouseRow row[16];int count=0,current=-1;bool centred=false;};   // centred: x from the 4:3 centre (pause panel)
+struct MouseRows{MouseRow row[16];int count=0,current=-1;bool centred=false;int pw=0,ph=0;};   // centred: x from the 4:3 centre (pause panel)
+// Big Game's own page (solo_modes.cpp), drawn over the game's: its rows in a pw x ph picture of the window. Pointing or
+// clicking goes to solo_mouse (true: press Cross), never to the game's hidden rows underneath.
+bool solo_mouse_rows(MouseRows&);
+bool solo_mouse(int id,bool click);
 bool menu_mouse_rows(MouseRows&);          // rider_menu.cpp: PC pages, main menu Quit row, pause menu
 void mouse_event(const SDL_Event&);        // every SDL event (main thread)
 void mouse_tick();                         // each event poll: pointer shown / hidden

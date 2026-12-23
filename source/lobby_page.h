@@ -285,8 +285,12 @@ static void lb_start(void){
 static void lb_start_now(void){
     int n=lb_guest_count();if(n<1){notice(L"EVERYONE LEFT THE ROOM");return;}
     lb_seed=((GetTickCount()*2654435761u)^(unsigned)GetCurrentProcessId())&0x7fffffffu;if(!lb_seed)lb_seed=1;
-    char host_msg[2048],hm[4200],pm[4200],line[8600];net_message(host_msg,sizeof host_msg,0);const char*p2="";
+    /* Road Rash 3D riders need every PC in the room, riders' takeovers too (each draws Players 1 and 2). */
+    lb_rr3d_room=rr_rr3d_signature()[0]!=0;
+    for(int i=0;i<LB_MAX-1;i++)if(lb_peer[i].s!=INVALID_SOCKET&&lb_peer[i].hello){char sig[24];net_get(lb_peer[i].msg,"rr3d",sig,sizeof sig);if(strcmp(sig,rr_rr3d_signature()))lb_rr3d_room=0;}
+    char host_msg[2048],hm[4200],pm[4200],line[8600];net_message(host_msg,sizeof host_msg,0);lb_rr3d_room=1;const char*p2="";
     for(int i=0;i<LB_MAX-1;i++)if(lb_peer[i].s!=INVALID_SOCKET&&lb_peer[i].hello){p2=lb_peer[i].msg;break;}
+    if(!net_rr3d(host_msg,p2))lb_broadcast_chat(L"",L"Not everyone has the Road Rash 3D disc, so its riders show as the original rider.");
     unsigned session=(GetTickCount()*2654435761u)^(unsigned)GetCurrentProcessId();if(!session)session=1;
     lb_hexa(host_msg,hm,sizeof hm);lb_hexa(p2,pm,sizeof pm);char p2copy[2048];snprintf(p2copy,sizeof p2copy,"%s",p2);
     char ratings[96];int rn=snprintf(ratings,sizeof ratings,"%d",mmr_get());   /* seat order: the host, then the joined peers */
@@ -342,7 +346,7 @@ static void lb_poll(HWND window){
         if(lb_test_autostart&&lb_guest_count()+1>=lb_test_autostart){int ready=1;for(int i=0;i<LB_MAX-1;i++)if(lb_peer[i].s!=INVALID_SOCKET&&lb_peer[i].hello&&!lb_peer[i].ready)ready=0;if(ready){lb_test_autostart=0;lb_start();return;}}
     }else if(lb_sock!=INVALID_SOCKET){
         if(lb.connecting==1){fd_set w,x;FD_ZERO(&w);FD_ZERO(&x);FD_SET(lb_sock,&w);FD_SET(lb_sock,&x);struct timeval tv={0,0};
-            if(select(0,NULL,&w,&x,&tv)>0){if(FD_ISSET(lb_sock,&x)){if(lb_try_next())return;lb_reset();page=LB_ROOMS_PAGE;selected=0;notice(L"NO ROOM ANSWERED AT THAT CODE \u2014 CHECK IT, AND THAT THE HOST'S PORT IS OPEN");InvalidateRect(window,NULL,FALSE);return;}
+            if(select((int)lb_sock+1,NULL,&w,&x,&tv)>0){if(FD_ISSET(lb_sock,&x)){if(lb_try_next())return;lb_reset();page=LB_ROOMS_PAGE;selected=0;notice(L"NO ROOM ANSWERED AT THAT CODE \u2014 CHECK IT, AND THAT THE HOST'S PORT IS OPEN");InvalidateRect(window,NULL,FALSE);return;}
                 char msg[2048],hm[4200],name[200],line[4600];net_message(msg,sizeof msg,1);lb_hexa(msg,hm,sizeof hm);lb_hex(rider_names[0],name,sizeof name);
                 snprintf(line,sizeof line,"HELLO %s %s %s",online_fp,name,hm);lb_send_to(lb_sock,line);lb.connecting=2;wcscpy(lb.status,L"Waiting for the host...");}
             else if(GetTickCount()-lb.started>lb_join_ms){if(lb_try_next())return;lb_reset();page=LB_ROOMS_PAGE;selected=0;notice(L"NO ROOM ANSWERED AT THAT CODE \u2014 CHECK IT, AND THAT THE HOST'S PORT IS OPEN");InvalidateRect(window,NULL,FALSE);return;}}
@@ -622,7 +626,7 @@ static void lb_join_typed(const wchar_t*t){if(!t[0])return;wcsncpy(online_addres
 static void lb_port_typed(const wchar_t*t){int p=_wtoi(t);if(p>=1024&&p<=65534){online_port=p;save_settings();}else notice(L"CHOOSE A PORT FROM 1024 TO 65534");}
 static void lb_sign_out(void){rnet_account_sign_out();pub_drop();}
 static void lb_remove(int i){int k=0;for(int p=0;p<LB_MAX-1;p++)if(lb_peer[p].s!=INVALID_SOCKET&&lb_peer[p].hello&&++k==i){char r[100],l2[140];lb_hexa("The host removed you from the room",r,sizeof r);snprintf(l2,140,"REFUSE %s",r);lb_send_to(lb_peer[p].s,l2);lb_drop(p,L"was removed");break;}}
-/* A joiner's bikes changed in the room: its settings again, for the host's START. */
+/* A joiner's bikes (or Road Rash 3D disc) changed in the room: its settings again, for the host's START. */
 static void lb_bikes_changed(void){
     if(!lb.active||lb.host||!lb.joined||lb_sock==INVALID_SOCKET)return;
     char m[2048],h[4200],line[4300];net_message(m,sizeof m,1);lb_hexa(m,h,sizeof h);snprintf(line,sizeof line,"MSG %s",h);lb_send_to(lb_sock,line);}

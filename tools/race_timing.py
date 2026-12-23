@@ -44,6 +44,7 @@ uint32_t g_rr_fast_div = 8u;
  * A/B measurements. */
 int      g_rr_perf = 1;
 int      g_rr_fast_lean = 0;
+int      g_rr_lean_code = 0;
 /* Guard windows (rr_fast_guard: VBlank IRQ masked, background list queued, panorama
  * decode wait) need guest time to pass at least at PS1 speed, not the PS1's CPU
  * internals. So fast timing stays on there (lean paths, no I-cache, load-delay or
@@ -55,6 +56,12 @@ uint32_t g_rr_fast_mul = 1u;
 static int rr_guard_stock = 0;
 static void rr_fast_set_on(int on) {
     g_rr_fast_on = on; g_rr_fast_lean = on && g_rr_perf; g_rr_fast_raw = 0u;
+    {   /* the race-only copies (fast_timing.py make_lean); RR_LEAN=0 keeps the normal ones, for A/B runs */
+        extern int g_ls_mode; extern volatile int g_ds_recording;
+        static int allow = -1;
+        if (allow < 0) { const char *e = getenv("RR_LEAN"); allow = !(e && *e == '0'); }
+        g_rr_lean_code = g_rr_fast_lean && allow && g_ls_mode == 0 && !g_ds_recording;
+    }
 }
 static int rr_fast_mode = 1;      /* 0 off, 1 races only (default), 2 always */
 static int rr_fast_mode_env = 0;  /* RR_FAST_MODE given: the PC option cannot change it */
@@ -727,6 +734,14 @@ def extend_main(src):
     src = _sub(src,
         "    g_dynres.active = floor_s < ceiling;\n",
         "    g_dynres.active = floor_s < ceiling && dynres_requested() != 0;   /* RR: only when asked for */\n")
+    # Texture-window batching, always on (19 Dec, PROGRESS-0.15-lowend.md). The game sets a texture
+    # window for nearly every textured shape and each change ended the open batch: 330 of a race
+    # frame's 370 batches. The engine can carry the window in each vertex instead, and then draws
+    # the same picture in about 40 batches (compared pixel for pixel). PSX_GL_TEXWIN_BATCH=0 turns it off.
+    src = _sub(src,
+        "            gl_renderer_set_texture_window_batching(\n"
+        "                gc.runtime.video_texture_window_batching ? 1 : 0);\n",
+        "            gl_renderer_set_texture_window_batching(1);   /* RR: same picture, a tenth of the draws */\n")
     # Keys the player can't rebind. The runtime links its debug tools into every build
     # (the public log says "debug toggles ... (keys 0-9)"), so 0-9, -, = and F10-F12
     # switched renderer settings mid-game and Ctrl+C re-inserted the disc; a player

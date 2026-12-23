@@ -77,10 +77,14 @@ JOBS=int(os.environ.get('RR_BUILD_JOBS') or build_jobs())
 # game functions take one job about 8 minutes whatever else runs, so one build alone leaves
 # most jobs idle for its second half.
 EACH=max(1,(JOBS+1)//2)
-def build_target(toolbin,build,env,jobs,out=None):
+# With ccache (part of the build tools) the generated game code, over 90% of the work, is compiled once:
+# the offline game's compile takes all the jobs, then the online game finds the same objects in the cache
+# (tools/relpath_cc.py makes both compiles the same). Without it both games compile side by side, as before.
+GAME_CODE=threading.Event();SHARED=False
+def build_target(toolbin,build,env,jobs,out=None,target='rr-game'):
     """Ninja resumes where it stopped, so a step that failed for an outside reason (antivirus
     holding a tool for a moment: "cmake.exe is not recognized") gets one more try."""
-    command=[toolbin/('cmake'+X),'--build',build,'--target','rr-game','-j',jobs]
+    command=[toolbin/('cmake'+X),'--build',build,'--target',target,'-j',jobs]
     try:run(command,env=env,out=out)
     except RuntimeError:say('Build stopped; trying once more');time.sleep(5);run(command,env=env,out=out)
 class Progress(threading.Thread):
@@ -120,6 +124,7 @@ class Progress(threading.Thread):
             done=self.finished(build,offset);count+=1
             for name,ms in ref.items():
                 if name==self.exe or name+".exe"==self.exe:continue   # the link (Linux: no .exe)
+                if thread is not None and SHARED and name.startswith(('overlays_static','SLUS_')):continue   # the offline game's objects
                 work+=ms;longest=max(longest,ms)
                 if name in done:done_ref+=ms;done_real+=max(done[name],1)
                 else:compiling=True
@@ -172,6 +177,8 @@ def stage_runtime(build,compiler,framework,folder='runtime',out=None):
     run([sys.executable,framework/'tools/release_stage.py','stage-execution','--binary',runtime/exe.name,'--manifest',manifest],out=out)
     for folder in ['bios','mods/bundled']:
         if (build/folder).exists():shutil.copytree(build/folder,runtime/folder,dirs_exist_ok=True)
+    # New sky paintings, one per track's cloud strip (native_ui.cpp rr_sky_hd_draw reads skies\<key>.png beside the game).
+    if (package/'source/skies').is_dir():shutil.copytree(package/'source/skies',runtime/'skies',dirs_exist_ok=True)
     queue=[runtime/exe.name];seen=set()
     while queue:
         current=queue.pop()
@@ -257,7 +264,7 @@ default_enabled=true
     run([sys.executable,package/'tools/prepare_native_guard.py','--framework',framework,'--output',stage/'guard'],env=env)
     source=store/'runtime-project';source.mkdir(exist_ok=True)
     shutil.copy2(package/'source/runtime-CMakeLists.txt',source/'CMakeLists.txt')
-    for name in ['native_guard.c','native_kernel.c','rider_enhancements.cpp','rider_enhancements.h','rider_menu.cpp','pc_services.cpp','pc_services.h','discord_presence.cpp','discord_presence.h','custom_music.cpp','custom_music.h','native_ui.cpp','native_ui.h','taunt_voices.cpp','taunt_voices.h','mod_assets.cpp','mod_assets.h','quick_resume.cpp','quick_resume.h','menu_titles.cpp','controls_screen.cpp','controls_screen.h','netplay_session.cpp','netplay_session.h','game_editor.cpp','game_editor.h','hud_editor.cpp','gameplay_editor.cpp','demo_courses.cpp','demo_courses.h','jailbreak_you.cpp','jailbreak_you.h','editor_page.h','course_names.h','owner_assets.c','owner_assets.h','rider_model.h','showroom.cpp','stall_hunter.cpp','solo_modes.cpp','solo_modes.h','hd_draw.h','route_test.cpp','route_test.h','showroom.h','rider_takeover.cpp','mouse_menus.cpp','mouse_menus.h','online_screen.cpp','online_screen.h','online_link.h','menu_canvas.h','disc_reader.h','mdec_image.h','mpeg_tables.h','hd_font_data.h','model_detail.h','achievements.h','gfx_options.h','cheat_codes.h','cheats_runtime.h','game_icon.h']:shutil.copy2(package/'source'/name,source/name)
+    for name in ['native_guard.c','native_kernel.c','rider_enhancements.cpp','rider_enhancements.h','rider_menu.cpp','pc_services.cpp','pc_services.h','discord_presence.cpp','discord_presence.h','custom_music.cpp','custom_music.h','native_ui.cpp','native_ui.h','taunt_voices.cpp','taunt_voices.h','mod_assets.cpp','mod_assets.h','quick_resume.cpp','quick_resume.h','menu_titles.cpp','controls_screen.cpp','controls_screen.h','netplay_session.cpp','netplay_session.h','game_editor.cpp','game_editor.h','hud_editor.cpp','gameplay_editor.cpp','demo_courses.cpp','demo_courses.h','jailbreak_you.cpp','jailbreak_you.h','editor_page.h','course_names.h','owner_assets.c','owner_assets.h','rider_model.h','showroom.cpp','stall_hunter.cpp','solo_modes.cpp','solo_modes.h','big_game_titles.h','hd_draw.h','route_test.cpp','route_test.h','showroom.h','rider_takeover.cpp','mouse_menus.cpp','mouse_menus.h','online_screen.cpp','online_screen.h','online_link.h','menu_canvas.h','disc_reader.h','rr3d_riders.h','rr3d_race.h','mesh_fast.h','mdec_image.h','mpeg_tables.h','hd_font_data.h','model_detail.h','achievements.h','gfx_options.h','cheat_codes.h','cheats_runtime.h','game_icon.h']:shutil.copy2(package/'source'/name,source/name)
     # Linux builds: the small Windows-call layer (runtime-CMakeLists.txt uses it only off Windows).
     if os.name!='nt':
      (source/'linux-compat').mkdir(exist_ok=True)
@@ -289,6 +296,9 @@ default_enabled=true
     # time zone building soon after a release, or with a wrong clock, got stuck at the build step.
     # No source here is newer than now.
     no_future_times(source,package)
+    # Phones (tools/build_on_phone.py, Termux): only the generated game code and this project are
+    # needed; tools/build_android.py compiles them for the phone. Unset for every PC setup.
+    if os.environ.get('RR_GENERATE_ONLY')=='1':return None,'generated only'
     build=store/'runtime-build'
     jobs=EACH if args.netplay_libs else JOBS
     label=f'Building your native game{" and its online version" if args.netplay_libs else ""}'
@@ -299,6 +309,9 @@ default_enabled=true
     # Speed profile (recipe/game.profdata, see runtime-CMakeLists.txt); RR_BUILD_PGO=gen
     # builds the instrumented trainer (tools/pgo_train_public.py), =off builds without.
     pgo_mode=os.environ.get('RR_BUILD_PGO','use');profile=package/'recipe'/'game.profdata'
+    # Compiled from a copy in the data folder: ccache counts the profile's path as well as its content, so
+    # an update unpacked into a new folder would compile all of the game code again.
+    if profile.is_file():shutil.copy2(profile,source/'game.profdata');profile=source/'game.profdata'
     pgo_args=['-DRR_PGO_GENERATE='+('ON' if pgo_mode=='gen' else 'OFF'),'-DRR_PGO_USE='+(str(profile) if pgo_mode=='use' and profile.is_file() else '')]
     # --fresh: a build folder from an older release keeps that release's option defaults otherwise
     # (1.0's RR_TEXTURE_CORRECTION_FULL=OFF left upgraders without Precise vertices and with a
@@ -318,6 +331,8 @@ default_enabled=true
         # A PC with OpenSSL installed (CachyOS, issue 22 Nov) has it found in /usr, outside the
         # sysroot clang compiles against: 'openssl/evp.h' file not found. Never look for it.
         configure+=['-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE']
+    global SHARED
+    SHARED=bool(args.netplay_libs) and (toolbin/('ccache'+X)).is_file() and not os.environ.get('CCACHE_DISABLE')
     online=threading.Thread(target=build_online,args=(configure,toolbin,framework,env))
     try:progress=Progress([(build,'offline',None)]+([(store/'runtime-netplay-build','online',online)] if args.netplay_libs else []),2*EACH if args.netplay_libs else JOBS,label)
     except (OSError,ValueError,KeyError):progress=None   # no reference times: the launcher's moving bar
@@ -325,9 +340,11 @@ default_enabled=true
     if progress:progress.start()
     try:
         run([*configure,'-B',build],env=env)
+        if SHARED:build_target(toolbin,build,env,JOBS,target='rr-fast-gen');GAME_CODE.set()
         build_target(toolbin,build,env,jobs)
         runtime=stage_runtime(build,toolbin,framework)
     finally:
+        GAME_CODE.set()   # also when the offline build failed: the online one never waits for ever
         online.join()
         if progress:progress.done.set();progress.join()
     return runtime,'compiled from installed game data'
@@ -352,6 +369,7 @@ def build_online(configure,toolbin,framework,env):
         fingerprint=online_fingerprint();build=store/'runtime-netplay-build'
         with (store/'build-online.log').open('w',encoding='utf-8',buffering=1) as out:
             run([*configure,'-B',build,'-DRR_NETPLAY=ON','-DRECOMP_NET_ROOT='+str(required(libs/'recomp-net')),'-DRECOMP_RBENGINE_ROOT='+str(required(libs/'rbengine')),'-DRR_BUILD_FINGERPRINT='+fingerprint],env=env,out=out)
+            if SHARED:GAME_CODE.wait()
             build_target(toolbin,build,env,EACH,out)
             stage_runtime(build,toolbin,framework,'runtime-netplay',out)
         cache=(build/'CMakeCache.txt').read_text(errors='replace')
@@ -378,6 +396,7 @@ try:
     # user's installed files rather than silently adopting an older backend.
     framework=required(workspace/'work/upstream/psxrecomp');recompiler=required(workspace/('work/build-framework/psxrecomp-game'+X));bios=required(baseline/'bios/openbios.bin')
     runtime,origin=compile_local(exe,cue,image_hash,toolbin,framework,recompiler,bios)
+    if runtime is None:status('Game code generated for the Android build.');sys.exit(0)
     receipt={'schema':1,'created':time.strftime('%Y-%m-%d %H:%M:%S'),'game_executable_sha256':EXE_HASH,'installed_disc_sha256':image_hash,'runtime_sha256':digest(runtime),'framework_revision':FRAMEWORK_REVISION,'origin':origin,'original_disc_required_again':False,'distributed_game_data_or_backend':False,'presentation_adapter':'rr-pc-1.2','game_build_id':GAME_BUILD_ID,'timing':'fast','precision_instrumentation':False,'pc_services_source_sha256':digest(package/'source/pc_services.cpp'),'discord_source_sha256':digest(package/'source/discord_presence.cpp'),'presentation_source_sha256':digest(package/'source/rider_enhancements.cpp'),'in_game_menu_source_sha256':digest(package/'source/rider_menu.cpp')}
     receipt['custom_music_source_sha256']=digest(package/'source/custom_music.cpp')
     receipt['hd_ui_source_sha256']=digest(package/'source/native_ui.cpp')

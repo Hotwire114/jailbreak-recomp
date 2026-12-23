@@ -54,6 +54,7 @@ foreach(_unit dirty_ram_interp spu gpu_gl_renderer gpu psx_cycles interrupts mem
 endforeach()
 list(FILTER _sources EXCLUDE REGEX "[/\\]duckstation_texture_pack[.]cpp$")
 list(FILTER _sources EXCLUDE REGEX "[/\\]pgxp[.]cpp$")
+list(FILTER _sources EXCLUDE REGEX "[/\\]gte[.]cpp$")
 list(FILTER _sources EXCLUDE REGEX "[/\\]debug_server[.]c$")
 # OpenBIOS_dispatch.c: exact filter in front of the BIOS-table search (bios_dispatch_fast.py).
 list(FILTER _sources EXCLUDE REGEX "[/\\]OpenBIOS_dispatch[.]c$")
@@ -98,6 +99,43 @@ rr_recipe(audio_drc.py recomp_audio_drc.h recomp_audio_drc.h)
 rr_recipe(render_fast.py render_thread.c render_fast.c)
 # Trampoline: skip BIOS-table searches that must miss (bios_dispatch_fast.py, PROGRESS-0.15-lowend.md).
 rr_recipe(bios_dispatch_fast.py ../../generated/OpenBIOS_dispatch.c OpenBIOS_dispatch_fast.c)
+# OpenGL ES 3.0 renderer for Android (gles_port.py, PROGRESS-android.md): rewrites the two
+# generated copies above in place. Off for Windows and Linux; RR_GLES=ON tests it on Linux.
+option(RR_GLES "OpenGL ES 3.0 renderer (Android)" OFF)
+if(RR_GLES OR ANDROID)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gles_port.py")
+  foreach(_g "renderer;gpu_presentation.c" "main;race_pacing.cpp")
+    list(GET _g 0 _kind)
+    list(GET _g 1 _file)
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/gles_port.py"
+      ${_kind} "${CMAKE_CURRENT_BINARY_DIR}/${_file}" COMMAND_ERROR_IS_FATAL ANY)
+  endforeach()
+endif()
+if(ANDROID)
+  # Android (android_port.py): fibers without ucontext; the game is libmain.so, which SDL's
+  # Java activity loads, and draws with the phone's OpenGL ES.
+  get_target_property(_srcs rr-game SOURCES)
+  list(FILTER _srcs EXCLUDE REGEX "[/\\]psx_fiber[.]c$")
+  set_property(TARGET rr-game PROPERTY SOURCES "${_srcs}")
+  execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/android_port.py" fibers
+    "${PSXRECOMP_ROOT}/runtime/src/psx_fiber.c" "${CMAKE_CURRENT_BINARY_DIR}/psx_fiber_android.c"
+    COMMAND_ERROR_IS_FATAL ANY)
+  target_sources(rr-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/psx_fiber_android.c" android/android_touch.c)   # + on-screen touch pad
+  target_link_libraries(rr-game PRIVATE GLESv3 EGL android log)
+  target_link_options(rr-game PRIVATE -shared -Wl,-soname,libmain.so)
+  # Executables compile -fPIE, which a shared library cannot use: -fPIC last on every target,
+  # once all targets exist (end of this directory).
+  function(rr_android_pic)
+    get_property(_tg DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_t ${_tg})
+      get_target_property(_ty ${_t} TYPE)
+      if(_ty MATCHES "STATIC_LIBRARY|OBJECT_LIBRARY|EXECUTABLE")
+        target_compile_options(${_t} PRIVATE -fPIC)
+      endif()
+    endforeach()
+  endfunction()
+  cmake_language(DEFER CALL rr_android_pic)
+endif()
 # memory.c (fast race stores) in release mode: debugger-only per-store trace
 # rings off, main-RAM load fast paths on. No struct layout depends on
 # PSX_NO_DEBUG_TOOLS.
@@ -107,6 +145,10 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/mem
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/memory_release.c"
   "#define PSX_NO_DEBUG_TOOLS 1\n#include \"${CMAKE_CURRENT_BINARY_DIR}/memory_fast.c\"\n")
 target_sources(rr-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/memory_release.c")
+# gte.cpp in release mode: no 28 MB developer log of every projected point.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gte_release.cpp"
+  "#define PSX_NO_DEBUG_TOOLS 1\n#include \"${PSXRECOMP_ROOT}/runtime/src/gte.cpp\"\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/mesh_fast.h\"\n")
+target_sources(rr-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gte_release.cpp")
 
 # Direct calls between the game's compiled functions (direct_calls.py, PROGRESS-0.15-lowend.md):
 # their helpers read the interpreter's IRQ-pump, span and trace state, so they go into its copy.
@@ -186,6 +228,8 @@ endif()
 # No symbol table either: it names CMake's per-folder object paths (and the game never reads it).
 if(WIN32)
   target_link_options(rr-game PRIVATE "-Wl,--no-insert-timestamp" "-Wl,--build-id=none" "-Wl,--strip-all")
+elseif(ANDROID)   # symbols kept for profiling (simpleperf); the APK packer strips its copy
+  target_link_options(rr-game PRIVATE "-Wl,--build-id=none")
 else()
   target_link_options(rr-game PRIVATE "-Wl,--build-id=none" "-Wl,--strip-all")
 endif()
@@ -281,5 +325,7 @@ target_link_options(rr-game PRIVATE "-Wl,--wrap=func_8002CDC8" "-Wl,--wrap=func_
  "-Wl,--wrap=SDL_GL_SwapWindow" "-Wl,--wrap=gpu_vblank_tick" "-Wl,--wrap=spu_write"
  "-Wl,--wrap=SDL_CreateWindow"
  "-Wl,--wrap=SDL_PollEvent" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=gl_renderer_init_context")
-target_link_libraries(rr-game PRIVATE pthread rt)
+if(NOT ANDROID)   # bionic: pthread and rt are part of libc
+  target_link_libraries(rr-game PRIVATE pthread rt)
+endif()
 endif()

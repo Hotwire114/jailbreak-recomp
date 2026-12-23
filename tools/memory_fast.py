@@ -29,6 +29,20 @@ uses stock CPU timing while the VBlank IRQ is masked.
 memory.c is compiled in release mode (PSX_NO_DEBUG_TOOLS), as before.
 """
 
+# Host bytes of a guest range that lies whole in main RAM, the scratchpad or allocated mod memory (source/mesh_fast.h).
+SPAN = r'''
+uint8_t *rr_guest_span(uint32_t addr, uint32_t bytes) {
+    const uint32_t phys = addr & 0x1FFFFFFFu; uint32_t off;
+    if (addr >= 0xC0000000u || !bytes || bytes > 0x100000u) return NULL;
+    if (phys >= 0x1F800000u && phys - 0x1F800000u <= SCRATCHPAD_SIZE - bytes && bytes <= SCRATCHPAD_SIZE) return &scratchpad[phys - 0x1F800000u];
+    if (mod_memory_offset(phys, bytes, &off)) return &mod_memory[off];
+    if (phys < 0x10000u || phys >= 0x00800000u || phys + bytes > 0x00800000u) return NULL;
+    off = psx_ram_canonical_offset(phys);
+    if (psx_ram_canonical_offset(phys + bytes - 1u) != off + bytes - 1u) return NULL;
+    return &ram[off];
+}
+'''
+
 FAST_STORES = r'''
 
 /* ---- Road Rash fast stores (RoadRashJailbreak/tools/memory_fast.py) ---- */
@@ -84,7 +98,88 @@ void rr_fast_write_byte(uint32_t addr, uint8_t val) {
     if (*p != val) g_rr_store_changes++;
     *p = val;
 }
+
+/* Stores of the race-only copies (fast_timing.py make_lean): called directly, and the common
+ * cases (scratchpad, and RAM pages that hold no code and are already marked as written) take one
+ * combined test each. Everything else goes through the lean stores above. */
+static inline __attribute__((always_inline)) uint8_t *rr_lean_store_target(uint32_t addr, uint32_t width) {
+    extern void (*g_overlay_flush_pending_cycles)(void);
+    const uint32_t phys = addr & 0x1FFFFFFFu;
+    if (__builtin_expect(!g_rr_fast_lean | (g_psx_render_pass_active != 0) | (g_ls_mode != 0) | (g_ds_recording != 0) |
+                         (g_dma_exec_depth > 0) | (g_host_store_depth > 0) | (addr >= 0xC0000000u) |
+                         ((addr & (width - 1u)) != 0u) | (g_overlay_flush_pending_cycles != 0), 0) || cpu_store_isolated())
+        return NULL;
+    if (phys - 0x1F800000u <= 0x400u - width) return &scratchpad[phys - 0x1F800000u];
+    if (phys >= 0x00800000u) return NULL;
+    {
+        const uint32_t p = psx_phys_addr_store(addr), pg = p >> DIRTY_RAM_PAGE_SHIFT, w = pg >> 5, b = 1u << (pg & 31u);
+        if (p < DIRTY_RAM_KERNEL_TRACK_BYTES || p > RAM_LIVE - width || p == D44_PHYS || phys == RR_BG_STATE_PHYS) return NULL;
+        if ((g_dirty_ram_exec_page_bitmap[w] | overlay_watch_bitmap[w]) & b) return NULL;
+        if (text_ref_image && p < text_ref_hi && p + width > text_ref_lo && !(text_modified_bitmap[w] & b)) return NULL;
+        return &ram[p];
+    }
+}
+void rr_lean_write_word(uint32_t addr, uint32_t val) {
+    uint8_t *p = rr_lean_store_target(addr, 4u); uint32_t old;
+    if (__builtin_expect(!p, 0)) { rr_fast_write_word(addr, val); return; }
+    g_guest_store_count++;
+    memcpy(&old, p, 4); g_rr_store_changes += old != val;
+    memcpy(p, &val, 4);
+}
+void rr_lean_write_half(uint32_t addr, uint16_t val) {
+    uint8_t *p = rr_lean_store_target(addr, 2u); uint16_t old;
+    if (__builtin_expect(!p, 0)) { rr_fast_write_half(addr, val); return; }
+    g_guest_store_count++;
+    memcpy(&old, p, 2); g_rr_store_changes += old != val;
+    memcpy(p, &val, 2);
+}
+void rr_lean_write_byte(uint32_t addr, uint8_t val) {
+    uint8_t *p = rr_lean_store_target(addr, 1u);
+    if (__builtin_expect(!p, 0)) { rr_fast_write_byte(addr, val); return; }
+    g_guest_store_count++;
+    g_rr_store_changes += *p != val;
+    *p = val;
+}
+
+/* OV_MEMO (19 Dec 2026): which compiled function is resident at an overlay address. The proof walks
+ * a hash table, the entry, its variant, the code ranges, their page generations and the match cache:
+ * about seven cache misses, at every overlay call and return. The answer depends only on the bytes of
+ * the code ranges, and every change to them bumps a page generation, so an answer stays good while
+ * the sum over the pages it spans is unchanged (generations only increase; a reset clears the memo). */
+typedef struct { void *fn; uint32_t addr, first, pages, sum; } RROvMemo;
+#define RR_OV_MEMO_SIZE 4096u
+static RROvMemo s_rr_ov_memo[RR_OV_MEMO_SIZE];
+static inline uint32_t rr_ov_memo_slot(uint32_t addr) { return ((addr >> 2) ^ (addr >> 14)) & (RR_OV_MEMO_SIZE - 1u); }
+static inline uint32_t rr_ov_memo_sum(uint32_t first, uint32_t pages) {
+    uint32_t sum = 0u;
+    for (uint32_t i = 0; i < pages; i++) sum += overlay_page_gen[first + i];
+    return sum;
+}
+void rr_ov_memo_clear(void) { memset(s_rr_ov_memo, 0, sizeof(s_rr_ov_memo)); }
+void *rr_ov_memo_get(uint32_t addr) {
+    const RROvMemo *m = &s_rr_ov_memo[rr_ov_memo_slot(addr)];
+    if (m->addr != addr || !m->fn || m->sum != rr_ov_memo_sum(m->first, m->pages)) return NULL;
+    return m->fn;
+}
+void rr_ov_memo_put(uint32_t addr, void *fn, const uint32_t *lo_len_pairs, uint32_t count) {
+    uint32_t lo = 0xFFFFFFFFu, hi = 0u;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off = 0u, len = lo_len_pairs[i * 2u + 1u];
+        if (!len || !psx_ram_resolve(lo_len_pairs[i * 2u], len, &off)) return;
+        if (off < lo) lo = off;
+        if (off + len - 1u > hi) hi = off + len - 1u;
+    }
+    if (lo > hi || hi >= RAM_LIVE) return;
+    lo >>= DIRTY_RAM_PAGE_SHIFT; hi >>= DIRTY_RAM_PAGE_SHIFT;
+    if (hi - lo >= 8u) return;   /* spread code keeps the full proof */
+    RROvMemo *m = &s_rr_ov_memo[rr_ov_memo_slot(addr)];
+    m->fn = fn; m->addr = addr; m->first = lo; m->pages = hi - lo + 1u; m->sum = rr_ov_memo_sum(lo, hi - lo + 1u);
+}
 '''
+
+# A reset zeroes the page generations: the memo's sums would no longer tell changes apart.
+RESET_OLD = "    memset(overlay_page_gen, 0, sizeof(overlay_page_gen));\n"
+RESET_NEW = RESET_OLD + "    { extern void rr_ov_memo_clear(void); rr_ov_memo_clear(); }   /* RR (memory_fast.py OV_MEMO) */\n"
 
 IMASK_OLD = ("    i_mask = next;\n"
              "    imask_trace_record(old, i_mask, width);\n")
@@ -150,6 +245,9 @@ def extend(src):
     if src.count('text_modified_bitmap[page >> 5] |= (1u << (page & 31u));') != 1:
         raise RuntimeError('memory_fast: text_modified_bitmap is set somewhere new; review TEXT_GUARD')
     src = src.replace(TEXT_GUARD_OLD, TEXT_GUARD_NEW)
+    if src.count(RESET_OLD) != 1 or len([l for l in src.split('\n') if 'overlay_page_gen[' in l and '++' not in l and 'static' not in l and 'sum +=' not in l]):
+        raise RuntimeError('memory_fast: the page generations are reset or set somewhere new; review OV_MEMO')
+    src = src.replace(RESET_OLD, RESET_NEW)
     if src.count(IMASK_OLD) != 1:
         raise RuntimeError(f'memory_fast: expected one I_MASK write, found {src.count(IMASK_OLD)}')
     src = src.replace(IMASK_OLD, IMASK_NEW)
@@ -171,7 +269,7 @@ def extend(src):
                    'void psx_write_byte(uint32_t addr, uint8_t val)'):
         if src.count(needle) != 1:
             raise RuntimeError(f'memory_fast: expected one match for {needle!r}, found {src.count(needle)}')
-    return src.rstrip('\n') + '\n' + FAST_STORES
+    return src.rstrip('\n') + '\n' + FAST_STORES + SPAN
 
 if __name__ == '__main__':
     import pathlib, sys

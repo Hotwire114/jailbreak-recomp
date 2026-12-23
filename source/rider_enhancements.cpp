@@ -30,11 +30,16 @@
 extern "C" void __real_func_8002CDC8(CPUState*);
 extern "C" void __real_debug_server_cyc_observe(uint32_t);
 extern "C" CPUState* debug_cpu_ptr;
+namespace rrpc{void match_solo_observe(uint32_t pc,CPUState*c);void roadside_observe(uint32_t pc,CPUState*c);void lists_observe(uint32_t pc,CPUState*c);}   // pc_services.cpp
 extern "C" uint8_t* memory_get_ram_ptr(void);
 static rrpc::RiderOptions options;static bool initialized;
 static wchar_t options_path[32768],launcher_path[32768];
 struct FontSpan {uint32_t sp,start,arena;int x,y;};
 static FontSpan spans[16];
+// [riders] keys of the game-only look kinds (owner_assets.h RR_LOOK_JACKET..), with the seat after.
+static const wchar_t*rr_look_key(int k){static const wchar_t*keys[]={L"jacket",L"trousers",L"gloves",L"boots",L"helmet",L"skin",L"jacketpat",L"trouserspat",L"helmetpat",L"barsfor",
+    L"lifefull",L"lifemid",L"lifelow",L"lifeflash",L"bikefull",L"bikemid",L"bikelow",L"bikeflash"};
+    static_assert(sizeof keys/sizeof*keys==RR_LOOK_ALL-RR_LOOK_KINDS,"one key a kind");return k>=RR_LOOK_KINDS&&k<RR_LOOK_ALL?keys[k-RR_LOOK_KINDS]:L"";}
 static bool name_valid(const char*s){
     size_t n=std::strlen(s);if(!n||n>8)return false;bool letter=false;
     for(size_t i=0;i<n;i++){char c=s[i];if(c!=' ')letter=true;
@@ -58,19 +63,26 @@ static void load_options(){
     options.large=GetPrivateProfileIntW(L"hud",L"larger_text",0,options_path)!=0;
     options.random_riders=GetPrivateProfileIntW(L"riders",L"random",0,launcher_path)!=0;   // Time Trial's random riders, off by default
     for(int i=0;i<2;i++){const wchar_t*keys[]={L"paint",L"tag",L"outfit",L"colour"};int*values[]={options.paint,options.tag,options.outfit,options.colour};
-        for(int k=0;k<RR_LOOK_KINDS;k++){wchar_t key[12];swprintf(key,12,L"%ls%d",keys[k],i+1);int v=GetPrivateProfileIntW(L"riders",key,0,launcher_path);values[k][i]=v>0&&v<rr_look_count(k)?v:0;}}
+        for(int k=0;k<RR_LOOK_KINDS;k++){wchar_t key[12];swprintf(key,12,L"%ls%d",keys[k],i+1);int v=GetPrivateProfileIntW(L"riders",key,0,launcher_path);values[k][i]=v>0&&v<rr_look_count(k)?v:0;}
+        for(int k=RR_LOOK_KINDS;k<RR_LOOK_ALL;k++){wchar_t key[16];swprintf(key,16,L"%ls%d",rr_look_key(k),i+1);int v=GetPrivateProfileIntW(L"riders",key,0,launcher_path);options.more[k-RR_LOOK_KINDS][i]=rr_look_valid(k,v)?v:0;}
+        // Saved before Colours had Custom (17 Dec): part colours over Original become Custom.
+        bool parts=false;for(int k=RR_LOOK_JACKET;k<=RR_LOOK_HELMET2;k++)if(options.more[k-RR_LOOK_KINDS][i])parts=true;
+        if(parts&&!options.colour[i])for(int v=1;v<rr_look_count(RR_LOOK_COLOUR);v++)if(rr_colour_custom(v)){options.colour[i]=v;break;}}
     for(unsigned i=0;i<2;i++){
         wchar_t text[64],key[8];swprintf(key,8,L"name%u",i+1);
         GetPrivateProfileStringW(L"riders",key,i?L"Player2":L"Player1",text,64,options_path);size_t len=wcslen(text);
-        if(len>8)continue;bool ascii=true;for(size_t j=0;j<len;j++){if(text[j]>127)ascii=false;options.name[i][j]=(char)text[j];}
-        if(!ascii||!name_valid(options.name[i]))options.name[i][0]=0;
+        bool ascii=len<=8;for(size_t j=0;ascii&&j<len;j++){if(text[j]>127)ascii=false;options.name[i][j]=(char)text[j];}
+        // Blank (the phone app's first settings) or not usable: the default. save_rider_options refuses
+        // a name like that, and with it every other change (Rider look's Left / Right, 19 Dec).
+        if(!ascii||!name_valid(options.name[i])){std::memset(options.name[i],0,9);std::strcpy(options.name[i],i?"Player2":"Player1");}
     }
     // Online: both seats' names, voices and looks and the host's larger labels,
     // from the session setup both PCs exchanged (netplay_session.cpp).
     if(rrpc::netplay())if(const auto*s=rrpc::net_session()){
         options.names=s->seat[0].rename||s->seat[1].rename;
         for(int i=0;i<2;i++){const auto&seat=s->seat[i];std::memset(options.name[i],0,9);if(seat.rename)std::memcpy(options.name[i],seat.name,9);
-            options.voice[i]=seat.voice;options.paint[i]=seat.paint;options.tag[i]=seat.tag;options.outfit[i]=seat.outfit;options.colour[i]=seat.colour;}
+            options.voice[i]=seat.voice;options.paint[i]=seat.paint;options.tag[i]=seat.tag;options.outfit[i]=seat.outfit;options.colour[i]=seat.colour;
+            for(auto&m:options.more)m[i]=0;for(int k=0;k<RR_LOOK_OUTFIT_COLOURS;k++)options.more[k][i]=seat.part[k];}   // the HUD bars' colours are not exchanged: off online
         if(s->larger_text>=0)options.large=s->larger_text!=0;
     }
     rrpc::native_ui_config(options.menu,options.hd);
@@ -94,7 +106,8 @@ bool save_rider_options(const RiderOptions&next){
         ok=WritePrivateProfileStringW(L"riders",L"rename",next.names?L"1":L"0",path)&&ok;
         ok=WritePrivateProfileStringW(L"riders",L"random",next.random_riders?L"1":L"0",path)&&ok;
         for(int i=0;i<2;i++){const wchar_t*keys[]={L"paint",L"tag",L"outfit",L"colour"};const int*values[]={next.paint,next.tag,next.outfit,next.colour};
-            for(int k=0;k<RR_LOOK_KINDS;k++){wchar_t key[12],value[12];swprintf(key,12,L"%ls%d",keys[k],i+1);swprintf(value,12,L"%d",values[k][i]);ok=WritePrivateProfileStringW(L"riders",key,value,path)&&ok;}}
+            for(int k=0;k<RR_LOOK_KINDS;k++){wchar_t key[12],value[12];swprintf(key,12,L"%ls%d",keys[k],i+1);swprintf(value,12,L"%d",values[k][i]);ok=WritePrivateProfileStringW(L"riders",key,value,path)&&ok;}
+            for(int k=RR_LOOK_KINDS;k<RR_LOOK_ALL;k++){wchar_t key[16],value[12];swprintf(key,16,L"%ls%d",rr_look_key(k),i+1);swprintf(value,12,L"%d",next.more[k-RR_LOOK_KINDS][i]);ok=WritePrivateProfileStringW(L"riders",key,value,path)&&ok;}}
         for(unsigned i=0;i<2;i++){wchar_t key[8],text[9]{};swprintf(key,8,L"name%u",i+1);for(unsigned j=0;next.name[i][j];j++)text[j]=next.name[i][j];ok=WritePrivateProfileStringW(L"riders",key,text,path)&&ok;}
         // Flushing a profile cache has no string-copy result to validate.
         WritePrivateProfileStringW(nullptr,nullptr,nullptr,path);
@@ -234,6 +247,10 @@ static void record_name_entry(uint32_t origin){
 //  player chose stays): see dress_rider. Both rider models have the same
 //  17/17/12/4 parts per LOD.
 extern "C" void gpu_write_gp0(uint32_t);
+// Our textures and palettes go to the graphics chip only between the game's own uploads (gpu_geometry.py GP0_FREE);
+// otherwise the caller leaves everything as it is and does it next frame.
+extern "C" int rr_gp0_free(void);
+static bool upload_ok(){if(rr_gp0_free())return true;psx_mod_counter_add("rr.look.upload_waits",1);return false;}
 extern "C" int gl_renderer_cpu_auth_dual(void);
 extern "C" void gl_renderer_restage_vram_after_savestate(void);
 // Palette rows and texture pages are only ever uploaded: read from gpu.c's array, no renderer sync (gpu_geometry.py VRAM_PEEK_CPU).
@@ -306,6 +323,7 @@ static void unpaint_bike(uint32_t rec){
     Seen&c=seen[rec==seat_record(0)?0:1];if(!c.valid||c.rec!=rec)return;
     uint16_t now[128];for(unsigned i=0;i<128;i++)now[i]=gpu_vram_peek_cpu(c.x+(int)i,c.y);
     if(!std::memcmp(now,c.original,256)||std::memcmp(now,c.written,256))return;
+    if(!upload_ok())return;
     gpu_write_gp0(0xA0000000u);gpu_write_gp0((uint32_t)c.y<<16|(uint32_t)c.x);gpu_write_gp0(1u<<16|128u);
     for(unsigned i=0;i<128;i+=2)gpu_write_gp0(c.original[i]|(uint32_t)c.original[i+1]<<16);
     std::memcpy(c.written,c.original,256);psx_mod_counter_add("rr.look.paint_restores",1);
@@ -319,13 +337,16 @@ static void paint_bike(uint32_t rec,unsigned players,int hue){
     Seen&c=seen[rec==seat_record(0)?0:1];uint16_t now[128],want[128];
     for(unsigned i=0;i<m;i++)now[i]=gpu_vram_peek_cpu(x+(int)i,y);
     unsigned index=(uint16_t)half(rec+0x4A);
+    // Another texture on the same palette (the showroom's Kaffe bike): the game's own colours stay the original.
+    const bool retex=c.valid&&c.rec==rec&&c.x==x&&c.y==y&&c.index!=index&&!std::memcmp(now,c.written,m*2);
     if(!c.valid||c.rec!=rec||c.x!=x||c.y!=y||c.index!=index||std::memcmp(now,c.written,m*2)){
-        static unsigned use[256];c={rec,x,y,index,{},{},{},false};std::memcpy(c.original,now,m*2);   // the game's own palette
-        if(!bike_texels(rec,use)||!paint_mask(now,m,use,c.mask)){std::memcpy(c.written,now,m*2);c.valid=true;psx_mod_counter_add("rr.look.paint_none",1);return;}
+        static unsigned use[256];uint16_t own[128];std::memcpy(own,retex?c.original:now,m*2);c={rec,x,y,index,{},{},{},false};std::memcpy(c.original,own,m*2);   // the game's own palette
+        if(!bike_texels(rec,use)||!paint_mask(c.original,m,use,c.mask)){std::memcpy(c.written,now,m*2);c.valid=true;psx_mod_counter_add("rr.look.paint_none",1);return;}
         c.valid=true;psx_mod_counter_add("rr.look.paint_masks",1);
     }
     bool same=true;
-    for(unsigned i=0;i<m;i++){want[i]=c.mask[i]?paint_entry(now[i],hue):now[i];same=same&&want[i]==now[i];}
+    for(unsigned i=0;i<m;i++){want[i]=c.mask[i]?paint_entry(c.original[i],hue):c.original[i];same=same&&want[i]==now[i];}
+    if(!same&&!upload_ok())return;
     std::memcpy(c.written,want,m*2);
     if(same)return;
     gpu_write_gp0(0xA0000000u);gpu_write_gp0((uint32_t)y<<16|(uint32_t)x);gpu_write_gp0(1u<<16|m);
@@ -356,9 +377,13 @@ static void paint_bike_scheme(uint32_t rec,unsigned players,int scheme){
     Seen&c=seen[rec==seat_record(0)?0:1];uint16_t now[128],want[128];
     for(unsigned i=0;i<m;i++){now[i]=gpu_vram_peek_cpu(x+(int)i,y);want[i]=gpu_vram_peek_cpu(sx+(int)i,sy);}
     const unsigned index=(uint16_t)half(rec+0x4A);
-    if(!c.valid||c.rec!=rec||c.x!=x||c.y!=y||c.index!=index||std::memcmp(now,c.written,m*2)){c={rec,x,y,index,{},{},{},true};std::memcpy(c.original,now,m*2);}   // the game's own palette
+    const bool retex=c.valid&&c.rec==rec&&c.x==x&&c.y==y&&c.index!=index&&!std::memcmp(now,c.written,m*2);   // as paint_bike
+    if(!c.valid||c.rec!=rec||c.x!=x||c.y!=y||c.index!=index||std::memcmp(now,c.written,m*2)){uint16_t own[128];std::memcpy(own,retex?c.original:now,m*2);c={rec,x,y,index,{},{},{},true};std::memcpy(c.original,own,m*2);}   // the game's own palette
+    // What is plain black on the bike stays black (22 Dec: two schemes have a colour there, a square round each exhaust).
+    for(unsigned i=0;i<m;i++)if(!shade(c.original[i]).v)want[i]=c.original[i];
+    const bool same=!std::memcmp(now,want,m*2);if(!same&&!upload_ok())return;
     std::memcpy(c.written,want,m*2);
-    if(!std::memcmp(now,want,m*2))return;
+    if(same)return;
     gpu_write_gp0(0xA0000000u);gpu_write_gp0((uint32_t)y<<16|(uint32_t)x);gpu_write_gp0(1u<<16|m);
     for(unsigned i=0;i<m;i+=2)gpu_write_gp0(want[i]|(uint32_t)(i+1<m?want[i+1]:0)<<16);
     psx_mod_counter_add("rr.look.scheme_writes",1);
@@ -379,7 +404,11 @@ static void paint_bike_scheme(uint32_t rec,unsigned players,int scheme){
 //  texture page 0x9E (x 896, y 436, 64x60 words; empty in every race and menu
 //  VRAM dump checked, and written only while it is empty or already holds the
 //  sheet) and the unused table entry 19 (id 255) points at it. His own 128
-//  colours go into the player's palette slot, so the Colours row does not apply.
+//  colours go into the player's palette slot: his sheet is drawn for them, not
+//  for the gangs' palettes, so Colours tints his own colours to the chosen
+//  scheme's main colour instead (skin and black kept; a grey scheme greys him).
+//  A two-player race fills that slot with traffic: there his sheet goes where the
+//  Road Rash 3D riders' do (rr3d_race.h rr3d_spaz).
 static const wchar_t*disc_path(){
     static wchar_t path[32768];if(!path[0]){wchar_t exe[32768];DWORD n=GetModuleFileNameW(nullptr,exe,32768);wchar_t*s=n?wcsrchr(exe,L'\\'):nullptr;if(!s)return nullptr;wcscpy(s+1,L"..\\game-disc.bin");GetFullPathNameW(exe,32768,path,nullptr);}
     return path;
@@ -394,6 +423,7 @@ static int spaz_set(){
     for(int y=0;y<60&&(ours||empty);y++)for(int x=0;x<64;x++){const uint16_t v=gpu_vram_peek_cpu(X+x,Y+y),want=(uint16_t)(tex[y*128+2*x]|tex[y*128+2*x+1]<<8);if(v!=want)ours=false;if(v)empty=false;}
     if(!ours){
         if(!empty){psx_mod_counter_add("rr.look.spaz_no_room",1);return -1;}
+        if(!upload_ok())return -1;
         gpu_write_gp0(0xA0000000u);gpu_write_gp0((uint32_t)Y<<16|(uint32_t)X);gpu_write_gp0(60u<<16|64u);
         for(int i=0;i<128*60;i+=4)gpu_write_gp0((uint32_t)tex[i]|(uint32_t)tex[i+1]<<8|(uint32_t)tex[i+2]<<16|(uint32_t)tex[i+3]<<24);
         psx_mod_counter_add("rr.look.spaz_uploads",1);
@@ -404,12 +434,82 @@ static int spaz_set(){
     for(unsigned i=0;i<12;i++)if(byte_at(e+i)!=want[i])psx_mod_write_byte(e+i,want[i]);
     return 19;
 }
-static void dress_rider(uint32_t rec,unsigned players,unsigned seat,int outfit,int colour){
+#include "rr3d_race.h"   // Road Rash 3D riders (Players 1 and 2)
+// Big Game: your own bike in a race of another rank (owner, 20 Dec: "it doesn't keep hold of your bought bike and
+// just puts you on a LT bike"). A race loads only its own rank's bikes, so a Grunt bike had its own number and was
+// drawn as a Lieutenant's. The bike's mesh and sheet come from the player's disc (rr_showroom_bike), the mesh in mod
+// memory in a free entry of the model table, the sheet in the fourth slot of texture page 0x9F (x 960, y 436) with
+// table entry 20, written only while empty or already ours. One player, never online; AI riders keep theirs.
+static uint32_t own_bike_mem;constexpr uint32_t kOwnBikeBuf=0x2000;
+extern "C" void own_bike_reserve(void){if(!own_bike_mem&&!rrpc::netplay())own_bike_mem=psx_mod_memory_alloc(2*kOwnBikeBuf,16);}   // two buffers: a new bike goes into the one not being drawn. pc_services.cpp, at memory init
+// 1 in place, 0 not now (the picture is being drawn), -1 not possible.
+namespace rrpc{int own_bike(int rank,int kind,int sheet){
+    constexpr uint32_t ID=RR3D_MODEL_ID+2u,TID=RR3D_TEXTURE_ID+2u;constexpr int X=960,Y=436,ENT=20;
+    const uint32_t base=word(0x8005B3A0),table=word(0x8005B2E4);if(!own_bike_mem||netplay()||!range(base,16*0x448)||!range(table,34*12))return -1;
+    uint32_t a=0;for(unsigned i=0;i<16&&!a;i++)if(!(uint16_t)half(base+i*0x448+0xAC))a=base+i*0x448;
+    if(!a)return -1;const uint32_t now=word(a+0x60);if(now<0x800CE1B0u||now>=0x800CE1B0u+50*16||!range(word(a+4),24))return -1;
+    static int shown=-1;const int want=rank*8+kind*2+sheet;
+    if(word(now)==ID&&shown==want&&(uint16_t)half(a+0x4A)==ENT)return 1;
+    const unsigned char*tex=nullptr,*geo=nullptr;unsigned size=0;
+    if(!rr_showroom_bike(disc_path(),rank,kind,sheet,&tex,&geo,&size)||size+48>kOwnBikeBuf||(word(now)!=ID&&(lod_parts(now,0)<5||lod_parts(now,0)==~0u))){psx_mod_counter_add("rr.big.own_bike_no",1);return -1;}
+    uint32_t slot=0;for(unsigned i=0;i<50&&!slot;i++)if(word(0x800CE1B0u+16u*i)==ID)slot=0x800CE1B0u+16u*i;
+    for(int i=49;i>=0&&!slot;i--)if(!word(0x800CE1B0u+16u*i))slot=0x800CE1B0u+16u*i;
+    const uint32_t e=table+ENT*12,e18=table+18*12;if(!slot||(byte_at(e)!=0xFF&&byte_at(e)!=TID)){psx_mod_counter_add("rr.big.own_bike_no",1);return -1;}
+    // last: the sheet put there before. A new race clears the table entry but not the picture, and a different bike then
+    // found the place taken (21 Dec: the bike could not be changed on a second visit to the showroom).
+    static uint8_t last[128*60];static bool have_last=false;bool ours=true,empty=true,mine=have_last;
+    for(int y=0;y<60&&mine;y++)for(int x=0;x<64;x++)if(gpu_vram_peek_cpu(X+x,Y+y)!=(uint16_t)(last[y*128+2*x]|last[y*128+2*x+1]<<8)){mine=false;break;}
+    for(int y=0;y<60&&(ours||empty);y++)for(int x=0;x<64;x++){const uint16_t v=gpu_vram_peek_cpu(X+x,Y+y),w=(uint16_t)(tex[y*128+2*x]|tex[y*128+2*x+1]<<8);if(v!=w)ours=false;if(v)empty=false;}
+    if(!ours){
+        if(!empty&&!mine&&byte_at(e)!=TID){psx_mod_counter_add("rr.big.own_bike_no_room",1);return -1;}
+        if(!upload_ok())return 0;
+        gpu_write_gp0(0xA0000000u);gpu_write_gp0((uint32_t)Y<<16|(uint32_t)X);gpu_write_gp0(60u<<16|64u);
+        for(int i=0;i<128*60;i+=4)gpu_write_gp0(le32_at(tex+i));}
+    std::memcpy(last,tex,sizeof last);have_last=true;
+    const uint8_t ent[12]={(uint8_t)TID,3,0,180,0,0,(uint8_t)X,(uint8_t)(X>>8),0x9F,0x00,byte_at(e18+10),byte_at(e18+11)};
+    for(unsigned i=0;i<12;i++)if(byte_at(e+i)!=ent[i])psx_mod_write_byte(e+i,ent[i]);
+    // The mesh as the race loader leaves it: the header's and each part's own addresses, then the part list and the one level of detail.
+    std::vector<uint8_t> c(geo,geo+size);c.resize((size+3)&~3u);const uint32_t at=own_bike_mem+(word(slot)==ID&&word(slot+8)-own_bike_mem<kOwnBikeBuf?kOwnBikeBuf:0u),list=at+(uint32_t)c.size(),lods=list+20;
+    const auto put=[&](unsigned o,uint32_t v){for(int k=0;k<4;k++)c[o+k]=(uint8_t)(v>>8*k);};
+    const auto add=[&](unsigned chunk,unsigned o){const uint32_t v=le32_at(geo+chunk+o);if(v)put(chunk+o,v+at+chunk);};
+    for(unsigned o:{0x20u,0x24u,0x28u,0x2Cu,0x30u})add(0,o);
+    put(0x1C,TID);unsigned p=le32_at(geo+4);for(unsigned g=0;g<5&&p+0x18<=size;g++){add(p,0x14);psx_mod_write_word(list+4*g,at+p);p+=le32_at(geo+p+4);}
+    for(unsigned i=0;i<c.size();i+=4)psx_mod_write_word(at+i,le32_at(c.data()+i));
+    psx_mod_write_word(lods,at);psx_mod_write_word(lods+4,list);psx_mod_write_word(lods+8,p<size?at+p:0);
+    psx_mod_write_word(slot,ID);psx_mod_write_byte(slot+4,1);psx_mod_write_byte(slot+6,1);psx_mod_write_word(slot+8,lods);psx_mod_write_word(slot+12,0);
+    psx_mod_write_word(a+0x60,slot);psx_mod_write_half(a+0x4A,ENT);psx_mod_write_byte(a+8,0xFF);   // the game's LOD switch takes it up next frame
+    shown=want;psx_mod_counter_add("rr.big.own_bike",1);return 1;
+}}
+// A scheme's main hue (degrees), from its coloured entries (skin and tan left
+// out), weighted by colour strength; -1 when it has
+// none (greys).
+static int scheme_hue(const uint16_t*pal,unsigned m){
+    double w[36]{};bool any=false;
+    for(unsigned i=0;i<m;i++){const Shade s=shade(pal[i]);const int ch=s.v-s.mn;if(ch<4)continue;const double h=hue_of(s),sat=(double)ch/s.v;
+        if(h>=5&&h<=50&&sat>=.12&&sat<=.62)continue;w[(int)(h/10)%36]+=ch;any=true;}
+    if(!any)return -1;int best=0;for(int i=1;i<36;i++)if(w[i]>w[best])best=i;return best*10+5;}
+namespace parts{void ramp_paint(const uint16_t*src,uint16_t*out,int first,int n,uint32_t rgb,int ref=0);}
+// Outfit sheets that show skin, all in the palette's fourth band (entries 90-119):
+// DeSades grunt, lieutenant, captain, police, Spaz. The Kaffe Boys are covered head to foot.
+static bool shows_skin(uint32_t rider){const uint16_t set=(uint16_t)half(rider+0x4A);const uint32_t e=word(0x8005B2E4)+12u*set;
+    if(set>=64||!range(e,12))return false;const uint8_t id=byte_at(e);return id==1||id==2||id==3||id==56||id==RR_SPAZ_TEXTURE||rr3d_spaz_by(rider);}
+static void dress_rider(uint32_t rec,unsigned players,unsigned seat,int outfit,int colour,int skin){
     uint32_t base=word(0x8005B3A0),rider=word(rec+0x38);if(!range(rider,0x64)||!range(base,16*0x448))return;
     uint32_t r24=word(rider+0x24);if(!(r24&0x400)||(r24&0x800))return;
     int model=0,set=0,slot=-1,profile=0;bool dressed=rr_outfit_look(outfit,&model,&set,&slot,&profile)!=0,changed=false;
-    const uint16_t*spaz_pal=nullptr;
-    if(dressed&&set==RR_SPAZ_SET){set=spaz_set();if(set<0||!rr_spaz_look(disc_path(),nullptr,&spaz_pal))dressed=false,spaz_pal=nullptr,slot=-1;}
+    const uint16_t*spaz_pal=nullptr;const bool outfit_is_spaz=dressed&&set==RR_SPAZ_SET;
+    uint32_t rr3d_desc=0;   // Road Rash 3D rider (rr3d_race.h): its own model, sheet and colours; or Spaz's body copy
+    bool ours=false;        // Spaz in the two-player slot
+    if(outfit_is_spaz){set=spaz_set();if(set<0){set=rr3d_spaz(rider,players,seat,model,&rr3d_desc);ours=set>=0;}
+        if(set<0||!rr_spaz_look(disc_path(),nullptr,&spaz_pal))dressed=false,spaz_pal=nullptr,slot=-1;}
+    // A costume (owner, 23 Dec): a sheet of ours with its own colours on the game's body (rr3d_race.h rr3d_costume).
+    // Colours and the part rows recolour it through its part map, as they do a Road Rash 3D rider; it has no skin row.
+    const int costume=dressed&&set==RR_COSTUME_SET?rr_costume_index(outfit):-1;
+    if(dressed&&set==RR_COSTUME_SET){const uint16_t*cp=nullptr;set=costume>=0&&rr_costume_look(costume,nullptr,&cp)?rr3d_costume(rider,players,seat,model,costume,&rr3d_desc):-1;ours=set>=0;
+        if(set<0)dressed=false,rr3d_desc=0,slot=-1;else spaz_pal=cp;}
+    if(dressed&&set==RR_RR3D_SET){rr3d_desc=rr3d_dress(rider,players,seat,outfit,&set,&spaz_pal);if(!rr3d_desc)dressed=false,spaz_pal=nullptr,slot=-1;}
+    else if(!ours)rr3d_leave(seat);
+    const bool is3d=rr3d_desc&&!outfit_is_spaz&&costume<0;
     // The rider as the race set it up (model, texture set, build), noted before
     // any outfit: Original puts it back (the showroom steps through Original).
     struct Own{uint32_t rec,rider,desc,build;uint16_t set;bool valid;};static Own own[2];Own&o0=own[seat&1];
@@ -421,14 +521,14 @@ static void dress_rider(uint32_t rec,unsigned players,unsigned seat,int outfit,i
         if(changed)psx_mod_counter_add("rr.look.outfit_restores",1);
     }
     if(dressed){
-        const uint32_t desc=0x800CE1B0u+16u*(unsigned)model;const uint8_t id=model==3?0x96:0x9F;
-        if(!range(desc,16)||(word(desc)&0xFFFF)!=id){psx_mod_counter_add("rr.look.outfit_no_model",1);return;}
+        const uint32_t body=0x800CE1B0u+16u*(unsigned)model,desc=rr3d_desc?rr3d_desc:body;const uint8_t id=model==3?0x96:0x9F;
+        if(!is3d&&(!range(body,16)||(word(body)&0xFFFF)!=id)){psx_mod_counter_add("rr.look.outfit_no_model",1);return;}
         if(word(rider+0x60)!=desc){psx_mod_write_word(rider+0x60,desc);psx_mod_write_byte(rider+8,0xFF);changed=true;}
         if((uint16_t)half(rider+0x4A)!=(uint16_t)set){psx_mod_write_half(rider+0x4A,(uint16_t)set);changed=true;}
-        uint32_t build=0;
+        uint32_t build=is3d?o0.build:0;   // a Road Rash 3D rider keeps the player's build
         for(int pass=0;pass<2&&!build;pass++)for(unsigned i=0;i<16&&!build;i++){uint32_t r=base+i*0x448,p=word(r+0x43C),o=word(r+0x38);
             if((uint16_t)half(r+0xAC)<players||!range(o,0x64)||!range(p,2))continue;
-            if(pass?word(o+0x60)==desc:byte_at(p+1)==profile)build=word(o+0x4C);}
+            if(pass?word(o+0x60)==body:byte_at(p+1)==profile)build=word(o+0x4C);}
         if(build&&word(rider+0x4C)!=build){psx_mod_write_word(rider+0x4C,build);changed=true;}
         if(changed)psx_mod_counter_add("rr.look.outfit_writes",1);
     }
@@ -439,12 +539,30 @@ static void dress_rider(uint32_t rec,unsigned players,unsigned seat,int outfit,i
     const int source=chosen>=0?chosen:dressed?slot:-1;
     struct Kept{uint32_t rec;int x,y;uint16_t original[128];bool valid;};static Kept kept[2];
     int dx,dy,sx,sy;unsigned m,m2;if(!palette_xy(r24>>12&63,players,dx,dy,m))return;
+    if(seat<2)rr3d_preset[seat]=-1;
     Kept&k=kept[seat&1];uint16_t now[128],want[128];for(unsigned i=0;i<m;i++)now[i]=gpu_vram_peek_cpu(dx+(int)i,dy);
     if(!k.valid||k.rec!=rec||k.x!=dx||k.y!=dy){k.rec=rec;k.x=dx;k.y=dy;std::memcpy(k.original,now,m*2);k.valid=true;}   // a new race: its own colours
-    if(spaz_pal)std::memcpy(want,spaz_pal,m*2);
+    if(spaz_pal&&(outfit_is_spaz||rr3d_desc||costume>=0)&&chosen>=0&&palette_xy((unsigned)chosen,players,sx,sy,m2)&&m2==m){   // a Road Rash 3D rider too (rr3d_race.h); a chosen scheme only: the outfit's slot 255 is no palette   // Spaz in a scheme: his own colours tinted
+        uint16_t src[128];for(unsigned i=0;i<m;i++)src[i]=gpu_vram_peek_cpu(sx+(int)i,sy);const int h=scheme_hue(src,m);
+        // The scheme goes on the clothes only, by part (parts_apply): faces, bare arms and tattoos share the
+        // outfit's colours and were painted along (owner, 22 Dec).
+        if((is3d||costume>=0)&&m==128&&seat<2){std::memcpy(want,spaz_pal,256);rr3d_preset[seat]=(int)rr3d_scheme_rgb(src);}   // a costume too: its own colours, the scheme through its part map
+        else for(unsigned i=0;i<m;i++){const uint16_t c=spaz_pal[i];const Shade s=shade(c);   // his suit's three ramps (0-89) take the hue; skin, hair, black stay
+            want[i]=i>=90||s.v<=2?c:h>=0?paint_entry(c,h):(uint16_t)((c&0x8000)|(s.v+s.mn)/2*0x421);}}
+    else if(spaz_pal)std::memcpy(want,spaz_pal,m*2);
     else if(source>=0){if(!palette_xy((unsigned)source,players,sx,sy,m2)||m2!=m)return;for(unsigned i=0;i<m;i++)want[i]=gpu_vram_peek_cpu(sx+(int)i,sy);}
     else std::memcpy(want,k.original,m*2);
+    // A gang's colours on an outfit with bare skin (21 Dec): the fourth band is cloth in some of them (blue, purple,
+    // white skin). Then the outfit's own skin stays.
+    if(chosen>=0&&!spaz_pal&&m==128&&shows_skin(rider)){
+        const auto bare=[](const uint16_t*p){const Shade q=shade(p[100]);if(!q.v)return false;const double h=hue_of(q),sat=(double)(q.v-q.mn)/q.v;return h>=8&&h<=45&&sat>=.12&&sat<=.75;};
+        if(!bare(want)){uint16_t own[128];bool have=dressed&&slot>=0&&palette_xy((unsigned)slot,players,sx,sy,m2)&&m2==m;
+            for(unsigned i=0;i<m;i++)own[i]=have?gpu_vram_peek_cpu(sx+(int)i,sy):k.original[i];
+            if(bare(own)){std::memcpy(want+90,own+90,60);psx_mod_counter_add("rr.look.skin_kept",1);}}}
+    // Colours Custom: the Skin row recolours the skin band, its shading kept (the part rows go on top: parts_apply).
+    if(rr_colour_custom(colour)&&m==128&&!is3d&&costume<0){const int rgb=rr_part_rgb(skin);if(rgb>=0&&shows_skin(rider)){parts::ramp_paint(want,want,90,30,(uint32_t)rgb);psx_mod_counter_add("rr.look.skin",1);}}
     if(!std::memcmp(now,want,m*2))return;
+    if(!upload_ok())return;
     gpu_write_gp0(0xA0000000u);gpu_write_gp0((uint32_t)dy<<16|(uint32_t)dx);gpu_write_gp0(1u<<16|m);
     for(unsigned i=0;i<m;i+=2)gpu_write_gp0(want[i]|(uint32_t)(i+1<m?want[i+1]:0)<<16);
     psx_mod_counter_add("rr.look.colour_writes",1);
@@ -490,7 +608,13 @@ void rrpc::look_tick(){
 }
 void rrpc::look_guest_tick(){load_options();look_apply();}
 static void random_riders_apply(unsigned players);
+static void parts_apply(uint32_t rec,unsigned players,unsigned seat,unsigned o);   // part colours (end of file)
+// Riders and bikes sorted by true depth (gpu_geometry.py RIDER_DEPTH, pc_services.cpp far_observe).
+// RR_RIDER_DEPTH=0: the PS1's own order.
+extern "C" void gl_renderer_set_pgxp_depth(int);
+static void rider_depth_tick(){static const bool on=[]{const char*e=std::getenv("RR_RIDER_DEPTH");const bool v=!(e&&e[0]=='0');if(v)gl_renderer_set_pgxp_depth(1);return v;}();(void)on;}
 static void look_apply(){
+    rider_depth_tick();
     if(!race())return;uint32_t cfg=word(0x8005B2F8);unsigned players=word(cfg+0x30),mode=race_mode();
     if(players<1||players>2||cop_race(mode))return;
     if(mode==4&&(options.random_riders||series_seed)&&!rrpc::wanted_police()&&!rrpc::netplay()&&rrpc::showroom_seat()<0)random_riders_apply(players);   // never in Wanted (owner, 24 Nov)
@@ -503,7 +627,8 @@ static void look_apply(){
         // Jail Break: the stock aliases as the game has them; the YOU rider wears the Rider look.
         if((mode&0x20)&&rrpc::jail_stock_seat(seat))continue;
         int hue=rr_paint_hue(options.paint[o]),scheme=rr_paint_scheme(options.paint[o]);if(hue>=0)paint_bike(rec,players,hue);else if(scheme>=0)paint_bike_scheme(rec,players,scheme);else if(shown>=0)unpaint_bike(rec);
-        dress_rider(rec,players,seat,options.outfit[o],options.colour[o]);}
+        dress_rider(rec,players,seat,options.outfit[o],options.colour[o],options.more[RR_LOOK_SKIN-RR_LOOK_KINDS][o]);
+        parts_apply(rec,players,seat,o);}
 }
 // Random riders (owner, 19 Nov; NEXT-TASKS.md 9): an Off / On row on Time Trials >
 // Race Options, under Opponents / Traffic / Cops, kept in [riders] random (off by
@@ -617,7 +742,8 @@ static void make_picks(uint64_t seed){
         // Spaz's colours in these races.
         int8_t colours[32];unsigned ncol=0;colours[ncol++]=-1;
         for(int v=1;v<rr_look_count(RR_LOOK_COLOUR)&&ncol<32;v++){const int s=rr_colour_slot(v);if(s>=0&&s<28)colours[ncol++]=(int8_t)s;}
-        for(unsigned i=0;i<16;i++)picks[i]={names[i],(uint8_t)(1+next()%(unsigned)(outfits-1)),schemes[next()%7],colours[next()%ncol]};
+        for(unsigned i=0;i<16;i++){uint8_t o;do o=(uint8_t)(1+next()%(unsigned)(outfits-1));while(rr_rr3d_index(o)>=0||rr_costume_index(o)>=0);   // Road Rash 3D riders and costumes: the players' only (rr3d_race.h)
+            picks[i]={names[i],o,schemes[next()%7],colours[next()%ncol]};}
     }
 }
 static void random_dress(unsigned players,uint32_t base){
@@ -630,10 +756,10 @@ static void random_dress(unsigned players,uint32_t base){
         if(p.scheme>=0&&(b24&0x400)&&(b24>>12&63)!=(unsigned)p.scheme)psx_mod_write_word(rec+0x24,(b24&~0x3F000u)|(uint32_t)p.scheme<<12);
         // Rider: the outfit's body and texture set, in the picked colours (Spaz: his own).
         const uint32_t rider=word(rec+0x38);if(!range(rider,0x64))continue;const uint32_t r24=word(rider+0x24);if(!(r24&0x400))continue;
-        int model=0,set=0,slot=-1,profile=0;if(!rr_outfit_look(p.outfit,&model,&set,&slot,&profile))continue;
+        int model=0,set=0,slot=-1,profile=0;if(!rr_outfit_look(p.outfit,&model,&set,&slot,&profile)||set==RR_RR3D_SET||set==RR_COSTUME_SET)continue;
         if(set==RR_SPAZ_SET){set=spaz_set();slot=28;if(set<0||!spaz_pal)continue;
             int x,y;unsigned m;if(palette_xy(28,players,x,y,m)){bool same=true;for(unsigned k=0;k<m&&same;k++)same=gpu_vram_peek_cpu(x+(int)k,y)==spaz_pal[k];
-                if(!same){gpu_write_gp0(0xA0000000u);gpu_write_gp0((uint32_t)y<<16|(uint32_t)x);gpu_write_gp0(1u<<16|m);for(unsigned k=0;k<m;k+=2)gpu_write_gp0(spaz_pal[k]|(uint32_t)(k+1<m?spaz_pal[k+1]:0)<<16);}}}
+                if(!same&&upload_ok()){gpu_write_gp0(0xA0000000u);gpu_write_gp0((uint32_t)y<<16|(uint32_t)x);gpu_write_gp0(1u<<16|m);for(unsigned k=0;k<m;k+=2)gpu_write_gp0(spaz_pal[k]|(uint32_t)(k+1<m?spaz_pal[k+1]:0)<<16);}}}
         else if(p.colour>=0)slot=p.colour;
         const uint32_t desc=0x800CE1B0u+16u*(unsigned)model;if(!range(desc,16)||(word(desc)&0xFFFF)!=(model==3?0x96u:0x9Fu))continue;
         bool changed=false;
@@ -798,7 +924,11 @@ extern "C" void __wrap_func_8002CDC8(CPUState*c){
     uint32_t origin=text_origin(c),table=word(c->gpr[28]+0x8b8);bool named=false;
     if(race_overlay()&&random_name(c,origin,table))named=true;   // Time Trial's random riders
     if(race_overlay())captain_name(c,origin);   // Everyone's a captain (cheat)
-    if(options.names){
+    // The showroom: the name under the bars moves right with them, and is the shown player's.
+    if(const int dx=race_overlay()&&origin==0x80061EE4&&c->gpr[16]==0?rrpc::showroom_name_dx():0){
+        const int s=std::max(0,rrpc::showroom_seat());c->gpr[6]=(uint32_t)(int32_t)(int16_t)((int16_t)c->gpr[6]+dx);named=true;
+        const uint32_t text=options.names&&options.name[s][0]?race_name(table,s):range(table,173*4)?word(table+(30+s)*4):0;if(range(text,9))c->gpr[5]=text;
+    }else if(options.names){
         int seat=named_seat(c,origin,table);
         if(seat>=0&&seat<2&&options.name[seat][0]){named=true;
             // 0x8002CB08 right-aligns (mode 1) or centres (mode 2, results rows)
@@ -826,6 +956,8 @@ extern "C" void __wrap_func_8002CDC8(CPUState*c){
 }
 static void enlarge_race_text(uint32_t pc);
 static void tag_colour(uint32_t pc);
+static void bar_colours(uint32_t pc);   // HUD bar colours (end of file)
+static void parts_draw(uint32_t pc);    // part colours at the rider's draw (end of file)
 // Fair starts (owner, 5 Nov): in races with two or more human players everyone
 // starts in a random place, as in Mario Kart, instead of the humans side by
 // side behind the whole pack. The race loader 0x80069834 copies the race's
@@ -889,19 +1021,28 @@ void rrpc::grid_tick(){
     wanted_grid();
     fair_grid(grid_done);
 }
+extern "C" int rr_mesh_observe(uint32_t pc,CPUState*c);   // mesh_fast.h: the game's two mesh loops, native
 extern "C" void __wrap_debug_server_cyc_observe(uint32_t pc){
+    if(rr_mesh_observe(pc,debug_cpu_ptr))return;
     __real_debug_server_cyc_observe(pc);
     unblink_draw(pc);
     rrpc::rider_menu_observe(pc);
     rrpc::showroom_observe(pc);
     if((pc==0x80067AC4u||pc==0x80068438u)&&debug_cpu_ptr)rrpc::draw_observe(pc,debug_cpu_ptr->gpr[4],debug_cpu_ptr->gpr[5]);   // teleported riders
+    if(pc==0x8007B484u&&debug_cpu_ptr)debug_cpu_ptr->gpr[6]=rrpc::steady_lean(debug_cpu_ptr->gpr[18],debug_cpu_ptr->gpr[6]);
+    if(pc==0x8007B818u)rrpc::steady_size();
     rrpc::voice_observe(pc);
     rrpc::demo_observe(pc);
+    if(pc==0x800131DCu)rrpc::roadside_observe(pc,debug_cpu_ptr);   // draw distance: roadside pieces
+    rrpc::lists_observe(pc,debug_cpu_ptr);   // roadside lists in the extra memory
+    rrpc::match_solo_observe(pc,debug_cpu_ptr);   // two players drawn as one is
     rrpc::solo_observe(pc,debug_cpu_ptr);         // Wanted: no finish line
     rrpc::route_test_observe(pc,debug_cpu_ptr);   // RR_ROUTE_TEST=1 only: no finish line
     // Enlarge first: the widescreen HUD tag guards the label's final vertices.
     enlarge_race_text(pc);
     tag_colour(pc);
+    bar_colours(pc);
+    parts_draw(pc);
     rrpc::native_ui_observe(pc);
     // A lent frontend name goes back after the HD-font pass read the label.
     if((pc==0x8002D058||pc==0x8002D078)&&loan.at&&debug_cpu_ptr&&debug_cpu_ptr->gpr[29]+0x58==loan.sp)give_back();
@@ -941,18 +1082,18 @@ static void enlarge_race_text(uint32_t pc){
 // as for large labels above; the glyphs are modulated quads (0x2C-0x2F), so the
 // preset replaces their vertex colour (+4..+6) at the label's own brightness.
 // Not in a cop race (see look_tick).
-struct TagSpan{uint32_t sp,start,arena,rgb;};static TagSpan tag_spans[4];
+struct TagSpan{uint32_t sp,start,arena,rgb;bool show;};static TagSpan tag_spans[4];
 static void tag_colour(uint32_t pc){
     if(pc!=0x8002CDC8&&pc!=0x8002D058&&pc!=0x8002D078)return;
     CPUState*c=debug_cpu_ptr;if(!c)return;
     if(pc==0x8002CDC8){
         load_options();if(!race_overlay()||rrpc::rider_menu_drawing()||cop_race(race_mode()))return;
         uint32_t origin=text_origin(c);if(origin!=0x80061EE4&&origin!=0x8005FB3C)return;
-        int seat=named_seat(c,origin,word(c->gpr[28]+0x8b8));uint32_t rgb=seat==0||seat==1?rr_tag_rgb(options.tag[seat]):0,arena=word(0x8005B470);
-        if(!rgb||!range(arena,0x110))return;
+        int seat=named_seat(c,origin,word(c->gpr[28]+0x8b8));const bool show=seat==0&&origin==0x80061EE4&&rrpc::showroom_name_dx();if(show)seat=std::max(0,rrpc::showroom_seat());uint32_t rgb=seat==0||seat==1?rr_tag_rgb(options.tag[seat]):0,arena=word(0x8005B470);
+        if((!rgb&&!show)||!range(arena,0x110))return;
         TagSpan*slot=nullptr;for(auto&s:tag_spans)if(s.sp==c->gpr[29]){slot=&s;break;}
         if(!slot)for(auto&s:tag_spans)if(!s.sp){slot=&s;break;}
-        if(slot)*slot={c->gpr[29],word(arena+0x10c),arena,rgb};
+        if(slot)*slot={c->gpr[29],word(arena+0x10c),arena,rgb,show};
         return;
     }
     TagSpan span{};for(auto&s:tag_spans)if(s.sp&&s.sp==c->gpr[29]+0x58){span=s;s.sp=0;break;}
@@ -962,7 +1103,201 @@ static void tag_colour(uint32_t pc){
     auto*r=memory_get_ram_ptr();
     auto glyphs=[&](uint32_t s,uint32_t n){if(!range(s,n))return false;for(uint32_t p=s;p<s+n;p+=40)if((r[(p+7)&0x1fffff]&0xfcu)!=0x2cu)return false;return true;};
     if(end>start&&!glyphs(start,end-start)){uint32_t base=word(span.arena+0xF0)&0x1fffff,n=end-start;if(!glyphs(base,n))return;start=base;end=base+n;}
-    for(uint32_t p=start;p<end;p+=40){uint8_t*q=r+((p+4)&0x1fffff);unsigned top=q[0]>q[1]?(q[0]>q[2]?q[0]:q[2]):(q[1]>q[2]?q[1]:q[2]);
+    if(span.show)rrpc::showroom_name_at(start,end);   // the showroom lets these letters through
+    if(span.rgb)for(uint32_t p=start;p<end;p+=40){uint8_t*q=r+((p+4)&0x1fffff);unsigned top=q[0]>q[1]?(q[0]>q[2]?q[0]:q[2]):(q[1]>q[2]?q[1]:q[2]);
         q[0]=(uint8_t)((span.rgb>>16&255)*top/255);q[1]=(uint8_t)((span.rgb>>8&255)*top/255);q[2]=(uint8_t)((span.rgb&255)*top/255);
         psx_mod_counter_add("rr.look.tag_glyphs",1);}
+}
+// HUD bar colours (owner, 16 Dec: a colour for each of the bar's states, the
+// game's own by default; for the player only, or for everyone on the HUD). The
+// race overlay colours each bar by its level (0x80060EE0 and on): 97 and up
+// full (green), 65-96 middle (yellow), 33-64 low (red), below 33 the same red
+// flashing (its width 0 every other beat, with the game's warning). It reads
+// the colour from the table at 0x800CC698 (r, g, b: red, yellow, green), entry
+// v1, in the block (sll v1,v1,2; then the table) at the player's panel
+// 0x80061158 (health, level in s2), 0x8006127C (bike, s3), 0x80060F8C (a third
+// bar, s0; not drawn in a Time Trial) and the opponent's panel 0x800618FC
+// (health, s1), 0x80061A34 (bike, s1), 0x80061BF8 (third, s0); seen in a race,
+// 16 Dec. Watched PCs are block starts. At each, the entry
+// about to be read gets that bar's colour for its state (the
+// level tells low from flashing), so the game's own thresholds, flashing and
+// warning stay; the game's own colour goes back for every bar not chosen. The
+// HUD's player is the view's (0x800C8CD4, a0). Online nothing is exchanged:
+// the game's own colours.
+namespace bars {
+int view=0;
+struct Read{uint32_t pc;int level,bar;bool player;};
+const Read reads[]={{0x80061158u,18,0,true},{0x8006127Cu,19,1,true},{0x80060F8Cu,16,-1,true},
+                    {0x800618FCu,17,0,false},{0x80061A34u,17,1,false},{0x80061BF8u,16,-1,false}};
+}
+// A fade (rr_bar_fade) cannot be a flat box's one colour: the table gets a
+// marker (R 1, G 3, B 0x40 + slot) and gpu.c draws a box of that colour as the
+// slot's fade (gpu_geometry.py bar_fades). One slot per read and state, so a
+// slot only changes when its choice does.
+extern "C" void rr_bar_fade_set(int slot,uint32_t left,uint32_t right);
+static void bar_colours(uint32_t pc){
+    CPUState*c=debug_cpu_ptr;if(!c)return;
+    if(pc==0x800C8CD4u){bars::view=c->gpr[4]<2?(int)c->gpr[4]:0;return;}
+    const bars::Read*rd=nullptr;for(const auto&r:bars::reads)if(r.pc==pc){rd=&r;break;}
+    if(!rd||word(pc)!=0x00031880u||word(pc+4)!=0x3C02800Du||word(pc+8)!=0x2442C698u)return;   // sll v1,v1,2; the table 0x800CC698
+    const uint32_t idx=c->gpr[3];if(idx>2||!range(0x800CC698,12))return;
+    int state=idx==2?RR_BAR_FULL:idx==1?RR_BAR_MID:(int32_t)c->gpr[rd->level]<33?RR_BAR_FLASH:RR_BAR_LOW;
+    load_options();int seat=bars::view;
+    if(const int pick=rd->player&&rd->bar>=0&&seat==0?rrpc::showroom_bar_state(rd->bar):-1;pick>=0){   // the showroom: the state being picked, at its length (the box's width field, level / 4), for the player shown
+        static const uint8_t len[RR_BAR_STATES]={31,20,12,5};state=pick;const uint32_t box=c->gpr[16];
+        if(range(box+0x1C,2))put_half(box+0x1C,pick==RR_BAR_FLASH&&SDL_GetTicks()/250%2?0:len[pick]);
+        rrpc::showroom_bar_hook(rd->bar,c->gpr[21],box);seat=std::max(0,rrpc::showroom_seat());}
+    int v=0;if(rd->bar>=0&&!rrpc::netplay()&&(rd->player||options.more[RR_LOOK_BARS_FOR-RR_LOOK_KINDS][seat]))v=options.more[RR_LOOK_BAR(rd->bar,state)-RR_LOOK_KINDS][seat];
+    uint32_t rgb=rr_bar_rgb(v,state),fl,fr;const uint32_t e=0x800CC698u+4u*idx;
+    if(rr_bar_fade(v,&fl,&fr)){const int slot=(int)(rd-bars::reads)*RR_BAR_STATES+state;rr_bar_fade_set(slot,fl,fr);rgb=0x010340u+(uint32_t)slot;}
+    const uint8_t want[3]={(uint8_t)(rgb>>16),(uint8_t)(rgb>>8),(uint8_t)rgb};
+    for(int k=0;k<3;k++)if(byte_at(e+k)!=want[k]){psx_mod_write_byte(e+k,want[k]);if(v)psx_mod_counter_add("rr.look.bar_writes",1);}
+}
+// Part colours (owner, 16 Dec: "change their rider's colours by part"). A rider
+// palette is not split by part: one colour ramp serves the jacket, the arms,
+// the trousers and the helmet alike (checked on all seven outfit textures,
+// work/private/claude/looks/partmap.txt). The texture is: every model part
+// has its own area of the 128x60 outfit sheet (rider models 150 and 159, LOD 0):
+//   u < 84: the torso, v < 43 chest and belly (jacket), v >= 43 hips (trousers);
+//   u >= 84, v < 13: hands (u < 96, gloves) and arms (jacket);
+//   u >= 84, v 13-26: feet (u < 97) and lower legs (u < 110), one boot up to the knee on every sheet (owner, 22 Dec;
+//     not Spaz's jumpsuit), then upper legs (trousers);
+//   u >= 84, v >= 27: the head (helmet, cap or hair).
+// So each part with a colour gets its own copy of the rider's palette (as the
+// race has it: outfit and Colours already applied) with the part's material
+// ramp recoloured (ramp_paint below),
+// in VRAM the race leaves empty: the strip under the second frame buffer,
+// x 0-383, y 496-511 (empty in race dumps; written only while empty or holding
+// what was written last). Seat s, part p: x = 128 * (p % 3), y = 511 - 2s - p/3.
+// The game writes the rider's polygons (GT3/GT4, the rider's palette) into the
+// primitive ring (*(0x8005B470) + 0x10C, as the race text) between the view
+// draw and its HUD (parts_draw); each polygon of a coloured part is pointed at
+// that part's palette by its texture position.
+namespace parts {
+struct Row{uint16_t px[128];bool valid,sent;};Row rows[2][RR_LOOK_PARTS];   // sent: px is what was last written there, in use or not
+struct Seat{uint32_t rider;uint16_t clut;bool any;};Seat seats[2];
+struct Draw{uint32_t start;};Draw draw{0};
+void xy(int seat,int p,int&x,int&y){x=128*(p%3);y=511-2*seat-p/3;}
+// The game's rider palettes are five shade ramps, light to dark: entries 0-29,
+// 30-59, 60-89, 90-119 and 120-126 (127 black). Each ramp is one material of the
+// outfit sheet (jacket, straps, trousers, skin, a helmet's stripe...), and the
+// game's colour schemes give each ramp a colour (BBLEVEL1.TEX PBNK slots 4-12, 16
+// Dec). A part colour does the same: only the part's material, worked out from
+// each outfit sheet by texture id (the ramp each part's area is mostly drawn in,
+// skin left out; bit r = ramp r): jacket, trousers, gloves, boots, helmet.
+// Faces, skin, goggles, visors, hair (but Spaz's) and the other ramps stay.
+// (The DeSades lieutenant and captain: only the hair on top of the mask or helmet, owner, 21 and 22 Dec; its goggles share the hair's ramp, so
+// parts_draw also goes by its place on the sheet, the dome at u 84-98, v 36 on.)
+// (The police helmet: its dome and rim, two ramps; sunglasses stay dark.)
+// trim: the part's pattern, a second material with its own row (jacket, trousers, helmet; owner, 22 Dec: Lt Tasha's
+// purple and orange). A part's colour leaves it alone.
+// ref (21 Dec): how bright (0-31) the part's own area of the sheet is, a little over its middle: the shade that takes
+// the colour. The DeSades' leathers are drawn in the darkest end of their ramp (3 of 31), so against the ramp's middle
+// every trousers colour came out black. 0: the ramp's middle.
+struct Mat{uint8_t lect,part[RR_LOOK_PARTS],trim[RR_LOOK_PARTS],ref[RR_LOOK_PARTS];};
+const Mat mats[]={{52,{4,4,1,1,4},{2,2,0,0,2},{0,0,4,3,0}},{51,{5,1,1,1,5},{2,2,0,0,2},{16,12,4,3,16}},{4,{8,1,9,9,4},{6,4,0,0,10},{23,14,6,6,24}},   // Kaffe Capt, Lt, grunt
+                  {3,{4,1,1,1,4},{2,2,0,0,0},{15,6,6,4,13}},{2,{2,1,1,1,4},{1,4,0,0,0},{17,5,5,4,18}},{1,{1,4,1,1,1},{2,1,0,0,0},{12,8,5,4,10}},     // DeSades Capt, Lt, grunt (the straps: the rest is skin)
+                  {56,{1,2,1,1,4},{16,4,0,0,16},{7,0,7,3,20}},{RR_SPAZ_TEXTURE,{7,7,0,1,0},{0,0,0,0,0},{0,0,0,0,0}}};   // police; Spaz (suit; bare hands; his hair's colours are in his face too: never changed, owner, 22 Dec)
+const Mat mat_other={0,{1,4,1,1,1},{0,0,0,0,0},{0,0,0,0,0}};
+// A ramp in colour rgb, keeping its shading: its middle entry (the 11th; a short
+// ramp's 4th) takes the colour, each other entry the colour at its own brightness
+// against the middle one; past full brightness it goes toward white.
+void ramp_paint(const uint16_t*src,uint16_t*out,int first,int n,uint32_t rgb,int ref){   // ref: that brightness takes the colour instead; lighter entries keep the ramp's own steps
+    const double R=(rgb>>16&255)/255.0,G=(rgb>>8&255)/255.0,B=(rgb&255)/255.0;const int mid=std::max(1,shade(src[first+(n>=30?10:3)]).v);
+    for(int i=first;i<first+n;i++){const uint16_t c=src[i];if(!(c&0x7fff)){out[i]=c;continue;}
+        const int v=shade(c).v;const double k=ref>0&&ref<mid?(v<=ref?v/(double)ref:1+(v-ref)/(double)mid):v/(double)mid;double r=R*k,g=G*k,b=B*k;const double top=std::max({r,g,b});
+        if(top>1){const double w=std::min(1.0,(top-1)*.5);r=r/top*(1-w)+w;g=g/top*(1-w)+w;b=b/top*(1-w)+w;}
+        auto q=[](double x){return std::clamp((int)(x*31+.5),0,31);};
+        out[i]=(uint16_t)((c&0x8000)|q(r)|q(g)<<5|q(b)<<10);if(!(out[i]&0x7fff))out[i]|=0x0400;}   // never 0: transparent on the PS1
+}
+int part_of(int cu,int cv,bool spaz){
+    if(cu<84)return cv>=43?1:0;
+    if(cv>=27)return 4;
+    if(cv<13)return cu<96?2:0;
+    return cu<(spaz?97:110)?3:1;
+}
+}
+static void parts_apply(uint32_t rec,unsigned players,unsigned seat,unsigned o){
+    using namespace parts;if(seat>1||o>1)return;Seat&st=seats[seat];st.any=false;
+    const uint32_t rider=word(rec+0x38);if(!range(rider,0x64))return;
+    const uint32_t r24=word(rider+0x24);if(!(r24&0x400)||(r24&0x800))return;
+    int x,y;unsigned m;if(!palette_xy(r24>>12&63,players,x,y,m)||m!=128)return;
+    bool any=false;if(rr_colour_custom(options.colour[o]))for(int k=RR_LOOK_JACKET;k<=RR_LOOK_HELMET2;k++)if(k!=RR_LOOK_SKIN&&options.more[k-RR_LOOK_KINDS][o])any=true;   // only with Colours: Custom
+    const int r3=rr3d_worn_by(rider),preset=r3?rr3d_preset[seat]:-1;   // r3: a Road Rash 3D rider (1 + whose): its own part map and colours (rr3d_race.h)
+    if(!any&&preset<0)return;
+    uint16_t src[128];for(unsigned i=0;i<128;i++)src[i]=gpu_vram_peek_cpu(x+(int)i,y);
+    st.rider=rider;st.clut=(uint16_t)(y<<6|x>>4);
+    const Mat*mat=&mat_other;const uint32_t tex=word(0x8005B2E4)+12u*(uint16_t)half(rider+0x4A);
+    if((uint16_t)half(rider+0x4A)<64&&range(tex,12)){const uint8_t id=rr3d_spaz_by(rider)?(uint8_t)RR_SPAZ_TEXTURE:byte_at(tex);for(const Mat&mt:mats)if(id==mt.lect)mat=&mt;}
+    static const int trim_kind[RR_LOOK_PARTS]={RR_LOOK_JACKET2,RR_LOOK_TROUSERS2,-1,-1,RR_LOOK_HELMET2};bool wrote=false;
+    for(int p=0;p<RR_LOOK_PARTS;p++){Row&row=rows[seat][p];const int trim=preset>=0||trim_kind[p]<0?-1:rr_part_rgb(options.more[trim_kind[p]-RR_LOOK_KINDS][o]);
+        const int rgb=preset>=0?(p==4&&rr3d_open_face(rr_rr3d_index(options.outfit[o]))?-1:preset):rr_part_rgb(options.more[RR_LOOK_JACKET-RR_LOOK_KINDS+p][o]);
+        if((rgb<0&&trim<0)||(!r3&&!(rgb>=0&&mat->part[p])&&!(trim>=0&&mat->trim[p]))){row.valid=false;continue;}
+        int px,py;xy((int)seat,p,px,py);uint16_t now[128],want[128];bool empty=true;
+        for(unsigned i=0;i<128;i++){now[i]=gpu_vram_peek_cpu(px+(int)i,py);if(now[i])empty=false;want[i]=src[i];}
+        if(r3){if(!rr3d_part_paint(r3-1,p,src,want,rgb,preset>=0,trim)){row.valid=false;continue;}}
+        else for(int r=0;r<5;r++){if(rgb>=0&&mat->part[p]>>r&1)ramp_paint(src,want,30*r,r<4?30:7,(uint32_t)rgb,mat->ref[p]);
+            else if(trim>=0&&mat->trim[p]>>r&1)ramp_paint(src,want,30*r,r<4?30:7,(uint32_t)trim,0);}
+        // Between races the graphics card's copy of these rows can be cleared while the one read here still holds
+        // them (21 Dec: no head and no boots in a second race), so they are sent again every couple of seconds.
+        static uint64_t sent[2][RR_LOOK_PARTS];const uint64_t t=rrpc::pc_ms();const bool same=!std::memcmp(now,want,256);   // online the game's own clock: the same on every PC
+        if(same&&t-sent[seat][p]<2000){std::memcpy(row.px,want,256);row.valid=row.sent=true;st.any=true;continue;}
+        // Ours too after a time as Original (21 Dec: a part put back to Original could never be coloured again).
+        if(!empty&&!same&&!(row.sent&&!std::memcmp(now,row.px,256))){row.valid=false;psx_mod_counter_add("rr.look.parts_no_room",1);continue;}
+        if(!upload_ok()){if(same){row.valid=true;st.any=true;}continue;}
+        sent[seat][p]=t;gpu_write_gp0(0xA0000000u);gpu_write_gp0((uint32_t)py<<16|(uint32_t)px);gpu_write_gp0(1u<<16|128u);
+        for(unsigned i=0;i<128;i+=2)gpu_write_gp0(want[i]|(uint32_t)want[i+1]<<16);
+        std::memcpy(row.px,want,256);row.valid=row.sent=true;st.any=true;wrote=true;psx_mod_counter_add("rr.look.parts_palettes",1);
+    }
+    if(wrote&&rrpc::netplay()&&gl_renderer_cpu_auth_dual())gl_renderer_restage_vram_after_savestate();   // as paint_bike
+}
+// The riders are drawn after the view's own draw (0x800C8B24 queues them; 0x80035958
+// draws the queue) into the primitive ring, and the view goes to the GPU with
+// DrawOTag 0x80048DB4 (two passes: 0x80035C78, 0x80035E04), before its HUD
+// (0x800C8CD4). A player's rider palette slot is that rider's alone, so every
+// polygon of the view on it is that rider's: at each DrawOTag each polygon written
+// since the last is pointed at its part's palette.
+extern "C" uint32_t rr_ring_top(void);   // pc_services.cpp
+static void parts_draw(uint32_t pc){
+    using namespace parts;if((pc!=0x800C8B24u&&pc!=0x80048DB4u&&pc!=0x800C8CD4u)||!debug_cpu_ptr)return;
+    if(pc==0x800C8CD4u){draw.start=0;return;}
+    const uint32_t arena=word(0x8005B470);if(!range(arena,0x110))return;
+    if(pc==0x800C8B24u){draw.start=race()&&(seats[0].any||seats[1].any)?word(arena+0x10c)&0x1fffff:0;return;}
+    const uint32_t start=draw.start,end=word(arena+0x10c)&0x1fffff;draw.start=start?end:0;   // the next DrawOTag of the view goes on from here
+    if(!start||!race()||cop_race(race_mode()))return;
+    uint16_t cluts[2][RR_LOOK_PARTS]{},mine[2]{};int u0[2]{},v0[2]{};bool any=false,hair[2]{},spaz[2]{};int r3[2]{},vs[2]{1,1};   // vs: Spaz's sheet at half height
+    for(int s=0;s<2;s++){const Seat&st=seats[s];if(!st.any||!range(st.rider,0x64)||(uint16_t)half(st.rider+0x4A)>=64)continue;
+        const uint32_t e=word(0x8005B2E4)+12u*(uint16_t)half(st.rider+0x4A);if(!range(e,12))continue;
+        u0[s]=byte_at(e+2);v0[s]=byte_at(e+3);r3[s]=rr3d_worn_by(st.rider);hair[s]=!r3[s]&&(byte_at(e)==2||byte_at(e)==3);spaz[s]=byte_at(e)==RR_SPAZ_TEXTURE;if(const int z=rr3d_spaz_by(st.rider)){spaz[s]=true;vs[s]=rr3d_half[z-1]?2:1;}
+        for(int p=0;p<RR_LOOK_PARTS;p++){int x,y;xy(s,p,x,y);
+            if(rows[s][p].valid&&gpu_vram_peek_cpu(x+1,y)==rows[s][p].px[1]&&gpu_vram_peek_cpu(x+64,y)==rows[s][p].px[64]){cluts[s][p]=(uint16_t)(y<<6|x>>4);mine[s]=st.clut;any=true;}}}
+    if(!any)return;
+    auto*r=memory_get_ram_ptr();int n=0;
+    auto walk=[&](uint32_t a,uint32_t end){
+        // Each packet: a tag (length in its top byte), then commands: the rider's are a
+        // texture window (E2), the polygon, and one more setting.
+        while(a+4<=end&&a+4<=0x200000){
+            const unsigned len=r[a+3];if(!len||len>32||a+4+4*len>0x200000)break;
+            for(uint32_t w=a+4,stop=a+4+4*len;w+4<=stop;){
+                const unsigned code=r[w+3];
+                if(code>=0xE0||!code){w+=4;continue;}   // settings, no-ops
+                const bool gour=(code&0xF4)==0x34,flat=(code&0xF4)==0x24,quad=code&8;
+                if(!gour&&!flat)break;
+                const unsigned words=gour?(quad?12:9):(quad?9:7);if(w+4*words>stop)break;
+                uint16_t clut;std::memcpy(&clut,r+w+10,2);
+                for(int s=0;s<2;s++)if(mine[s]&&clut==mine[s]){
+                    const unsigned corners=quad?4:3,stride=gour?12:8;int cu=0,cv=0;
+                    for(unsigned k=0;k<corners;k++){const uint32_t q=w+8+k*stride;cu+=r[q]-u0[s];cv+=r[q+1]-v0[s];}
+                    int p=r3[s]?rr3d_part_at(r3[s]-1,cu/(int)corners,cv/(int)corners):part_of(cu/(int)corners,vs[s]*cv/(int)corners,spaz[s]);
+                    if(p==4&&hair[s]&&(cu/(int)corners>=99||cv/(int)corners<36))p=-1;
+                    if(p>=0&&cluts[s][p]){std::memcpy(r+w+10,&cluts[s][p],2);n++;}
+                    break;}
+                w+=4*words;
+            }
+            a+=4+4*len;
+        }
+    };
+    if(end>=start)walk(start,end);
+    else{const uint32_t top=rr_ring_top();walk(start,top?(top-1)&0x1fffff:0);walk(word(arena+0xF0)&0x1fffff,end);}   // the ring wrapped: to its top, then from its base
+    if(n)psx_mod_counter_add("rr.look.parts_polys",n);
 }

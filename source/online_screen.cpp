@@ -174,7 +174,11 @@ void draw(){
     if(state==LIVE)k=hash(&snap,offsetof(OnlineLink,cmd_head),k);if(state==STARTING||state==WAITING)k=hash(&dots,sizeof dots,k);
     if(k==drawn_key&&front.load()>=0)return;drawn_key=k;
     const int slot=(drawn+1)%3;Image&im=pictures[slot];im=backdrop();
+#if defined(__ANDROID__)
+    if(state==NO_LINK)message_screen(im,"ONLINE","Online play isn't in the phone version yet. For now it is in the Windows version only.","Triangle: back");
+#else
     if(state==NO_LINK)message_screen(im,"ONLINE","Online races run through the launcher. Start Road Rash: Jailbreak from the launcher (not straight from the game's folder), then pick Online on the main menu.\nThe launcher signs you in, finds rooms and starts the race for everyone.","Enter / Esc: back to the main menu");
+#endif
     else if(state==REFUSED)message_screen(im,"ONLINE",ascii(snap.refused),"Enter / Esc: back to the main menu");
     else if(state==WAITING){std::string t="Connecting to the launcher";t.append(dots,'.');message_screen(im,"ONLINE",t,"Esc: back");}
     else if(state==STARTING){

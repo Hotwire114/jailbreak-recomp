@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Jailbreak Recomp for Android (PROGRESS-android.md). Built from the player's own game on
+     their PC; never published to a store. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.jailbreakrecomp.game"
+    android:versionCode="130"
+    android:versionName="1.3.0"
+    android:installLocation="auto">
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Sockets: the test builds' debug port (localhost only). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="Jailbreak Recomp"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:hardwareAccelerated="true"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+        <activity android:name="com.jailbreakrecomp.game.JailbreakActivity"
+            android:label="Jailbreak Recomp"
+            android:alwaysRetainTaskState="true"
+            android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:preferMinimalPostProcessing="true"
+            android:exported="false" />
+        <!-- First run: the player picks their game (.bin); then it opens the game (SetupActivity.java). -->
+        <activity android:name="com.jailbreakrecomp.game.SetupActivity"
+            android:label="Jailbreak Recomp"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

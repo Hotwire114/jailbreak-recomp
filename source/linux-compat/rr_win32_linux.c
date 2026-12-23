@@ -9,9 +9,94 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#if defined(__ANDROID__) && __ANDROID_API__ < 28
+/* Phone builds made in Termux target Android 7 headers, which hide getrandom (Android 9+). The app
+   needs Android 10 or newer, so the phone's libc always has it. */
+ssize_t getrandom(void *buf, size_t len, unsigned int flags);
+#endif
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#if defined(__ANDROID__)
+/* Android (PROGRESS-android.md): bionic has no shm_open, and memfd_create only from API 30.
+ * Named mappings become files in the app's temp folder; anonymous ones use the raw syscall. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 1U
+#endif
+static int rr_android_shm_open(const char *name, int flags, mode_t mode) {
+    const char *dir = getenv("TMPDIR");
+    char path[512];
+    snprintf(path, sizeof path, "%s/rr-shm-%s", dir && *dir ? dir : "/data/local/tmp", name[0] == '/' ? name + 1 : name);
+    return open(path, flags | O_CLOEXEC, mode);
+}
+#define shm_open(n, f, m) rr_android_shm_open(n, f, m)
+#define memfd_create(n, f) ((int)syscall(__NR_memfd_create, (n), (f)))
+/* The program is Android's app_process, not the game: the app sets RR_EXE_PATH (a path in its
+ * own storage, where the game's runtime files are) before loading the game, which then works
+ * from that folder exactly as it does next to its program on Linux. */
+#include <libgen.h>
+#include <android/log.h>
+__attribute__((constructor)) static void rr_android_cwd(void) {
+    /* The app sets RR_EXE_PATH/TMPDIR before loading us. When an ARM build runs through an x86
+     * phone's translation layer the ARM side never sees those, so fall back to the app's own
+     * folders, found from its package name (an app process's command line). */
+    char pkg[256] = "";
+    FILE *cl = fopen("/proc/self/cmdline", "r");
+    if (cl) { if (!fgets(pkg, sizeof pkg, cl)) pkg[0] = 0; fclose(cl); }
+    if (pkg[0] && !strchr(pkg, '/')) {
+        char path[512];
+        if (!getenv("RR_EXE_PATH")) {
+            snprintf(path, sizeof path, "/storage/emulated/0/Android/data/%s/files/runtime/RoadRashNativeResearch", pkg);
+            setenv("RR_EXE_PATH", path, 1);
+        }
+        if (!getenv("TMPDIR")) { snprintf(path, sizeof path, "/data/data/%s/cache", pkg); setenv("TMPDIR", path, 1); }
+        if (!getenv("HOME")) { snprintf(path, sizeof path, "/data/data/%s/files", pkg); setenv("HOME", path, 1); }
+    }
+    const char *exe = getenv("RR_EXE_PATH");
+    __android_log_print(ANDROID_LOG_INFO, "rr-game", "RR_EXE_PATH=%s", exe ? exe : "(unset)");
+    if (!exe || !*exe) return;
+    char tmp[4096];
+    snprintf(tmp, sizeof tmp, "%s", exe);
+    if (chdir(dirname(tmp)) != 0) __android_log_print(ANDROID_LOG_ERROR, "rr-game", "chdir %s failed: %d", tmp, errno);
+    /* Android drops a program's console output: keep it in runtime/game.log, as the launcher
+     * keeps runtime.log on PC. Line-buffered so a crash still leaves the last lines. */
+    if (freopen("game.log", "w", stdout)) { setvbuf(stdout, NULL, _IOLBF, 0); dup2(fileno(stdout), 2); }
+    /* Landscape only, either way up (15 Dec: SDL sets the orientation itself when it makes its
+     * window, and without this hint it let the game start in portrait). */
+    setenv("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight", 0);
+    /* No starvation watchdog on phones (15 Dec): Android pauses the game while the player is in
+     * another app, which stops its heartbeat, and after 4 s the watchdog would end the game. */
+    setenv("PSX_STARVATION_TIMEOUT_US", "0", 0);
+    /* No per-frame debug display ring either: it reads all of VRAM back from the GPU every frame
+     * (stall_hunter.cpp sets the same default; this one also covers older installed sources). */
+    setenv("PSX_DISPLAY_RING", "0", 0);
+    /* Test runs: runtime/rr-env.txt (KEY=VALUE lines) sets switches a phone can't pass
+     * on a command line. Not shipped; nothing happens without the file. */
+    FILE *ev = fopen("rr-env.txt", "r");
+    if (ev) {
+        char line[512];
+        while (fgets(line, sizeof line, ev)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *eq = strchr(line, '=');
+            if (eq && eq != line) { *eq = 0; setenv(line, eq + 1, 1); }
+        }
+        fclose(ev);
+    }
+}
+#endif
+#if defined(__ANDROID__)
+static ssize_t rr_exe_readlink(const char *path, char *buf, size_t cap) {
+    const char *exe = getenv("RR_EXE_PATH");
+    if (exe && *exe) { size_t n = strlen(exe); if (n > cap) n = cap; memcpy(buf, exe, n); return (ssize_t)n; }
+    return readlink(path, buf, cap);
+}
+#else
+#define rr_exe_readlink readlink
+#endif
 
 static __thread DWORD last_error;
 DWORD GetLastError(void) { return last_error; }
@@ -133,7 +218,7 @@ static DWORD wide_windows_path(const char *in, LPWSTR out, DWORD size) {
 DWORD GetModuleFileNameW(HMODULE module, LPWSTR out, DWORD size) {
     (void)module;
     char buf[4096];
-    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    ssize_t n = rr_exe_readlink("/proc/self/exe", buf, sizeof buf - 1);
     if (n <= 0 || !size) { if (size) out[0] = 0; last_error = from_errno(errno); return 0; }
     buf[n] = 0;
     wchar_t *w = wide_dup(buf);
@@ -427,6 +512,20 @@ static void make_command_line(void) {
         i += len + 1;
     }
     out[o] = 0;
+#if defined(__ANDROID__)
+    /* Android: the app's arguments go straight to SDL_main, so /proc/self/cmdline holds only the
+     * package name. Add the ones JailbreakActivity.getArguments() passes (the data folder is two
+     * up from RR_EXE_PATH), or controls_screen.cpp never finds game.toml and treats Player 1 as
+     * an analog controller: the touch pad's Cross then doesn't accelerate (15 Dec, Fold 6). */
+    const char *exe = getenv("RR_EXE_PATH");
+    if (!strstr(out, "--game") && exe && *exe) {
+        char data[4096];
+        snprintf(data, sizeof data, "%s", exe);
+        for (int up = 0; up < 2; up++) { char *s = strrchr(data, '/'); if (s) *s = 0; }
+        int w = snprintf(out + o, sizeof out - o, "%s--game \"%s/game.toml\" --memcard-dir \"%s/saves\"", o ? " " : "", data, data);
+        if (w > 0 && (size_t)w < sizeof out - o) o += (size_t)w; else out[o] = 0;
+    }
+#endif
     line = wide_dup(out);
     if (!line) { static wchar_t empty[1]; line = empty; }
     command_line = line;

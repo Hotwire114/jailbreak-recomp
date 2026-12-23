@@ -29,6 +29,7 @@
 #include <cmath>
 #include <vector>
 #include <SDL3/SDL.h>
+#include "showroom.h"
 #ifndef RR_PUBLIC_RELEASE   // the low-end lane's thread CPU clock
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -42,8 +43,31 @@
 #include <time.h>
 #endif
 #endif
+#ifdef __ANDROID__
+#include <EGL/egl.h>
+#include <android/native_window.h>
+#include <dlfcn.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 #include "mod_plugins.h"
 #include "hd_draw.h"
+
+/* The debug server's forensic display ring (debug_server.c disp_ring_capture) is on by default
+ * and copies the displayed picture and all of VRAM back from the GPU every frame. Each copy
+ * waits for the GPU to finish: ~2 full stalls a frame, the phone lag on the Fold 6 (15 Dec) and
+ * a cost on PCs too. Players don't need it; a developer can still set PSX_DISPLAY_RING=1.
+ * The ring reads the variable on its first frame, after static initialisation. */
+[[maybe_unused]] static const int rr_display_ring_default = [] {
+    if (!std::getenv("PSX_DISPLAY_RING")) {
+#ifdef _WIN32
+        _putenv_s("PSX_DISPLAY_RING", "0");
+#else
+        setenv("PSX_DISPLAY_RING", "0", 0);
+#endif
+    }
+    return 0;
+}();
 
 extern "C" {
 extern uint64_t g_rr_walk_ticks;   // dma_fast.py: host time of the GPU draw-list walks (races, fast timing)
@@ -183,8 +207,8 @@ void low_end_tick(double dt,double wait,double queue,double sync,double busy,dou
     int32_t x=0,z=0;auto*r=memory_get_ram_ptr();uint32_t a;std::memcpy(&a,r+(0x8005B3A0&0x1fffff),4);
     if((a&0xffe00000u)==0x80000000u){std::memcpy(&x,r+((a+0x0C)&0x1fffff),4);std::memcpy(&z,r+((a+0x14)&0x1fffff),4);}
     const double k=1.0/le.frames;
-    std::fprintf(stdout,"rr-lowend: frame %llu: %d frames, %d over budget, worst %.1f ms; cpu x%.1f: game avg %.1f max %.1f, waiting for graphics %.1f, sync %.1f, render busy %.1f ms; gpu scene %.2f max %.2f, present %.2f max %.2f ms (%d) prims %.0f; P1 at %d,%d; cpu work %.2f ms; ab dc=%d\n",
-        frame,le.frames,le.over,le.worst,low_slow,le.game*k,le.game_max,le.queue*k,le.sync*k,le.busy*k,g[5],g[6],g[7],g[8],n,g[9],(int)x,(int)z,le.cpu*k,g_rr_dc_on);
+    std::fprintf(stdout,"rr-lowend: frame %llu: %d frames, %d over budget, worst %.1f ms; cpu x%.1f: game avg %.1f max %.1f, waiting for graphics %.1f, sync %.1f, render busy %.1f ms; gpu scene %.2f max %.2f, present %.2f max %.2f ms (%d) prims %.0f; P1 at %d,%d; cpu work %.2f ms; draw list %.2f ms; ab dc=%d\n",
+        frame,le.frames,le.over,le.worst,low_slow,le.game*k,le.game_max,le.queue*k,le.sync*k,le.busy*k,g[5],g[6],g[7],g[8],n,g[9],(int)x,(int)z,le.cpu*k,shown_walk,g_rr_dc_on);
     if(ab_dc<0){const char*e=std::getenv("RR_AB_DC");ab_dc=e&&*e=='1';}
     if(ab_dc)g_rr_dc_on=!g_rr_dc_on;
     std::fflush(stdout);
@@ -215,17 +239,117 @@ void rt_slow_spin(){
 #endif
 
 extern "C" void rr_stall_set_mode(int m){mode=m<0||m>2?0:m;}
+#ifdef __ANDROID__
+static void phone_render_thread();
+#endif
 // The render thread (gpu_presentation.py swap hook): the panel at the window's top left.
 extern "C" int rr_perf_overlay(int ww,int wh,const uint32_t**pixels,int*w,int*h,int*x,int*y,int*dw,int*dh){
 #ifndef RR_PUBLIC_RELEASE
     rt_slow_spin();
 #endif
+#ifdef __ANDROID__
+    phone_render_thread();
+#endif
     if(wh>0)window_h.store(wh);
-    const int k=panel_front.load();if(k<0||ww<=0||wh<=0)return 0;const Image&im=panels[k];if(im.px.empty())return 0;
+    const int k=panel_front.load();if(k<0||ww<=0||wh<=0)return 0;
+    const Image&im=panels[k];if(im.px.empty())return 0;
     *pixels=im.px.data();*w=im.w;*h=im.h;*x=*y=std::max(8,wh/90);*dw=im.w;*dh=im.h;return 1;
 }
 extern "C" int rr_stall_mode(void){return mode;}
 
+#ifdef __ANDROID__
+// Phones (PROGRESS-android.md, 19 Dec): a steady frame rate instead of a high one that comes and goes.
+// 1. The two threads that make a frame run at display priority, and Android is told each frame how long they
+//    had and took (performance hints, Android 13+), so it keeps them on fast enough cores.
+// 2. The screen is asked for a refresh rate that matches the game's (Android 11+).
+// 3. The guard: the game runs one frame per shown frame, so a phone too slow for the chosen rate plays in slow
+//    motion. It looks at 4 s at a time, after 3 s of racing. Over a third of the frames late, or over 15% twice
+//    running, steps one setting down and keeps it (Options > Display puts it back): the resolution while the
+//    graphics are what's late (down to 720p), else the frame rate (120 -> 60 -> Original).
+extern "C" int rr_phone_rate_step_down(void);         // pc_services.cpp
+extern "C" int rr_phone_correction_off(void);      // pc_services.cpp
+extern "C" int rr_phone_resolution_step_down(void);   // pc_services.cpp: the new step, -1 = already low
+static std::atomic<int> phone_render_tid{0},phone_hz{60};
+struct PhoneHints {
+    void*manager=nullptr;void*session=nullptr;int tid=0;int64_t target=0;bool tried=false;
+    int(*update)(void*,int64_t)=nullptr;int(*report)(void*,int64_t)=nullptr;void*(*create)(void*,const int32_t*,size_t,int64_t)=nullptr;void(*close)(void*)=nullptr;
+};
+static void phone_frame_hint(double dt,double pacer_wait,double budget,int unpaced){
+    static PhoneHints h;static int self=0;
+    const int tid=phone_render_tid.load();if(!tid)return;
+    if(!self){self=(int)gettid();setpriority(PRIO_PROCESS,self,-8);}
+    const int64_t target=(int64_t)(budget*1e6);
+    if(!h.tried){h.tried=true;
+        if(void*lib=dlopen("libandroid.so",RTLD_NOW)){
+            auto get=(void*(*)(void))dlsym(lib,"APerformanceHint_getManager");
+            h.create=(void*(*)(void*,const int32_t*,size_t,int64_t))dlsym(lib,"APerformanceHint_createSession");
+            h.update=(int(*)(void*,int64_t))dlsym(lib,"APerformanceHint_updateTargetWorkDuration");
+            h.report=(int(*)(void*,int64_t))dlsym(lib,"APerformanceHint_reportActualWorkDuration");
+            h.close=(void(*)(void*))dlsym(lib,"APerformanceHint_closeSession");
+            if(get&&h.create&&h.update&&h.report&&h.close)h.manager=get();
+        }
+    }
+    if(!h.manager)return;
+    if(h.tid!=tid){if(h.session)h.close(h.session);const int32_t ids[2]={self,tid};h.session=h.create(h.manager,ids,2,target);h.tid=tid;h.target=target;
+        std::printf("rr-phone: performance hints %s, %.1f ms a frame\n",h.session?"on":"refused",budget);std::fflush(stdout);}
+    if(!h.session)return;
+    if(h.target!=target&&!h.update(h.session,target))h.target=target;
+    const double work=dt-pacer_wait;
+    if(!unpaced&&work>0.1&&work<500.0)h.report(h.session,(int64_t)(work*1e6));
+}
+// The render thread, just before each swap: its EGL surface keeps the window alive here.
+static void phone_render_thread(){
+    static thread_local bool first=true;static EGLSurface done=EGL_NO_SURFACE;static int done_hz=0;
+    static int(*set_rate)(ANativeWindow*,float,int8_t)=nullptr;
+    if(first){first=false;const int tid=(int)gettid();setpriority(PRIO_PROCESS,tid,-8);phone_render_tid.store(tid);
+        if(void*lib=dlopen("libandroid.so",RTLD_NOW))set_rate=(int(*)(ANativeWindow*,float,int8_t))dlsym(lib,"ANativeWindow_setFrameRate");}
+    const int hz=phone_hz.load();const EGLSurface now=eglGetCurrentSurface(EGL_DRAW);
+    if(!set_rate||now==EGL_NO_SURFACE||(now==done&&hz==done_hz))return;
+    int n=0;SDL_Window**all=SDL_GetWindows(&n);
+    if(all&&n>0)if(auto*w=(ANativeWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(all[0]),SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER,nullptr)){
+        const int r=set_rate(w,(float)hz,1);   // 1 = fixed source: the rate the picture is made at
+        std::printf("rr-phone: asked the screen for %d Hz (%s)\n",hz,r?"refused":"ok");std::fflush(stdout);}
+    SDL_free(all);done=now;done_hz=hz;
+}
+static void phone_rate_guard(double dt,double budget,double graphics,int unpaced,uint64_t now_ms){
+    static uint64_t race_since=0,win_start=0;static int frames=0,late=0,strikes=0;static double over=0,waited=0;
+    phone_hz.store(budget>12.0?60:120);
+    auto clear=[&](uint64_t from){win_start=from;frames=late=0;over=waited=0;};
+    if(unpaced||!racing()){race_since=0;strikes=0;return;}
+    if(!race_since){race_since=now_ms;clear(now_ms+3000);return;}
+    if(now_ms<win_start)return;
+    frames++;if(dt>budget*1.2){late++;over+=dt-budget;waited+=graphics;}
+    if(now_ms-win_start<4000)return;
+    strikes=frames>=20&&late*100>frames*15?strikes+1:0;
+    if(frames>=20&&(late*3>frames||strikes>=2)){
+        strikes=0;int to=-1;
+        if(waited*2>over&&(to=rr_phone_resolution_step_down())>=0)
+            std::printf("rr-phone: %d of %d race frames over %.1f ms, the graphics late; resolution lowered to step %d\n",late,frames,budget,to);
+        else if(waited*2<=over&&rr_phone_correction_off())
+            std::printf("rr-phone: %d of %d race frames over %.1f ms, the game late; Precise vertices off\n",late,frames,budget);
+        else if((to=rr_phone_rate_step_down())>=0)
+            std::printf("rr-phone: %d of %d race frames over %.1f ms; frame rate lowered to %s\n",late,frames,budget,to==2?"120 FPS":to==1?"60 FPS":"Original");
+        std::fflush(stdout);clear(now_ms+1000);return;   // a second to settle
+    }
+    clear(now_ms);
+}
+#endif
+// Full rider and bike models at every distance (pc_services.cpp lod_percent) cost about 4 ms a frame on a desktop. When
+// the game's own work keeps more than a tenth of two seconds' frames late, that race goes on with the setting's distance.
+static bool models_late=false;
+extern "C" int rr_full_models_late(void){return models_late;}
+static void models_guard(double dt,double budget,double game,int unpaced,uint64_t now_ms){
+    static uint64_t from=0;static int frames=0,late=0;
+    if(!racing()){models_late=false;from=0;return;}
+    if(unpaced||models_late)return;
+    if(!from){from=now_ms+3000;frames=late=0;return;}   // the start of a race loads
+    if(now_ms<from)return;
+    frames++;if(dt>budget*1.2&&dt<500.0&&game>budget*0.9)late++;
+    if(now_ms-from<2000)return;
+    if(frames>=20&&late*10>frames){models_late=true;psx_mod_counter_add("rr.lod.late",1);
+        std::printf("rr-lod: %d of %d race frames late; full models at the setting's own distance for this race\n",late,frames);std::fflush(stdout);}
+    from=now_ms;frames=late=0;
+}
 extern "C" void rr_stall_tick(uint64_t now,uint64_t freq,uint64_t pacer,uint64_t queue_ns,uint64_t sync_ns,uint64_t busy_ns,
                               uint64_t underruns,double period_ms,int unpaced,unsigned long long frame){
     if(!freq)return;
@@ -266,11 +390,28 @@ extern "C" void rr_stall_tick(uint64_t now,uint64_t freq,uint64_t pacer,uint64_t
 #ifndef RR_PUBLIC_RELEASE
     low_end_tick(dt,wait,queue,sync,busy,budget,unpaced,frame,now_ms);
 #endif
+    models_guard(dt,budget,std::max(0.0,dt-wait-queue-sync),unpaced,now_ms);
     push_graph(dt,budget,flag);
     show_text(now_ms,budget);
+#ifdef __ANDROID__
+    phone_frame_hint(dt,wait,budget,unpaced);
+    phone_rate_guard(dt,budget,queue+sync,unpaced,now_ms);
+#endif
     // Test only (RR_TEST_STALL_MS): one game-side stall of that length every 300 frames.
     if(test_stall&&ticks%300==0)SDL_Delay((uint32_t)test_stall);
 #ifndef RR_PUBLIC_RELEASE
     low_end_spin(unpaced);
 #endif
+}
+
+// RR_PATH_TRACE=<file> (tests): Player 1's rider, his bike block and the camera, whole, once a VBlank while racing.
+extern "C" uint8_t* memory_get_ram_ptr(void);
+extern "C" void rr_path_trace(void){
+    static FILE*f=nullptr;static bool asked=false;if(!asked){asked=true;if(const char*e=std::getenv("RR_PATH_TRACE"))f=std::fopen(e,"wb");}
+    if(!f)return;auto*r=memory_get_ram_ptr();if(!r)return;
+    auto w=[&](uint32_t a){uint32_t v;std::memcpy(&v,r+(a&0x1ffffc),4);return v;};
+    const uint32_t cfg=w(0x8005B2F8);if((cfg>>21)!=(0x80000000u>>21)||r[cfg&0x1fffff]!=1)return;
+    const uint32_t a=w(0x8005B3A0),v=w(a+0x354);if((a>>21)!=(0x80000000u>>21)||(v>>21)!=(0x80000000u>>21))return;
+    const uint32_t head[4]={w(0x8005B46C),w(cfg+0xC),w(0x8005B470),(uint32_t)(SDL_GetTicksNS()/1000)};
+    std::fwrite(head,4,4,f);std::fwrite(r+(a&0x1fffff),1,0x448,f);std::fwrite(r+(v&0x1fffff),1,0x260,f);std::fwrite(r+0xCD898,1,0x46C,f);std::fwrite(r+(w(0x8005AEC0)&0x1fffff),1,0x80,f);
 }

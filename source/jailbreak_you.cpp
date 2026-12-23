@@ -217,7 +217,7 @@ void place_strings() {
     const auto& o = rrpc::rider_options();
     char lines[7][128];
     if (o.name[0][0]) std::snprintf(lines[0], 128, "YOU - %s", o.name[0]); else std::strcpy(lines[0], "YOU");
-    std::strcpy(lines[1], "Fresh outta lockup with no rep. Change your look in Options > User settings > Rider look.");
+    std::strcpy(lines[1], "Fresh outta lockup with no rep. Change your look on the main menu: Profile > Rider look.");
     std::strcpy(lines[2], "Height:       ???");
     std::strcpy(lines[3], "Weight:      ???");
     std::snprintf(lines[4], 128, "Weapon:    %s", weapon_names[weapon]);

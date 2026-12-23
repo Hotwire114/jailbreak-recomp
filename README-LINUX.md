@@ -55,8 +55,10 @@ To remove everything, delete that folder and the `JailbreakRecomp` folder.
 ## What's different from Windows (for now)
 
 - It's the same launcher as on Windows (Saves, Cheats, Options, Original mode and the rest), but
-  online play, mods and checking for updates aren't in the Linux version yet. Grab new versions
-  from the GitHub releases page.
+  online play and mods aren't in the Linux version yet. It updates itself like the Windows one:
+  it checks GitHub once a day (Game installation > Check for updates any time; needs curl or
+  wget). This works from the version after 1.2.9; before that, grab new versions from the
+  GitHub releases page.
 - Text boxes (rider names, custom cheats) are typed straight into the launcher: Enter for OK,
   Esc to cancel, Ctrl+V to paste.
 - No Discord status unless Discord is running natively (not as a Flatpak without its socket).

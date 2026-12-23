@@ -49,3 +49,7 @@ __pycache__/
 *.log
 *.toml
 *.zip
+
+# The phone app's first settings ship with the source (no player data).
+!source/android/setup/runtime/
+!source/android/setup/**

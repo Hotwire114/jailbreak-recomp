@@ -22,6 +22,7 @@
 #include "mouse_menus.h"
 #include "online_screen.h"
 #include "jailbreak_you.h"
+#include "owner_assets.h"
 #include <SDL3/SDL.h>
 #include <cstdint>
 #include <cstring>
@@ -32,10 +33,9 @@ extern "C" bool SDLCALL __real_SDL_PollEvent(SDL_Event*);
 extern "C" void __real_sio_set_pad_state_slot(int,uint16_t);
 extern "C" void rr_fast_set_mode(int);                     // race timing (fast_timing.py), as Display > Frame rate
 extern "C" void rr_fps120_set(int);
-extern "C" int rr_look_count(int kind);                    // owner_assets.c: rider look presets
-extern "C" const char*rr_look_name(int kind,int value);
+namespace rrpc{void menu_move_sound();}   // the game's own menu move sound (solo_modes.cpp), for cursor moves the game does not make
 namespace {
-bool open,editing,options_selected;int row,seat,cursor,page_kind;char draft[9],message[32];uint32_t saved_selection;
+bool menu_open,editing,options_selected;int row,seat,cursor,page_kind;char draft[9],message[32];uint32_t saved_selection;
 uint32_t borrowed;uint8_t borrowed_original[256],borrowed_current[256];bool borrowed_active;
 char labels[10][32],description[4][32],select_prompt[12],back_prompt[12];
 const unsigned expanded_count=15,label_offset=2816;
@@ -69,10 +69,12 @@ const uint32_t pause_lit=0x348A32,pause_dim=0x505A50;   // the game's selected /
 // page 13, the confirmation in the style of the game's "Abort Game?": the row
 // becomes "Quit Game?" with arrows, No / Yes beside it, No first; Yes closes the
 // game through the framework's own quit (SDL quit event: memory cards flushed).
-// The Online row sits between Options and Quit the same way (online_row; Cross
-// opens the Online screens, online_screen.cpp).
-bool main_rows,quit_row,online_row,main_hold,quit_yes;uint16_t main_mask,last_buttons2=0xffff;
-const unsigned quit_help=label_offset+8*32,online_help=quit_help+4*32;   // the Quit / Online rows' description lines (4 x 32, in the borrowed span)
+// The Profile and Online rows sit between Options and Quit the same way
+// (profile_row: Cross opens the Profile page, the player's voice and Rider look;
+// online_row: Cross opens the Online screens, online_screen.cpp). During the row
+// draw the selection is 5 Profile, 6 Online, 7 Quit.
+bool main_rows,quit_row,online_row,profile_row,main_hold,quit_yes;uint16_t main_mask,last_buttons2=0xffff;
+const unsigned quit_help=label_offset+8*32,online_help=quit_help+4*32,profile_help=online_help+4*32;   // the Quit / Online / Profile rows' description lines (4 x 32, in the borrowed span)
 uint64_t pending_text_tick;
 const char alphabet[]=" ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'-_.";
 bool ram(uint32_t p,uint32_t n){uint32_t o=p&0x1fffffff;return (p<0x200000u||(p>=0x80000000u&&p<0x80200000u)||(p>=0xa0000000u&&p<0xa0200000u))&&o<=0x200000u&&n<=0x200000u-o;}
@@ -117,21 +119,25 @@ bool layout(bool flat){
     // selection 2. The extra rows are presentation records, handled by us.
     psx_mod_write_word(0x800990C4,expanded);psx_mod_write_word(0x800990BC,(original_count&0xffff0000)|expanded_count);expanded_active=true;return true;
 }
-// PC pages (page_kind): 0 Options (Display, User settings, Audio, Game settings), the
-// same four categories as the launcher's Options; 7 Display; 8 User settings =
-// everything about a rider (1 Rider names, 10 Taunt voices) and 5 Achievements;
+// PC pages (page_kind): 0 Options (Display, Achievements, Audio, Game settings);
+// 7 Display; 5 Achievements; 18 Profile (the main menu's Profile row) = 1 Rider
+// names, 10 Taunt voices and 14 Rider look (the showroom first). 8, User settings,
+// is no longer reached (its rows all moved);
 // 6 Audio (music, the launcher's Audio page); Game settings opens the game's own
 // options page (11, the old System page with Discord, is no longer reached); 2 the pause page. 15 is Display's second screen, More options
 // (frame rate, anti-aliasing, scanlines, draw distance, soft shadows); its last
-// row opens 16, Effects (bloom, sharpening, colour, vignette). 14 Rider look (User settings' fourth row).
+// row opens 16, Effects (bloom, sharpening, colour, vignette). 14 Rider look (Profile's third row).
+// Rider names, voice and Rider look were Options > User settings' rows until 16 Dec 2026;
+// only the menu moved: the same keys (rider-options.ini [riders] rename/name1/name2,
+// launcher.ini [audio] voice1/2 and the [riders] look keys) are read and saved.
 // Achievements (5): eight rows over the list and its last row, Reset all
 // achievements; ach_index is the lit entry, ach_top the first one shown.
 int ach_index,ach_top;bool ach_confirm;
 // Display (7) groups the launcher's way: Screen (17), Picture (15), the draw
 // distance (Detail) and Effects (16).
-int page_count(){return page_kind==13?5:page_kind==0||page_kind==8||page_kind==7||page_kind==17?4:page_kind==5||page_kind==14?8:page_kind==11?3:page_kind==15?6:page_kind==16?5:3;}
-int parent_kind(int k){return k==1||k==10||k==5||k==14?8:k==2?2:k==15||k==16||k==17?7:0;}
-int row_in_parent(int k){return k==10||k==8||k==15?1:k==14||k==6?2:k==11||k==5||k==16?3:0;}
+int page_count(){return page_kind==13?6:page_kind==0||page_kind==7||page_kind==17?4:page_kind==5||page_kind==14?8:page_kind==11?3:page_kind==15?6:page_kind==16?5:3;}
+int parent_kind(int k){return k==1||k==10||k==14?18:k==2?2:k==15||k==16||k==17?7:0;}
+int row_in_parent(int k){return k==10||k==15||k==5?1:k==14||k==6?2:k==11||k==16?3:0;}
 // change_graphics items (pc_services.h) of the Display rows; -1: HD UI / HUD labels
 // (rider options), -2: opens a page.
 static int display_item(int kind,int r){
@@ -140,10 +146,19 @@ static int display_item(int kind,int r){
     if(kind==16)return r<4?9+r:13;
     return r==2?8:-2;
 }
-// Rider look rows: 0/1 paint, 2/3 name tag, 4/5 outfit, 6/7 colours (Player 1, Player 2).
-// The launcher's page also has "Reset rider look"; here every row steps back to Original.
-int&look_value(rrpc::RiderOptions&o,int r){return r<2?o.paint[r]:r<4?o.tag[r-2]:r<6?o.outfit[r-4]:o.colour[r-6];}
-int look_step(int r,int v,int d){int n=rr_look_count(r/2);return ((v+d)%n+n)%n;}
+// Rider look: a list of eight rows at a time (as Achievements), each setting for
+// Player 1 then Player 2: bike paint, outfit, colours, name tag, the colours by
+// part (jacket, trousers, gloves, boots, helmet, skin: used with Colours Custom), then the HUD's bars (who they
+// are for, each bar's four states). look_index is the lit item, look_top the first shown. Every row steps
+// back to Original (the launcher's page also has "Reset rider look").
+const int look_kinds[]={RR_LOOK_PAINT,RR_LOOK_OUTFIT,RR_LOOK_COLOUR,RR_LOOK_TAG,RR_LOOK_JACKET,RR_LOOK_JACKET2,RR_LOOK_TROUSERS,RR_LOOK_TROUSERS2,RR_LOOK_GLOVES,RR_LOOK_BOOTS,RR_LOOK_HELMET,RR_LOOK_HELMET2,RR_LOOK_SKIN,
+    RR_LOOK_BARS_FOR,RR_LOOK_LIFE_FULL,RR_LOOK_LIFE_MID,RR_LOOK_LIFE_LOW,RR_LOOK_LIFE_FLASH,RR_LOOK_BIKE_FULL,RR_LOOK_BIKE_MID,RR_LOOK_BIKE_LOW,RR_LOOK_BIKE_FLASH};   // as the showroom (showroom.cpp)
+const int look_items=2*(int)(sizeof look_kinds/sizeof*look_kinds);
+int look_index,look_top;
+int look_kind(int item){return look_kinds[(item/2)%(look_items/2)];}
+int&look_value(rrpc::RiderOptions&o,int item){const int k=look_kind(item),s=item&1;
+    return k==RR_LOOK_PAINT?o.paint[s]:k==RR_LOOK_TAG?o.tag[s]:k==RR_LOOK_OUTFIT?o.outfit[s]:k==RR_LOOK_COLOUR?o.colour[s]:o.more[k-RR_LOOK_KINDS][s];}
+int look_step(int item,int v,int d){return rr_look_step(look_kind(item),v,d);}
 // Borrowed-layout record fields (120-byte frontend menu records): +8 type (0x0C
 // bar, 0x0D bar with arrows), +18 the selection that lights it, +20 string id,
 // +36/+38 label x/y, +48/+50 bar x/y, +52.. the arrows' texture, colour and x/y.
@@ -158,27 +173,31 @@ void row_arrows(unsigned row,bool on){
 void layout_style(bool main_banner,int rows){
     uint32_t name;std::memcpy(&name,expanded_original+120+16,4);
     psx_mod_write_word(expanded+120+16,main_banner?name:0x4e54504f);
-    rec_half(10,18,rows>=5?151:rows==4?131:123);   // the description below the rows, not under the last bar
-    for(unsigned rec=13;rec<15;rec++){rec_half(rec,26,rows>=4?212:226);rec_half(rec,34,rows>=4?212:226);}
+    rec_half(10,18,rows>=6?171:rows==5?151:rows==4?131:123);   // the description below the rows, not under the last bar
+    // The Select / Help line: 212 under four or five rows; with six the description (171, four lines
+    // to ~213) needs the room, so it goes back to the game's own 226, as under its three rows.
+    const int hint=rows>=6?226:rows>=4?212:226;
+    for(unsigned rec=13;rec<15;rec++){rec_half(rec,26,hint);rec_half(rec,34,hint);}
 }
 // A row record's label back in its own place with Solo's text (the Quit Game?
 // value borrows the row under the question).
 void row_plain(unsigned rec){rec_half(rec,36,37);rec_half(rec,38,first_row+20*((int)rec-2));uint16_t s;std::memcpy(&s,expanded_original+2*120+20,2);rec_half(rec,20,s);}
-void row4_plain(){row_plain(6);row_plain(7);}
-// The main menu's five rows (PC menu closed). The game lights the row at its
-// selection while it draws them; with Online or Quit lit the selection is 5 or
-// 6 during the row draw only (rider_menu_font), as for the PC pages.
+void row4_plain(){row_plain(6);row_plain(7);row_plain(8);}
+// The main menu's six rows (PC menu closed). The game lights the row at its
+// selection while it draws them; with Profile, Online or Quit lit the selection
+// is 5, 6 or 7 during the row draw only (rider_menu_font), as for the PC pages.
 void main_records(){
-    if(main_selection()<4||main_selection()>6)quit_row=online_row=false;   // 5 / 6: polled inside the row draw
+    if(main_selection()<4||main_selection()>7)quit_row=online_row=profile_row=false;   // 5 / 6 / 7: polled inside the row draw
     static const char quit_lines[4][32]={"Close the game and go","back to Windows.","",""};   // within the 4:3 description box
     static const char online_lines[4][32]={"Race people online:","rooms, room codes","and chat.",""};
+    static const char profile_lines[4][32]={"Your name, your voice","and your rider's look.","",""};
     for(unsigned i=0;i<8;i++){
-        rec_half(i+2,18,i<5?(int)i+2:0xfffe);rec_half(i+2,48,i<5?20:0xfe00);
-        const char*name=i==3?"Online":i==4?"Quit":"";
+        rec_half(i+2,18,i<6?(int)i+2:0xfffe);rec_half(i+2,48,i<6?20:0xfe00);
+        const char*name=i==3?"Profile":i==4?"Online":i==5?"Quit":"";
         for(unsigned j=0;j<32;j++)psx_mod_write_byte(expanded+label_offset+i*32+j,j<=std::strlen(name)?name[j]:0);
     }
-    for(unsigned j=0;j<128;j++){psx_mod_write_byte(expanded+quit_help+j,quit_lines[j/32][j%32]);psx_mod_write_byte(expanded+online_help+j,online_lines[j/32][j%32]);}
-    row_arrows(3,false);row_arrows(4,false);row4_plain();layout_style(true,5);
+    for(unsigned j=0;j<128;j++){psx_mod_write_byte(expanded+quit_help+j,quit_lines[j/32][j%32]);psx_mod_write_byte(expanded+online_help+j,online_lines[j/32][j%32]);psx_mod_write_byte(expanded+profile_help+j,profile_lines[j/32][j%32]);}
+    row_arrows(3,false);row_arrows(4,false);row_arrows(5,false);row4_plain();layout_style(true,6);
 }
 // The game's own tables back, wherever the game is now (it has left the root
 // menu, or is about to on this press).
@@ -188,9 +207,9 @@ void main_drop(){
         psx_mod_write_word(0x800990C4,original_table);psx_mod_write_word(0x800990BC,original_count);psx_mod_write_half(0x800990BA,original_last);
         psx_mod_counter_add("rr.menu.main_rows_dropped",1);
     }
-    expanded_active=false;main_rows=false;quit_row=online_row=false;
+    expanded_active=false;main_rows=false;quit_row=online_row=profile_row=false;
 }
-void sync_selection(){if(open&&page_kind!=2&&main_context())psx_mod_write_half(0x800990B8,(uint16_t)(row?4:2));}
+void sync_selection(){if(menu_open&&page_kind!=2&&main_context())psx_mod_write_half(0x800990B8,(uint16_t)(row?4:2));}
 void release_text(){if(borrowed_active){auto*r=memory_get_ram_ptr()+(borrowed&0x1fffff);if(!std::memcmp(r,borrowed_current,256))std::memcpy(r,borrowed_original,256);borrowed_active=false;}}
 bool borrow_text(uint32_t address){
     if(borrowed_active)return true;if(!ram(address,256))return false;
@@ -204,9 +223,9 @@ bool valid(char c){return c&&std::strchr(alphabet,c);}
 SDL_Window* text_window(){SDL_Window*w=SDL_GetKeyboardFocus();if(w)return w;int count=0;SDL_Window**windows=SDL_GetWindows(&count);w=count==1?windows[0]:nullptr;SDL_free(windows);return w;}
 // keep_main: back on the main menu, which keeps the borrowed layout for its
 // four rows (main_rows) instead of restoring it for a frame.
-void close(bool keep_main=false){bool owned=borrowed_active&&!std::memcmp(memory_get_ram_ptr()+(borrowed&0x1fffff),borrowed_current,256)&&(!expanded_active||(word(0x800990BC)&0xffff)==expanded_count);if(owned&&open&&page_kind!=2&&main_context()&&saved_selection>=2&&saved_selection<=4)psx_mod_write_half(0x800990B8,(uint16_t)saved_selection);uint32_t lent=borrowed;bool back_to_pause=open&&page_kind==2;
-    keep_main=keep_main&&open&&page_kind!=2&&expanded_active&&main_context()&&word(0x800990C4)==expanded&&(word(0x800990BC)&0xffff)==expanded_count;
-    if(keep_main){main_rows=true;main_records();}else{layout(false);main_rows=false;quit_row=online_row=false;}release_text();rrpc::native_ui_menu({});open=editing=false;pause_sub=0;pause_loan=false;
+void close(bool keep_main=false){bool owned=borrowed_active&&!std::memcmp(memory_get_ram_ptr()+(borrowed&0x1fffff),borrowed_current,256)&&(!expanded_active||(word(0x800990BC)&0xffff)==expanded_count);if(owned&&menu_open&&page_kind!=2&&main_context()&&saved_selection>=2&&saved_selection<=4)psx_mod_write_half(0x800990B8,(uint16_t)saved_selection);uint32_t lent=borrowed;bool back_to_pause=menu_open&&page_kind==2;
+    keep_main=keep_main&&menu_open&&page_kind!=2&&expanded_active&&main_context()&&word(0x800990C4)==expanded&&(word(0x800990BC)&0xffff)==expanded_count;
+    if(keep_main){main_rows=true;main_records();}else{layout(false);main_rows=false;quit_row=online_row=profile_row=false;}release_text();rrpc::native_ui_menu({});menu_open=editing=false;pause_sub=0;pause_loan=false;
     // Back on the game's pause menu: OPTIONS stays drawn (and selected) without a gap.
     if(back_to_pause&&paused()&&!rrpc::quick_busy()&&borrow_text(lent)){std::memcpy(memory_get_ram_ptr()+(lent&0x1fffff)+248,"OPTIONS",8);std::memcpy(borrowed_current+248,"OPTIONS",8);pause_loan=true;}release_guard=true;rrpc::music_preview(false);SDL_StopTextInput(text_window());}
 void start(bool pause){if(rrpc::netplay()||!rrpc::rider_options().menu||!(pause?paused():main_menu()))return;
@@ -215,9 +234,11 @@ void start(bool pause){if(rrpc::netplay()||!rrpc::rider_options().menu||!(pause?
     uint32_t address=0x800A3C00;
     if(pause){auto*cpu=debug_cpu_ptr;uint32_t table=cpu?word(cpu->gpr[28]+0x8b8):0;if(!ram(table,4*130))return;address=word(table+128*4);}
     if(!borrow_text(address))return;
-    saved_selection=pause?0:main_selection();open=true;editing=false;row=0;page_kind=pause?2:0;message[0]=0;release_guard=true;if(!pause&&!layout(true)){close();return;}if(!pause)layout_style(false,3);sync_selection();psx_mod_counter_add(pause?"rr.menu.pause_open":"rr.menu.open",1);}
+    saved_selection=pause?0:main_selection();menu_open=true;editing=false;row=0;page_kind=pause?2:0;message[0]=0;release_guard=true;if(!pause&&!layout(true)){close();return;}if(!pause)layout_style(false,3);sync_selection();psx_mod_counter_add(pause?"rr.menu.pause_open":"rr.menu.open",1);}
 // Quit on the main menu: the confirmation page, No first.
-void confirm_quit(){start(false);if(!open||page_kind!=0)return;page_kind=13;row=4;quit_yes=false;quit_row=true;online_row=false;layout_style(true,5);psx_mod_write_half(0x800990B8,4);psx_mod_counter_add("rr.menu.quit_confirm",1);}
+void confirm_quit(){start(false);if(!menu_open||page_kind!=0)return;page_kind=13;row=5;quit_yes=false;quit_row=true;online_row=profile_row=false;layout_style(true,6);psx_mod_write_half(0x800990B8,4);psx_mod_counter_add("rr.menu.quit_confirm",1);}
+// Profile on the main menu: the PC menu opened on the Profile page (name, voice, Rider look).
+void open_profile(int at=0){start(false);if(!menu_open||page_kind!=0)return;page_kind=18;row=at;quit_row=online_row=profile_row=false;sync_selection();psx_mod_counter_add("rr.menu.profile_open",1);}
 // Yes: the game's own tables and text back first, then the framework's normal
 // quit (main.cpp: SDL quit -> shutdown_runtime, which flushes the memory cards;
 // our achievements are flushed at exit, settings are written when changed).
@@ -230,7 +251,7 @@ void pause_lend(CPUState*c){
     uint32_t table=word(c->gpr[28]+0x8b8);if(!ram(table,4*130)||!borrow_text(word(table+128*4)))return;
     std::memcpy(memory_get_ram_ptr()+(borrowed&0x1fffff)+248,"OPTIONS",8);std::memcpy(borrowed_current+248,"OPTIONS",8);pause_loan=true;
 }
-bool row4_ready(){return rrpc::rider_options().menu&&paused()&&borrowed_active&&(open?page_kind==2:pause_loan);}
+bool row4_ready(){return rrpc::rider_options().menu&&paused()&&borrowed_active&&(menu_open?page_kind==2:pause_loan);}
 uint16_t pause_cursor(){return (uint16_t)(word(0x800540D8)>>16);}
 // The game's pause drawer 0x8002D718 draws the heading and three rows through
 // 0x8002CB08 (string index, rectangle, colour, centred) and draws no row when
@@ -242,7 +263,7 @@ uint16_t pause_cursor(){return (uint16_t)(word(0x800540D8)>>16);}
 // Every pad poll with the PC menu closed: keep the main menu's four rows while
 // the root menu shows; drop them as soon as the game has left it.
 void main_tick(){
-    if(!rrpc::rider_options().menu||open)return;
+    if(!rrpc::rider_options().menu||menu_open)return;
     const bool root=main_context();
     if(!root)main_hold=false;
     if(main_rows&&!root){main_drop();return;}
@@ -256,7 +277,7 @@ bool pause_drawer(CPUState*c){
     if(row4_drawing){row4_drawing=false;return false;}
     uint32_t sp=c->gpr[29];if(!row4_ready()||!ram(sp+16,16))return false;
     psx_mod_write_half(sp+26,(uint16_t)((int16_t)(word(sp+26)&0xffff)+15));
-    psx_mod_write_word(sp+16,lit&&!open?pause_lit:pause_dim);psx_mod_write_word(sp+20,2);
+    psx_mod_write_word(sp+16,lit&&!menu_open?pause_lit:pause_dim);psx_mod_write_word(sp+20,2);
     c->gpr[4]=word(0x8005AD2C);c->gpr[5]=4;c->gpr[6]=sp+24;c->gpr[7]=word(0x8005B5AC)+20;
     c->gpr[31]=0x8002D9CCu;c->pc=0x8002CB08u;row4_drawing=true;psx_mod_counter_add("rr.menu.pause_row4",1);return true;
 }
@@ -266,18 +287,18 @@ void accept(){if(!editing){
     if(page_kind==13){if(quit_yes)quit_game();else{close(true);quit_row=true;main_records();}return;}
     // Options' fourth row, Game settings, opens the System page: the game's own options, Discord and
     // Performance. (It used to jump straight to the game's options, which left Performance unreachable.)
-    if(page_kind==0){page_kind=([](int n){const int p[]={7,8,6,11};return p[n];})(row);row=0;if(page_kind==6)rrpc::music_preview(true);sync_selection();}
+    if(page_kind==0){page_kind=([](int n){const int p[]={7,5,6,11};return p[n];})(row);row=0;ach_index=ach_top=0;ach_confirm=false;if(page_kind==6)rrpc::music_preview(true);sync_selection();}
     else if(page_kind==7&&row!=2){page_kind=row==0?17:row==1?15:16;row=0;message[0]=0;sync_selection();}   // Screen, Picture, Effects
     else if(page_kind==7||page_kind==15||page_kind==16||page_kind==17){int item=display_item(page_kind,row);
         if(item>=0){if(!rrpc::change_graphics(item))std::strcpy(message,"CHANGE FAILED");else message[0]=0;}
         else{auto next=rrpc::rider_options();if(row==4)next.hd=!next.hd;else next.large=!next.large;persist(next);}}
     // Rider look: the showroom (showroom.cpp), a race the game draws itself; the
     // page of rows when it cannot start.
-    else if(page_kind==8&&row==2&&rrpc::showroom_begin())return;
-    else if(page_kind==8){page_kind=([](int n){const int p[]={1,10,14,5};return p[n];})(row);row=0;ach_index=ach_top=0;ach_confirm=false;sync_selection();}
+    else if(page_kind==18&&row==2&&rrpc::showroom_begin())return;
+    else if(page_kind==18){page_kind=([](int n){const int p[]={1,10,14};return p[n];})(row);row=0;look_index=look_top=0;sync_selection();}
     else if(page_kind==5){if(ach_index<rrpc::achievement_count())return;if(!ach_confirm){ach_confirm=true;return;}
         ach_confirm=false;std::strcpy(message,rrpc::reset_achievements()?"ACHIEVEMENTS RESET":"RESET FAILED");}
-    else if(page_kind==14){auto next=rrpc::rider_options();if(row<8)look_value(next,row)=look_step(row,look_value(next,row),1);persist(next);}
+    else if(page_kind==14){auto next=rrpc::rider_options();look_value(next,look_index)=look_step(look_index,look_value(next,look_index),1);persist(next);}
     else if(page_kind==11){if(row==2){if(!rrpc::cycle_performance())std::strcpy(message,"COULD NOT SAVE");}else if(row==0){if(!rrpc::toggle_discord())std::strcpy(message,rrpc::discord_configured()?"COULD NOT SAVE":"DISCORD NEEDS AN APP ID");}else {close();main_hold=true;if(main_context())psx_mod_write_half(0x800990B8,4);bypass_until=SDL_GetTicks()+1000;}}
     else if(page_kind==10){if(row<2){auto next=rrpc::rider_options();next.voice[row]=rrpc::voice_next(next.voice[row],1,row);if(persist(next))rrpc::voice_preview(next.voice[row],row);}else {auto next=rrpc::rider_options();next.voice[0]=next.voice[1]=0;persist(next);}}
     // Quick resume closes the PC menu first: the game's own pause-menu text is
@@ -292,9 +313,11 @@ void accept(){if(!editing){
     auto next=rrpc::rider_options();std::strcpy(next.name[seat],name);next.names=true;
     if(persist(next)){editing=false;SDL_StopTextInput(text_window());rrpc::personal_touch();psx_mod_counter_add("rr.menu.name_saved",1);}
 }
-void cancel(){if(editing){editing=false;message[0]=0;SDL_StopTextInput(text_window());psx_mod_counter_add("rr.menu.cancel",1);}else if(page_kind==2&&pause_sub){pause_sub=0;row=1;message[0]=0;}else if(page_kind==13){close(true);quit_row=true;main_records();}else if(page_kind==0)close(true);else if(page_kind==2)close();else{int old=page_kind;page_kind=parent_kind(old);row=row_in_parent(old);rrpc::music_preview(false);message[0]=0;sync_selection();}}
-void move(int dx,int dy){if(!editing){if(page_kind==13){if(dx){quit_yes=!quit_yes;message[0]=0;}return;}if(page_kind==2&&pause_sub&&dx&&row<2){quick_slot=(quick_slot+dx+rrpc::quick_slots)%rrpc::quick_slots;message[0]=0;return;}if(page_kind==6&&dx){rrpc::music_change(row,dx);return;}if(page_kind==10&&dx&&row<2){auto next=rrpc::rider_options();next.voice[row]=rrpc::voice_next(next.voice[row],dx,row);if(persist(next))rrpc::voice_preview(next.voice[row],row);return;}
-    if(page_kind==14&&dx&&row<8){auto next=rrpc::rider_options();look_value(next,row)=look_step(row,look_value(next,row),dx);persist(next);return;}
+void cancel(){if(editing){editing=false;message[0]=0;SDL_StopTextInput(text_window());psx_mod_counter_add("rr.menu.cancel",1);}else if(page_kind==2&&pause_sub){pause_sub=0;row=1;message[0]=0;}else if(page_kind==13){close(true);quit_row=true;main_records();}else if(page_kind==18){close(true);profile_row=true;main_records();}else if(page_kind==0)close(true);else if(page_kind==2)close();else{int old=page_kind;page_kind=parent_kind(old);row=row_in_parent(old);rrpc::music_preview(false);message[0]=0;sync_selection();}}
+void move(int dx,int dy){if(!editing&&dy&&page_kind!=2)rrpc::menu_move_sound();   // the highlight moves (frontend only: none in a race's pause page)
+    if(!editing){if(page_kind==13){if(dx){quit_yes=!quit_yes;message[0]=0;rrpc::menu_move_sound();}return;}if(page_kind==2&&pause_sub&&dx&&row<2){quick_slot=(quick_slot+dx+rrpc::quick_slots)%rrpc::quick_slots;message[0]=0;return;}if(page_kind==6&&dx){rrpc::music_change(row,dx);return;}if(page_kind==10&&dx&&row<2){auto next=rrpc::rider_options();next.voice[row]=rrpc::voice_next(next.voice[row],dx,row);if(persist(next))rrpc::voice_preview(next.voice[row],row);return;}
+    if(page_kind==14&&dx){auto next=rrpc::rider_options();look_value(next,look_index)=look_step(look_index,look_value(next,look_index),dx);persist(next);return;}
+    if(page_kind==14&&dy){look_index=(look_index+dy+look_items)%look_items;if(look_index<look_top)look_top=look_index;if(look_index>=look_top+8)look_top=look_index-7;row=look_index-look_top;message[0]=0;return;}
     if(page_kind==5&&dy){int n=rrpc::achievement_count()+1;ach_index=(ach_index+dy+n)%n;if(ach_index<ach_top)ach_top=ach_index;if(ach_index>=ach_top+8)ach_top=ach_index-7;row=ach_index-ach_top;ach_confirm=false;message[0]=0;return;}
     if(dx&&(page_kind==15||page_kind==16||page_kind==17||(page_kind==7&&row==2))){int item=display_item(page_kind,row);
         if(item>=0){if(!rrpc::change_graphics(item,dx))std::strcpy(message,"CHANGE FAILED");else message[0]=0;}
@@ -307,11 +330,11 @@ void page(){
     std::memset(labels,0,sizeof labels);std::memset(description,0,sizeof description);
     if(page_kind==13){
         // The main menu with its Quit row as the game's "Abort Game? < No >" row.
-        const char*names[]={"Solo","Multiplayer","Options","Online","Quit Game?"};for(int i=0;i<5;i++)std::strcpy(labels[i],names[i]);
+        const char*names[]={"Solo","Multiplayer","Options","Profile","Online","Quit Game?"};for(int i=0;i<6;i++)std::strcpy(labels[i],names[i]);
         std::strcpy(description[0],"Close the game now?");std::strcpy(description[1],"Your saves, settings and");std::strcpy(description[2],"achievements are kept.");
     }else if(page_kind==0){
-        const char*names[]={"Display","User settings","Audio","Game settings"};for(int i=0;i<4;i++)std::strcpy(labels[i],names[i]);
-        const char*help[]={"Screen, picture, effects.","Names, voices, looks.","Original or your own music.","Game options, Performance."};std::strcpy(description[0],help[row]);std::strcpy(description[1],"Select to open this category.");
+        const char*names[]={"Display","Achievements","Audio","Game settings"};for(int i=0;i<4;i++)std::strcpy(labels[i],names[i]);
+        const char*help[]={"Screen, picture, effects.","Local achievements.","Original or your own music.","Game options, Performance."};std::strcpy(description[0],help[row]);std::strcpy(description[1],"Select to open this category.");
     }else if(page_kind==7){
         // Display: the launcher's groups (Screen, Picture, Detail, Effects). The
         // draw distance is Detail's only live setting, so it sits here as a value.
@@ -350,15 +373,28 @@ void page(){
         const char*l1[]={"Soft glow on lights, sky.","Crisper detail, no halos.","Richer colour, contrast.","Darker picture corners.","Soft edges on bike shadows."};
         const bool heavy=row<4?rr_post_heavy(row,o.post[row]):rr_shadow_heavy(o.shadow);
         std::strcpy(description[0],heavy?"Heavy on the GPU.":l1[row]);std::strcpy(description[1],heavy?"Lower it if races stutter.":"Races only; HUD untouched.");std::strcpy(description[2],"Left/Right: change.");
-    }else if(page_kind==8){
-        const char*names[]={"Rider names","Taunt voices","Rider look","Achievements"},*l1[]={"Both riders' race names.","Taunts in a rider's voice.","Bike paint, name tag","Local achievements."},*l2[]={"Saved on this PC.","Each player picks one.","colour and outfit.","Saved on this PC."};
-        for(int i=0;i<4;i++)std::strcpy(labels[i],names[i]);std::strcpy(description[0],l1[row]);std::strcpy(description[1],l2[row]);
+    }else if(page_kind==18){
+        // Profile: the player's name, voice and Rider look (the main menu's Profile row).
+        const char*names[]={"Rider name","Voice","Rider look"},*l1[]={"Your name in races,","Your taunts in another","Bike paint, outfit,"},*l2[]={"instead of the game's.","rider's voice.","colours and name tag."},
+                  *l3[]={"Each player has their own.","Each player picks one.","Each player has their own."};
+        const int r=row<3?row:0;for(int i=0;i<3;i++)std::strcpy(labels[i],names[i]);std::strcpy(description[0],l1[r]);std::strcpy(description[1],l2[r]);std::strcpy(description[2],l3[r]);
     }else if(page_kind==14){
         // Rider look: per player, applied in races (rider_enhancements.cpp).
-        auto o=rrpc::rider_options();const char*what[]={"paint","tag","outfit","colours"};
-        for(int r=0;r<8;r++)std::snprintf(labels[r],32,"P%d %s: %s",r%2+1,what[r/2],rr_look_name(r/2,look_value(o,r)));
-        const char*l1[]={"Your bike's colour.","Your race name's colour.","Gang and rank, or police.","Your rider's colours."},*l2[]={"Left/Right: choose.","Left/Right: choose.","Not in Jail Break.","Not in Jail Break."};
-        std::strcpy(description[0],l1[(row/2)&3]);std::strcpy(description[1],l2[(row/2)&3]);std::strcpy(description[2],"Not in Five-O races.");
+        // Eight of the list's rows from look_top; the lit one is look_index.
+        auto o=rrpc::rider_options();
+        const char*what[RR_LOOK_ALL]={"paint","tag","outfit","colours","jacket","trousers","gloves","boots","helmet","skin","jacket pattern","leg pattern","helmet pattern","bars for",
+            "health full","health mid","health low","health flash","bike full","bike mid","bike low","bike flash"};
+        for(int r=0;r<8;r++){const int item=look_top+r;if(item<look_items)std::snprintf(labels[r],32,"P%d %s: %s",item%2+1,what[look_kind(item)],rr_look_name(look_kind(item),look_value(o,item)));}
+        const char*l1[RR_LOOK_ALL]={"Your bike's colour.","Your race name's colour.","Gang and rank, or police.","A preset, or Custom.",
+                         "Jacket, chest and arms.","Trousers and legs.","Gloves.","Boots, up to the knee.","Helmet, cap or hair. Not Spaz.","Skin.","The jacket's pattern.","The trousers' pattern.","The helmet's pattern.","Your bars, or every rider's.",
+                         "Health bar, 97 and over.","Health bar, 65 to 96.","Health bar, 33 to 64.","Health bar under 33.",
+                         "Bike bar, 97 and over.","Bike bar, 65 to 96.","Bike bar, 33 to 64.","Bike bar under 33."},
+                  *l2[RR_LOOK_ALL]={"Jail Break: pick YOU.","Jail Break: pick YOU.","Jail Break: pick YOU.","Jail Break: pick YOU.",   // the YOU alias wears the look (jailbreak_you.cpp)
+                         "With Colours: Custom.","With Colours: Custom.","With Colours: Custom.","With Colours: Custom.","With Colours: Custom.","With Colours: Custom.","With Colours: Custom.","With Colours: Custom.","With Colours: Custom.","On the race HUD.",
+                         "Original: green.","Original: yellow.","Original: red.","Flashes. Original: red.",
+                         "Original: green.","Original: yellow.","Original: red.","Flashes. Original: red."};
+        const int k=look_kind(look_index);std::strcpy(description[0],l1[k]);std::strcpy(description[1],l2[k]);
+        std::strcpy(description[2],rr_look_is_colour(k)?"Wheel: Profile > Rider look.":k>=RR_LOOK_BARS_FOR?"Not online.":"Not in Five-O races.");
     }else if(page_kind==11){std::snprintf(labels[0],32,"Discord: %s",rrpc::graphics_options().discord?"On":"Off");std::strcpy(labels[1],"Game options");{const char*perf[]={"Off","FPS","Graph"};std::snprintf(labels[2],32,"Performance: %s",perf[rrpc::graphics_options().performance]);}std::strcpy(description[0],row==2?"Frame rate and frame times,":row?"Original game settings.":"Optional playing status.");std::strcpy(description[1],row==2?"top left. Graph: red = stall.":row?"Saves, sound and controls.":rrpc::discord_status());
     }else if(page_kind==10){for(int i=0;i<2;i++)std::snprintf(labels[i],32,"Player %d: %s",i+1,rrpc::voice_name(rrpc::rider_options().voice[i]));std::strcpy(labels[2],"Reset voices");
         std::strcpy(description[0],row==2?"Both players back to":"Taunts in a rider's voice.");std::strcpy(description[1],row==2?"their own voices.":"Left/Right: choose a voice.");
@@ -393,7 +429,7 @@ void page(){
     // The owner's text (F2 in-game editor, game_editor.cpp): whole help lines,
     // and a label's words before ": " (its value stays live). Not while a name
     // is being typed.
-    const char*where=page_kind==13?"Main menu":page_kind==0?"Options":page_kind==7||page_kind==15||page_kind==16||page_kind==17?"Display":page_kind==8?"User settings":page_kind==11?"System":page_kind==10?"Taunt voices":page_kind==14?"Rider look":page_kind==6?"Audio":page_kind==5?"Achievements":page_kind==2?(pause_sub?"Quick resume":"Pause options"):"Rider names";
+    const char*where=page_kind==13?"Main menu":page_kind==0?"Options":page_kind==7||page_kind==15||page_kind==16||page_kind==17?"Display":page_kind==8?"User settings":page_kind==18?"Profile":page_kind==11?"System":page_kind==10?"Taunt voices":page_kind==14?"Rider look":page_kind==6?"Audio":page_kind==5?"Achievements":page_kind==2?(pause_sub?"Quick resume":"Pause options"):"Rider names";
     if(!editing){
         for(int i=0;i<8;i++){char*s=labels[i];if(!s[0])continue;char*colon=std::strstr(s,": ");
             if(colon&&colon>s){char head[32],tail[32];std::snprintf(head,sizeof head,"%.*s",(int)(colon-s),s);std::snprintf(tail,sizeof tail,"%s",colon);rrpc::menu_text(head,sizeof head,where);std::snprintf(s,32,"%s%s",head,tail);}
@@ -407,33 +443,33 @@ void page(){
             psx_mod_write_half(expanded+(i+2)*120+18,i==(unsigned)row?i+2:0xfffe);psx_mod_write_half(expanded+(i+2)*120+48,i<(unsigned)page_count()?20:0xfe00);}
         // Quit Game?: arrows on the row, and the value (the game's own "Yes" /
         // "No", strings 4 / 5) as the fifth row's label beside it, bar hidden.
-        const bool quit=page_kind==13;row_arrows(3,false);row_arrows(4,quit);
-        if(quit){row_plain(6);rec_half(7,36,190);rec_half(7,38,first_row+80);rec_half(7,20,quit_yes?4:5);}else row4_plain();
-        layout_style(quit,quit?5:3);
+        const bool quit=page_kind==13;row_arrows(3,false);row_arrows(4,false);row_arrows(5,quit);
+        if(quit){row_plain(6);row_plain(7);rec_half(8,36,190);rec_half(8,38,first_row+100);rec_half(8,20,quit_yes?4:5);}else row4_plain();
+        layout_style(quit,quit?6:3);
         rrpc::NativeMenuView view{};view.open=true;view.page=page_kind;view.count=page_count();view.selected=row;
-        const char*title=quit?"MAIN MENU":page_kind==0?"OPTIONS":page_kind==7||page_kind==15||page_kind==16||page_kind==17?"DISPLAY":page_kind==8?"USER SETTINGS":page_kind==11?"SYSTEM":page_kind==10?"TAUNT VOICES":page_kind==14?"RIDER LOOK":page_kind==6?"AUDIO":page_kind==5?"ACHIEVEMENTS":"RIDER NAMES";
+        const char*title=quit?"MAIN MENU":page_kind==0?"OPTIONS":page_kind==7||page_kind==15||page_kind==16||page_kind==17?"DISPLAY":page_kind==8?"USER SETTINGS":page_kind==18?"PROFILE":page_kind==11?"SYSTEM":page_kind==10?"TAUNT VOICES":page_kind==14?"RIDER LOOK":page_kind==6?"AUDIO":page_kind==5?"ACHIEVEMENTS":"RIDER NAMES";
         std::snprintf(view.title,sizeof view.title,"%s",title);rrpc::menu_text(view.title,sizeof view.title,where);for(int i=0;i<view.count;i++)std::strcpy(view.labels[i],labels[i]);for(int i=0;i<4;i++)std::strcpy(view.help[i],description[i]);
-        view.art=quit?7:page_kind==5?3:page_kind==14?rrpc::look_preview_art(rrpc::rider_options().outfit[row<8?row%2:0],rrpc::rider_options().colour[row<8?row%2:0],rrpc::rider_options().paint[row<8?row%2:0]):page_kind==1||page_kind==10||page_kind==14?2:page_kind==11?(row==1?4:2):page_kind==6?6:page_kind==8?(row==3?3:2):page_kind==0?([](int n){const int p[]={7,2,6,4};return p[n];})(row):page_kind==7||page_kind==15||page_kind==16||page_kind==17?7:row==1||row==3?4:row==5?2:7;
+        view.art=quit?7:page_kind==5?3:page_kind==14?rrpc::look_preview_art(rrpc::rider_options().outfit[look_index&1],rrpc::rider_options().colour[look_index&1],rrpc::rider_options().paint[look_index&1]):page_kind==1||page_kind==10||page_kind==14?2:page_kind==11?(row==1?4:2):page_kind==6?6:page_kind==8?(row==1?3:2):page_kind==18?2:page_kind==0?([](int n){const int p[]={7,3,6,4};return p[n];})(row):page_kind==7||page_kind==15||page_kind==16||page_kind==17?7:row==1||row==3?4:row==5?2:7;
         rrpc::native_ui_menu(view);
     }
     psx_mod_counter_add("rr.menu.draw",1);
 }
 }
 namespace rrpc {
-bool rider_menu_drawing(){return open&&page_kind==2&&paused();}
-bool rider_menu_is_open(){return open;}   // the PC page reads the keys itself (menu keys, controls_screen.cpp)
-bool race_pause_menu(){return paused()&&!open;}   // the game's own pause menu, the PC page closed (photo mode, showroom.cpp)
+bool rider_menu_drawing(){return menu_open&&page_kind==2&&paused();}
+bool rider_menu_is_open(){return menu_open;}   // the PC page reads the keys itself (menu keys, controls_screen.cpp)
+bool race_pause_menu(){return paused()&&!menu_open;}   // the game's own pause menu, the PC page closed (photo mode, showroom.cpp)
 // The showroom: the game's own root menu tables back before it presses
-// through them, and User settings again (Rider look lit) when it is done.
+// through them, and Profile again (Rider look lit) when it is done.
 void rider_menu_leave(){close();main_hold=true;main_drop();release_guard=false;}
-bool rider_menu_open_look(){if(open||!main_menu())return false;start(false);if(!open)return false;page_kind=8;row=2;release_guard=true;sync_selection();return true;}
+bool rider_menu_open_look(){if(menu_open||!main_menu())return false;open_profile(2);if(!menu_open)return false;release_guard=true;return true;}
 bool rider_menu_font(CPUState*c){
     // Online: no Quit row, pause OPTIONS row or jukebox library text (guest RAM).
     if(netplay()||!rider_options().menu||!ram(c->gpr[5],32))return false;
-    if(open&&!available())close();
+    if(menu_open&&!available())close();
     const char*t=(const char*)memory_get_ram_ptr()+(c->gpr[5]&0x1fffff);
     if(jukebox_loan&&!jukebox_context()){release_text();jukebox_loan=false;rrpc::music_preview(false);}
-    if(!open&&jukebox_context()){
+    if(!menu_open&&jukebox_context()){
         if(!borrowed_active&&!borrow_text(0x800A3C00))return false;
         if(!jukebox_loan&&music_is_custom())psx_mod_write_half(0x8009C5D6,0);jukebox_loan=true;
         char text[8][32]{};bool custom=music_is_custom();
@@ -459,35 +495,37 @@ bool rider_menu_font(CPUState*c){
     }
     const bool main_parent=c->gpr[31]==0x8002CDB8&&main_context()&&ram(c->gpr[29]+0x18,4)&&word(c->gpr[29]+0x18)==0x8006F968;
     const bool main_call=main_parent&&c->gpr[6]==37;
-    if(main_call&&(c->gpr[7]==50||c->gpr[7]==40)){last_main=SDL_GetTicks();if(open&&page_kind!=2)page();}
+    if(main_call&&(c->gpr[7]==50||c->gpr[7]==40)){last_main=SDL_GetTicks();if(menu_open&&page_kind!=2)page();}
     // The expanded highlight belongs only to the native draw interval. At
     // the first label its box is already drawn using a safe stock selection;
     // the remaining boxes then see the real PC row. Restore before original
     // help/action dispatch, which only has three valid entries.
-    if(main_call&&open&&page_kind!=2&&expanded_active){if(c->gpr[7]==(unsigned)first_row)psx_mod_write_half(0x800990B8,(uint16_t)(row+2));else if(c->gpr[7]==(unsigned)(first_row+140))psx_mod_write_half(0x800990B8,4);}
-    if(main_call&&!open&&main_rows&&(quit_row||online_row)){if(c->gpr[7]==(unsigned)first_row)psx_mod_write_half(0x800990B8,quit_row?6:5);else if(c->gpr[7]==(unsigned)(first_row+140))psx_mod_write_half(0x800990B8,4);}
-    if(main_call&&c->gpr[7]==90&&(!expanded_active||main_rows)&&!open)options_selected=main_selection()==4&&!quit_row&&!online_row;
-    const uint32_t extra_help=quit_row?quit_help:online_help;   // the lit extra row's description
+    if(main_call&&menu_open&&page_kind!=2&&expanded_active){if(c->gpr[7]==(unsigned)first_row)psx_mod_write_half(0x800990B8,(uint16_t)(row+2));else if(c->gpr[7]==(unsigned)(first_row+140))psx_mod_write_half(0x800990B8,4);}
+    const bool extra_row=quit_row||online_row||profile_row;   // a main-menu row the game's cursor never reaches is lit
+    if(main_call&&!menu_open&&main_rows&&extra_row){if(c->gpr[7]==(unsigned)first_row)psx_mod_write_half(0x800990B8,quit_row?7:online_row?6:5);else if(c->gpr[7]==(unsigned)(first_row+140))psx_mod_write_half(0x800990B8,4);}
+    if(main_call&&c->gpr[7]==90&&(!expanded_active||main_rows)&&!menu_open)options_selected=main_selection()==4&&!extra_row;
+    const uint32_t extra_help=quit_row?quit_help:online_row?online_help:profile_help;   // the lit extra row's description
     // Description lines (the game's help routine): four lines 11 apart from the
     // description box's y (123, or 131 under the main menu's fourth row).
     const int help_top=expanded_active?(int16_t)(word(expanded+10*120+18)&0xffff):123;
     const int help_line=(c->gpr[31]==0x80066514||c->gpr[31]==0x800665B8)&&(int)c->gpr[7]>=help_top&&(int)c->gpr[7]<=help_top+33?((int)c->gpr[7]-help_top)/11:-1;
     static rrpc::NativeMenuView stock;
-    if(!open&&main_menu()){
-        if(main_call&&c->gpr[7]==50){stock={};stock.open=true;stock.page=-1;stock.count=main_rows?5:3;stock.selected=(int)main_selection()-2;if(stock.selected<0||stock.selected>2)stock.selected=0;if(main_rows&&online_row)stock.selected=3;if(main_rows&&quit_row)stock.selected=4;
-            std::strcpy(stock.title,"MAIN MENU");std::strcpy(stock.labels[0],"Solo");std::strcpy(stock.labels[1],"Multiplayer");std::strcpy(stock.labels[2],"Options");std::strcpy(stock.labels[3],"Online");std::strcpy(stock.labels[4],"Quit");stock.art=stock.selected==0?4:stock.selected==1?2:stock.selected==2?5:stock.selected==3?2:7;
-            if(stock.selected>=3)stock.page=12;}   // Online / Quit: our picture over the game's (only PC pages, page >= 0, get one)
-        if(help_line>=0){std::strncpy(stock.help[help_line],main_rows&&(quit_row||online_row)?(const char*)memory_get_ram_ptr()+((expanded+extra_help+32*help_line)&0x1fffff):t,31);stock.help[help_line][31]=0;}
+    if(!menu_open&&main_menu()){
+        if(main_call&&c->gpr[7]==50){stock={};stock.open=true;stock.page=-1;stock.count=main_rows?6:3;stock.selected=(int)main_selection()-2;if(stock.selected<0||stock.selected>2)stock.selected=0;if(main_rows&&profile_row)stock.selected=3;if(main_rows&&online_row)stock.selected=4;if(main_rows&&quit_row)stock.selected=5;
+            std::strcpy(stock.title,"MAIN MENU");std::strcpy(stock.labels[0],"Solo");std::strcpy(stock.labels[1],"Multiplayer");std::strcpy(stock.labels[2],"Options");std::strcpy(stock.labels[3],"Profile");std::strcpy(stock.labels[4],"Online");std::strcpy(stock.labels[5],"Quit");
+            stock.art=stock.selected==0?4:stock.selected==1?2:stock.selected==2?5:stock.selected==3?2:stock.selected==4?2:7;   // Profile: the game's gang photo (owner, 16 Dec)
+            if(stock.selected>=3)stock.page=12;}   // Profile / Online / Quit: our picture over the game's (only PC pages, page >= 0, get one)
+        if(help_line>=0){std::strncpy(stock.help[help_line],main_rows&&extra_row?(const char*)memory_get_ram_ptr()+((expanded+extra_help+32*help_line)&0x1fffff):t,31);stock.help[help_line][31]=0;}
         rrpc::native_ui_menu(stock);
     }
     // The main menu's rows: the game's own Solo / Multiplayer / Options labels;
     // Quit and the hidden rows from the borrowed span; Quit's description.
-    if(!open&&main_rows&&main_menu()){
+    if(!menu_open&&main_rows&&main_menu()){
         if(main_call){for(int i=3;i<8;i++)if(c->gpr[7]==(unsigned)(first_row+20*i))c->gpr[5]=expanded+label_offset+32*i;}
-        else if(help_line>=0&&(quit_row||online_row))c->gpr[5]=expanded+extra_help+32*help_line;
+        else if(help_line>=0&&extra_row)c->gpr[5]=expanded+extra_help+32*help_line;
     }
 
-    if(open&&page_kind!=2&&main_menu()&&borrowed_active){
+    if(menu_open&&page_kind!=2&&main_menu()&&borrowed_active){
         if(main_call){for(int i=0;i<8;i++)if(c->gpr[7]==(unsigned)(first_row+20*i))c->gpr[5]=expanded+label_offset+32*i;}
         else if(help_line>=0){c->gpr[5]=borrowed+96+help_line*32;if(page_kind!=13){c->gpr[6]=230;c->gpr[7]=50+help_line*11;}}
         else if(c->gpr[31]==0x8002CB88&&(c->gpr[7]==212||c->gpr[7]==226)){if(c->gpr[6]==40)c->gpr[5]=borrowed+224;else if(c->gpr[6]==140)c->gpr[5]=borrowed+236;if(page_kind==0)c->gpr[7]=226;}
@@ -495,16 +533,16 @@ bool rider_menu_font(CPUState*c){
     }
     if(c->gpr[31]==0x8002CC20&&!std::strcmp(t,"PAUSE MENU")){
         last_pause=SDL_GetTicks();
-        if(!open)pause_lend(c);
-        if(open&&page_kind==2){page();c->gpr[5]=borrowed;c->gpr[6]=139;}
+        if(!menu_open)pause_lend(c);
+        if(menu_open&&page_kind==2){page();c->gpr[5]=borrowed;c->gpr[6]=139;}
     }
     if(c->gpr[31]==0x8002CC20&&paused()){int line=row4_drawing?3:!std::strcmp(t,"RESUME")?0:!std::strcmp(t,"QUIT")?1:!std::strcmp(t,"RESTART")?2:-1;if(line>=0){pause_row_y[line]=(int16_t)c->gpr[7];pause_row_at[line]=SDL_GetTicks();}}
-    if(c->gpr[31]==0x8002CC20&&paused()&&borrowed_active&&(open?page_kind==2:pause_loan)&&ram(c->gpr[29]+20,4)){
+    if(c->gpr[31]==0x8002CC20&&paused()&&borrowed_active&&(menu_open?page_kind==2:pause_loan)&&ram(c->gpr[29]+20,4)){
         // Pause rows RESUME, QUIT, RESTART and the added fourth row. With the PC
         // page open: its text, one left edge, and the game's own colours for
         // the selected / other rows (argument 6, the colour, on the stack).
         int line=row4_drawing?3:!std::strcmp(t,"RESUME")?0:!std::strcmp(t,"QUIT")?1:!std::strcmp(t,"RESTART")?2:-1;
-        if(line>=0&&open){const unsigned text[]={32,64,192,160};c->gpr[5]=borrowed+text[line];c->gpr[6]=112;psx_mod_write_word(c->gpr[29]+20,line==row?pause_lit:pause_dim);}
+        if(line>=0&&menu_open){const unsigned text[]={32,64,192,160};c->gpr[5]=borrowed+text[line];c->gpr[6]=112;psx_mod_write_word(c->gpr[29]+20,line==row?pause_lit:pause_dim);}
         else if(line==3)c->gpr[5]=borrowed+248;
         else if(line>=0&&fake_sel)psx_mod_write_word(c->gpr[29]+20,pause_dim);   // the cursor is on OPTIONS
     }
@@ -527,7 +565,7 @@ extern "C" bool SDLCALL __wrap_SDL_PollEvent(SDL_Event*event){
     else{static bool rate_set;const int rate=rrpc::rider_options().original_rate;if(rate&&!rate_set){rate_set=true;rr_fast_set_mode(1);rr_fps120_set(rate==2);}}
     // Pause menu fourth row: 4 items only while it can be drawn; back to the
     // stock 3 (cursor home if it was on OPTIONS) otherwise.
-    if(pause_loan&&!open&&!paused()){release_text();pause_loan=false;}
+    if(pause_loan&&!menu_open&&!paused()){release_text();pause_loan=false;}
     if(!rrpc::netplay()){uint32_t menu=word(0x800540D8);uint16_t count=(uint16_t)menu,want=row4_ready()?4:3;
      if((count==3||count==4)&&count!=want){psx_mod_write_half(0x800540D8,want);if(want==3&&(menu>>16)==3)psx_mod_write_half(0x800540DA,0);}}
     rrpc::online_tick();  // the Online screens (online_screen.cpp)
@@ -540,17 +578,19 @@ extern "C" bool SDLCALL __wrap_SDL_PollEvent(SDL_Event*event){
         if(rrpc::showroom_event(*event))continue;
         if(rrpc::route_test_event(*event))continue;   // RR_ROUTE_TEST=1 only (route_test.cpp)
         if(rrpc::rider_options().original_quit&&event->type==SDL_EVENT_KEY_DOWN&&!event->key.repeat&&event->key.key==SDLK_ESCAPE){event->type=SDL_EVENT_QUIT;return true;}
-        if(open&&!available())close();
-        if(!open&&rrpc::rider_options().menu&&!rrpc::netplay()&&jukebox_context()&&event->type==SDL_EVENT_KEY_DOWN&&!event->key.repeat&&pc_key(event,rrpc::rider_options().music_key)){rrpc::music_import();continue;}
+        if(menu_open&&!available())close();
+        if(!menu_open&&rrpc::rider_options().menu&&!rrpc::netplay()&&jukebox_context()&&event->type==SDL_EVENT_KEY_DOWN&&!event->key.repeat&&pc_key(event,rrpc::rider_options().music_key)){rrpc::music_import();continue;}
 #ifndef RR_PUBLIC_RELEASE   // the public release has no editors
         if(event->type==SDL_EVENT_KEY_DOWN&&event->key.key==SDLK_F2&&!event->key.repeat&&rrpc::rider_options().menu&&!rrpc::netplay()){rrpc::game_editor_toggle();continue;}   // in-game editor (game_editor.cpp)
 #endif
-        if(event->type==SDL_EVENT_KEY_DOWN&&pc_key(event,rrpc::rider_options().menu_key)&&!event->key.repeat&&rrpc::rider_options().menu&&(main_menu()||paused())){if(open)close(main_menu());else start(!main_menu());continue;}
-        if(!open)return true;
+        if(event->type==SDL_EVENT_KEY_DOWN&&pc_key(event,rrpc::rider_options().menu_key)&&!event->key.repeat&&rrpc::rider_options().menu&&(main_menu()||paused())){if(menu_open)close(main_menu());else start(!main_menu());continue;}
+        if(!menu_open)return true;
         if(event->type==SDL_EVENT_KEY_DOWN){
             const auto key=event->key.key;
             const bool handled=editing||key==SDLK_ESCAPE||key==SDLK_RETURN||key==SDLK_KP_ENTER||key==SDLK_UP||key==SDLK_DOWN||key==SDLK_LEFT||key==SDLK_RIGHT||key==SDLK_BACKSPACE;
             if(handled)last_keyboard=SDL_GetTicks();
+            // A held arrow steps about seven times a second, whatever the keyboard's repeat (owner, 21 Dec: too quick).
+            if(!editing&&(key==SDLK_UP||key==SDLK_DOWN||key==SDLK_LEFT||key==SDLK_RIGHT)){static uint64_t stepped=0;const uint64_t t=SDL_GetTicks();if(event->key.repeat&&t-stepped<140)continue;stepped=t;}
             if(editing&&key==SDLK_A&&(event->key.mod&SDL_KMOD_CTRL)){std::memset(draft,' ',8);cursor=0;}
             else if(key==SDLK_ESCAPE)cancel();else if(key==SDLK_RETURN||key==SDLK_KP_ENTER)accept();
             else if(key==SDLK_UP)move(0,-1);else if(key==SDLK_DOWN)move(0,1);else if(key==SDLK_LEFT)move(-1,0);else if(key==SDLK_RIGHT)move(1,0);else if(key==SDLK_BACKSPACE)backspace();
@@ -569,6 +609,9 @@ extern "C" bool SDLCALL __wrap_SDL_PollEvent(SDL_Event*event){
         return true;
     }return false;
 }
+#ifdef __ANDROID__
+extern "C" uint16_t rr_touch_buttons(void);
+#endif
 extern "C" void __wrap_sio_set_pad_state_slot(int slot,uint16_t buttons){
     // The PC menu is pad 1's. Pad 2 reaches the game except while the menu is open
     // or steering the original menu: the original main menu under it follows pad 2
@@ -577,6 +620,9 @@ extern "C" void __wrap_sio_set_pad_state_slot(int slot,uint16_t buttons){
     // unchanged (no DualShock ANALOG emulation, intro skip or menu masks, which
     // follow this PC's devices and clock).
     if(rrpc::netplay()){__real_sio_set_pad_state_slot(slot,buttons);return;}
+#ifdef __ANDROID__
+    if(slot==0)buttons&=rr_touch_buttons();   // on-screen touch pad (android/android_touch.c)
+#endif
     buttons=rrpc::controls_pad(slot,buttons);   // controller seats: DualShock + ANALOG button (controls_screen.cpp)
     if(rrpc::online_open()){__real_sio_set_pad_state_slot(slot,slot==0?rrpc::online_pad(buttons):0xffff);return;}   // the Online screens have the pads
     if(slot==0)buttons=rrpc::mouse_pad(buttons);   // mouse hover / clicks as Player 1's presses (mouse_menus.cpp)
@@ -585,16 +631,16 @@ extern "C" void __wrap_sio_set_pad_state_slot(int slot,uint16_t buttons){
     if(slot==0)buttons=rrpc::jail_pad(buttons);   // Jail Break's Weapon row (jailbreak_you.cpp)
     if(slot==0)buttons=rrpc::random_pad(buttons);   // Time Trials > Race Options: Random riders (rider_enhancements.cpp)
     if(slot==0)buttons=rrpc::solo_pad(buttons);   // Solo: Championship / Wanted rows (solo_modes.cpp)
-    if(slot==1&&rrpc::rider_options().menu&&(open||SDL_GetTicks()<bypass_until)){__real_sio_set_pad_state_slot(slot,0xffff);return;}
+    if(slot==1&&rrpc::rider_options().menu&&(menu_open||SDL_GetTicks()<bypass_until)){__real_sio_set_pad_state_slot(slot,0xffff);return;}
     if(slot==1){
         // Pad 2 moves the root menu too: its Cross / Start leaves on the game's own tables.
         const uint16_t pressed2=(uint16_t)(last_buttons2&~buttons);last_buttons2=buttons;
         if(main_rows&&(pressed2&((1<<14)|(1<<3)))){main_hold=true;main_drop();}
     }
     if(slot!=0||!rrpc::rider_options().menu){__real_sio_set_pad_state_slot(slot,buttons);return;}
-    if(open&&!available())close();
+    if(menu_open&&!available())close();
     uint16_t pressed=(uint16_t)(last_buttons&~buttons);last_buttons=buttons;
-    if(!open&&jukebox_context()){
+    if(!menu_open&&jukebox_context()){
         if(pressed&1){rrpc::music_change(0,1);rrpc::music_preview(rrpc::music_is_custom());buttons|=1;}
         if(rrpc::music_is_custom()){
             int total=rrpc::music_track_count();
@@ -606,32 +652,37 @@ extern "C" void __wrap_sio_set_pad_state_slot(int slot,uint16_t buttons){
     }
     if(SDL_GetTicks()<bypass_until){if(!main_context()){bypass_until=0;release_guard=true;__real_sio_set_pad_state_slot(slot,0xffff);}else __real_sio_set_pad_state_slot(slot,0xbfff);return;}
     main_tick();
-    if(!open&&main_rows&&main_menu()&&!release_guard){
-        // The Online and Quit rows: Down from Options lights Online, Down again
-        // Quit, Up from Solo lights Quit (the game's cursor stays on Options);
-        // Cross / Start opens Online, or asks about Quit.
+    if(!menu_open&&main_rows&&main_menu()&&!release_guard){
+        // The Profile, Online and Quit rows: Down from Options lights Profile,
+        // Down again Online, then Quit; Up from Solo lights Quit (the game's
+        // cursor stays on Options); Cross / Start opens Profile or Online, or
+        // asks about Quit.
         const uint16_t up=1<<4,down=1<<6,act=(1<<14)|(1<<3),sel=main_selection()>=5?4:main_selection();uint16_t take=0;
-        if(online_row){
-            if(pressed&up){online_row=false;take=up;}
+        if(profile_row){
+            if(pressed&up){profile_row=false;take=up;}
+            else if(pressed&down){profile_row=false;online_row=true;take=down;}
+            else if(pressed&act){main_mask|=act;open_profile();__real_sio_set_pad_state_slot(slot,0xffff);return;}
+        }else if(online_row){
+            if(pressed&up){online_row=false;profile_row=true;take=up;}
             else if(pressed&down){online_row=false;quit_row=true;take=down;}
             else if(pressed&act){main_mask|=act;rrpc::online_begin();__real_sio_set_pad_state_slot(slot,0xffff);return;}
         }else if(quit_row){
             if(pressed&up){quit_row=false;online_row=true;take=up;}
             else if(pressed&down){quit_row=false;psx_mod_write_half(0x800990B8,2);take=down;}
             else if(pressed&act){main_mask|=act;confirm_quit();__real_sio_set_pad_state_slot(slot,0xffff);return;}
-        }else if(sel==4&&(pressed&down)){online_row=true;take=down;}
+        }else if(sel==4&&(pressed&down)){profile_row=true;take=down;}
         else if(sel==2&&(pressed&up)){quit_row=true;psx_mod_write_half(0x800990B8,4);take=up;}
         else if((pressed&act)&&!(sel==4&&(pressed&(1<<14)))){main_hold=true;main_drop();}   // Solo / Multiplayer: the game acts on its own tables
         // A Select pulse for a step the game does not see keeps its idle (attract) timer honest.
-        if(take){main_mask|=take;main_records();buttons&=(uint16_t)~1u;psx_mod_counter_add("rr.menu.quit_row_steps",1);}
+        if(take){main_mask|=take;main_records();rrpc::menu_move_sound();buttons&=(uint16_t)~1u;psx_mod_counter_add("rr.menu.quit_row_steps",1);}
     }
     main_mask&=(uint16_t)~buttons;   // a taken button stays hidden from the game until it is released
     buttons|=main_mask;
-    if(!open&&((main_menu()&&(pressed&1))||(main_menu()&&options_selected&&!quit_row&&!online_row&&(pressed&(1<<14)))||(paused()&&(pressed&1))||(paused()&&row4_ready()&&pause_cursor()==3&&(pressed&(1<<14))))){start(!main_menu());__real_sio_set_pad_state_slot(slot,0xffff);return;}
+    if(!menu_open&&((main_menu()&&(pressed&1))||(main_menu()&&options_selected&&!quit_row&&!online_row&&!profile_row&&(pressed&(1<<14)))||(paused()&&(pressed&1))||(paused()&&row4_ready()&&pause_cursor()==3&&(pressed&(1<<14))))){start(!main_menu());__real_sio_set_pad_state_slot(slot,0xffff);return;}
     if(release_guard){__real_sio_set_pad_state_slot(slot,0xffff);if(buttons==0xffff)release_guard=false;return;}
-    if(open){
+    if(menu_open){
         // Mapped keyboard buttons are also present here; SDL handles them once.
-        if(SDL_GetTicks()-last_keyboard>80){if(pressed&(1<<4))move(0,-1);if(pressed&(1<<6))move(0,1);if(pressed&(1<<7))move(-1,0);if(pressed&(1<<5))move(1,0);if(pressed&((1<<14)|(1<<3)))accept();if(pressed&(1<<13))cancel();if(pressed&(1<<15))backspace();}
+        if(SDL_GetTicks()-last_keyboard>250&&!rrpc::menu_key_held()){if(pressed&(1<<4))move(0,-1);if(pressed&(1<<6))move(0,1);if(pressed&(1<<7))move(-1,0);if(pressed&(1<<5))move(1,0);if(pressed&((1<<14)|(1<<3)))accept();if(pressed&(1<<13))cancel();if(pressed&(1<<15))backspace();}
         sync_selection();
         // The original frontend enters its attract demo when its pad is idle.
         // Select has no root-menu action; a brief pulse keeps the original
@@ -651,12 +702,12 @@ bool rrpc::menu_mouse_rows(MouseRows&m){
     if(rrpc::netplay())return false;
     const uint64_t now=SDL_GetTicks();
     auto pause_rows=[&](int n){m.centred=true;m.count=0;for(int i=0;i<n&&i<4;i++)if(now-pause_row_at[i]<500)m.row[m.count++]={-80,pause_row_y[i]-3,160,15,i};};
-    if(open){
+    if(menu_open){
         if(page_kind==2){pause_rows(row4_ready()?4:3);m.current=row;return true;}
         const int n=page_count();m.count=0;for(int i=0;i<n&&i<16;i++)m.row[m.count++]={20,first_row-4+20*i,164,18,i};m.current=row;return true;
     }
     if(paused()){pause_rows(row4_ready()?4:3);m.current=pause_cursor();return true;}
-    if(main_rows&&main_menu()){m.count=0;for(int i=0;i<5;i++)m.row[m.count++]={20,first_row-4+20*i,164,18,i+2};m.current=online_row?5:quit_row?6:main_selection();return true;}
+    if(main_rows&&main_menu()){m.count=0;for(int i=0;i<6;i++)m.row[m.count++]={20,first_row-4+20*i,164,18,i+2};m.current=profile_row?5:online_row?6:quit_row?7:main_selection();return true;}
     return false;
 }
 

@@ -66,7 +66,7 @@ static MoRect mo_region(int i){
     default:return mo_rect(0,0,ui.lw,fy-50);   /* the setup screen above its notice bar */
     }
 }
-static double mo_row_y(int r){return ui.by+list_top()+(r-list_first)*list_pitch();}
+static double mo_row_y(int r){return list_row_y(r);}   /* with Game installation's group headings */
 static int mo_differs(const uint32_t*a,const uint32_t*b,MoRect r){for(int y=r.y;y<r.y+r.h;y++)if(memcmp(a+(size_t)y*mo.w+r.x,b+(size_t)y*mo.w+r.x,(size_t)r.w*4))return 1;return 0;}
 static void mo_copy(uint32_t*dst,const uint32_t*src,MoRect r){for(int y=r.y;y<r.y+r.h;y++)memcpy(dst+(size_t)y*mo.w+r.x,src+(size_t)y*mo.w+r.x,(size_t)r.w*4);}
 /* d = a..b by t (0..256 fixed point), per channel. */
@@ -87,7 +87,7 @@ static unsigned mo_list_key(void){
 static int mo_layers(void){
     unsigned key=mo_list_key();if(mo.lvalid&&key==mo.lkey)return 1;mo.lvalid=0;
     int n=row_count(),v=list_visible(),rows=n-list_first<v?n-list_first:v;if(rows<=0||!bg_px||bg_w!=mo.w||bg_h!=mo.h)return 0;
-    MoRect r=mo_rect(ui.cx+54,ui.by+list_top()-2,LIST_W+10,(rows-1)*list_pitch()+list_height()+10);if(!r.w||!r.h)return 0;
+    const double top=list_row_y(list_first);MoRect r=mo_rect(ui.cx+54,top-2,LIST_W+10,list_row_y(list_first+rows-1)-top+list_height()+10);if(!r.w||!r.h)return 0;
     free(mo.l0);free(mo.l1);mo.l0=malloc((size_t)r.w*r.h*4);mo.l1=malloc((size_t)r.w*r.h*4);uint32_t*tmp=malloc((size_t)mo.w*mo.h*4);
     if(!mo.l0||!mo.l1||!tmp){free(tmp);return 0;}
     Surface saved=ui.s;int sa=arrow_row;double sy=arrow_y,sh=arrow_h,sl=arrow_lx,sr=arrow_rx;
