@@ -1076,7 +1076,7 @@ def _sub(source, old, new, count=1, what='interface'):
 # frame's labels or the VBlank, long after the list is done. Each word goes with its
 # exact position (Precise vertices) and rider-depth mark as they are at that moment, so
 # the worker reads none of the game thread's tables. Off online, on phones, on PCs with
-# fewer than four processor threads and with RR_GW=0.
+# fewer than six processor threads (four until 26 Dec) and with RR_GW=0.
 GW_HEAD = r'''#include <stdatomic.h>
 #include <process.h>
 static _Atomic uint32_t rr_gw_head, rr_gw_tail;
@@ -1192,7 +1192,10 @@ int rr_gw_begin(void) {
 #ifdef __ANDROID__
         off = !(e && e[0] == '1');
 #else
-        off = e ? e[0] != '1' : SDL_GetNumLogicalCPUCores() < 4;
+        /* 26 Dec: six processor threads, not four. The game thread waits for the worker at its next GPU call (a busy
+         * wait), the worker spins between frames, and the render and sound threads need a core too: pinned to four
+         * slow cores a race frame took 11.1 ms with the worker and 9.9 without (hidden Windows rides). */
+        off = e ? e[0] != '1' : SDL_GetNumLogicalCPUCores() < 6;
 #endif
         if (!off) {
             rr_gw_q = (RrGwOp *)malloc(sizeof(RrGwOp) * RR_GW_CAP); rr_gw_sem = SDL_CreateSemaphore(0);
@@ -1563,6 +1566,7 @@ def extend(source):
     source=gpu_worker(source)
     source=prepass_reads(source)
     source=gp0_unknown_skip(source)
+    source=ws_lookups(source)
     return 'extern int rr_ui_wide_frontend(void);\nextern int rr_ui_race_active(void);\n'+source
 
 
@@ -1689,6 +1693,86 @@ def gp0_unknown_skip(source):
     source = gp0_logs_off(source)
     source = _sub(source, GP1_HEAD, GP0_FEED + GP1_HEAD, what='GP1 write section')
     return _sub(source, GP0_UNKNOWN_OLD, GP0_UNKNOWN_NEW, what='GP0 unknown-command interface')
+
+# Widescreen HUD lookups, once per primitive (26 Dec 2026). Every polygon of a race goes through the widescreen
+# HUD code to learn that it is not HUD: psx_ws_prim_is_tagged (16 table probes) is asked up to four times for the
+# same primitive, ws_explicit_hud_anchor (a hash lookup and the text-tag lookup) two or three times, and
+# ws_auto_ui_item walks the whole list of HUD items the prepass found (up to 2,048) for each of them. Together
+# about a tenth of the game thread's computing in a race (hidden Windows profile, everything on one thread).
+# All three give the same answer for the whole of one primitive: the tables only change through the public entry
+# points, which wait for the list to finish (RR_GW_ENTER), never while a primitive is being drawn. So:
+# - the first two remember their answer for the primitive being dispatched (rr_prim_live);
+# - the item list has an 8,192-bit map of the addresses in it, rebuilt after any change (rr_ui_ver); an address
+#   whose bit is clear is in no item, which is the answer the walk gave.
+# Exact: same answers, same counters (the lookup statistics are still noted on every call).
+WS_ONCE_DECL = (
+    'static uint32_t rr_ui_ver = 1u;                       /* RR (gpu_geometry.py ws_lookups): the HUD item list changed */\n'
+    'static int rr_prim_live;                              /* a primitive is being dispatched */\n'
+    'static uint32_t rr_tag_src = 0xFFFFFFFEu; static int rr_tag_val;\n'
+    'static uint32_t rr_hud_src = 0xFFFFFFFEu; static int rr_hud_result, rr_hud_anchor;\n')
+def ws_lookups(source):
+    decl = 'static uint32_t ws_ui_prepass_count;\n'
+    source = _sub(source, decl, decl + WS_ONCE_DECL, what='HUD item count')
+    # every change of the item list bumps the version
+    for old, n in (('ws_ui_prepass_count = 0;', 7), ('ws_ui_prepass_count = out;', 1),
+                   ('WsUiPrepassItem *item = &ws_ui_prepass[ws_ui_prepass_count++];', 1)):
+        source = _sub(source, old, old + ' rr_ui_ver++;', count=n, what='HUD item list change')
+    old = '    if (restore) {\n        memcpy(ws_ui_prepass, s_pass_presentation.ws_ui_prepass,'
+    source = _sub(source, old, '    if (restore) {\n        rr_ui_ver++;\n        memcpy(ws_ui_prepass, s_pass_presentation.ws_ui_prepass,', what='HUD item list restore')
+    old = ('    uint32_t src = GPU_RAM_KEY(gp0_cmd_source_addr);\n'
+           '    for (uint32_t i = 0; i < ws_ui_prepass_count; i++) {\n'
+           '        if (ws_ui_prepass[i].src_addr != src) continue;\n'
+           '        if (!ws_prepass_packet_matches(&ws_ui_prepass[i].packet_guard,\n')
+    source = _sub(source, old,
+           '    uint32_t src = GPU_RAM_KEY(gp0_cmd_source_addr);\n'
+           '    {   /* RR (ws_lookups): no item has this address */\n'
+           '        static uint8_t bits[1024]; static uint32_t built;\n'
+           '        if (built != rr_ui_ver) {\n'
+           '            memset(bits, 0, sizeof bits);\n'
+           '            for (uint32_t i = 0; i < ws_ui_prepass_count; i++) {\n'
+           '                const uint32_t h = (ws_ui_prepass[i].src_addr >> 2) * 2654435761u >> 19;\n'
+           '                bits[h >> 3] |= (uint8_t)(1u << (h & 7u));\n'
+           '            }\n'
+           '            built = rr_ui_ver;\n'
+           '        }\n'
+           '        const uint32_t h = (src >> 2) * 2654435761u >> 19;\n'
+           '        if (!(bits[h >> 3] >> (h & 7u) & 1u)) return NULL;\n'
+           '    }\n' + old.split('\n', 1)[1], what='HUD item lookup')
+    # one answer per primitive
+    live = '{ rr_prim_live = 1; rr_tag_src = rr_hud_src = 0xFFFFFFFEu; gp0_dispatch_command(opcode); rr_prim_live = 0; }\n'
+    source = _sub(source, '            gp0_dispatch_command(opcode);\n', '            ' + live, what='GP0 dispatch call (shared)')
+    source = _sub(source, '        gp0_dispatch_command(opcode);\n    }\n}\n', '        ' + live + '    }\n}\n', what='GP0 dispatch call')
+    old = ('int psx_ws_prim_is_tagged(void) {\n'
+           '    if (!ws_engaged() || gp0_cmd_source_addr == 0xFFFFFFFFu) return 0;\n'
+           '    uint32_t now = (uint32_t)s_frame_count;\n')
+    source = _sub(source, old,
+           'static int rr_ws_prim_is_tagged_walk(void);\n'
+           'int psx_ws_prim_is_tagged(void) {\n'
+           '    if (!ws_engaged() || gp0_cmd_source_addr == 0xFFFFFFFFu) return 0;\n'
+           '    if (!rr_prim_live) return rr_ws_prim_is_tagged_walk();\n'
+           '    if (rr_tag_src != gp0_cmd_source_addr) { rr_tag_val = rr_ws_prim_is_tagged_walk(); rr_tag_src = gp0_cmd_source_addr; }\n'
+           '    return rr_tag_val;\n'
+           '}\n'
+           'static int rr_ws_prim_is_tagged_walk(void) {\n'
+           '    uint32_t now = (uint32_t)s_frame_count;\n', what='Tagged primitive lookup')
+    look = ('ws_hud_anchor_lookup_result(\n'
+           '        ws_hud_anchor_tags, WS_HUD_ANCHOR_TABLE_SIZE, GPU_RAM_KEY(command_addr),\n'
+           '        gp0_cmd_buf, (uint32_t)gp0_words_needed, (uint32_t)s_frame_count,\n'
+           '        &anchor);\n'
+           '    if (result != WS_HUD_ANCHOR_HIT) {\n'
+           '        const RrTextTag *t = rr_text_lookup();\n'
+           '        if (t && !t->own) { anchor = (int)t->anchor; result = WS_HUD_ANCHOR_HIT; }\n'
+           '    }\n')
+    source = _sub(source, '    int anchor = 0;\n    int result = ' + look,
+           '    int anchor = 0;\n'
+           '    int result;\n'
+           '    if (rr_prim_live && rr_hud_src == gp0_cmd_source_addr) { result = rr_hud_result; anchor = rr_hud_anchor; }\n'
+           '    else {\n'
+           '    result = ' + look +
+           '    if (rr_prim_live) { rr_hud_src = gp0_cmd_source_addr; rr_hud_result = result; rr_hud_anchor = anchor; }\n'
+           '    }\n', what='HUD anchor lookup')
+    return source
+
 
 if __name__=='__main__':
     import pathlib,sys

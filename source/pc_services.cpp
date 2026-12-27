@@ -398,24 +398,55 @@ int lod_percent(){static int env=[]{const char*e=std::getenv("RR_LOD_SCALE");int
     // Online: the host's switch distance (its tuning.ini steps may differ from ours).
     int p=env?env:rrpc::model_detail_percent(options.detail);
     if(rrpc::netplay()){if(const auto*s=rrpc::net_session();s&&s->lod_percent>=100)p=s->lod_percent;}
-    // From the recommended step up riders and bikes keep the full model as far as they are drawn (owner, 21 Dec:
-    // "Other riders should be in their full model at a distance if a person has set it"). far_draw below makes
-    // that possible past 2,048; not online, where every PC must run the same frame.
-    // A PC that cannot hold the frame rate with them (stall_hunter.cpp) gets the setting's own distance for that race.
-    else if(!env&&p>=kFullLod&&!rr_full_models_late())p=10000;
     return rrpc::two_player_match()?p*kTwoPlayerLod/100:p;}
+// From the recommended step up riders and bikes keep the full model far past the setting's own distance (owner,
+// 21 Dec: "Other riders should be in their full model at a distance if a person has set it"). far_draw below makes
+// that possible past 2,048; not online, where every PC must run the same frame. A PC that cannot hold the frame
+// rate with them (stall_hunter.cpp) gets the setting's own distance for that race.
+// 26 Dec (a player's 28 FPS on 1.3.0): "far" was 100 times the stock distance, as far as anything is drawn, and the
+// riders past 16 times it, a dozen lines tall and less, cost more game work than everything nearer (hidden Windows
+// rides, 1080p: 4.8 ms at 4x, 5.2 at 16x, 6.2 at 32x, 6.6 without a limit). Now the full model reaches as far as a
+// rider is still about 15 lines tall at the Render resolution (16 times stock at 1080p), and past that the game
+// draws its own far model, as it always did. NOT its two models in between: those are only made to be drawn near
+// (the first try scaled the whole table to 16 times and a rider past 6,144 hung in the sky). The level choice
+// (race code 0x800667C4) walks the table in one call (up while a level's far limit is under the distance, down
+// while the distance is under a level's near limit), so the same limit in levels 0-2 goes from the full model
+// straight to the far one and back.
+// RR_LOD_FAR / RR_LOD_FAR_RIDER=percent (tests): the reach of bikes / riders, in percent of the riders' stock 384.
+bool lod_far(int*bike,int*rider){
+    static const bool scaled=[]{const char*e=std::getenv("RR_LOD_SCALE");const int p=e?std::atoi(e):0;return p>=100&&p<=10000;}();
+    const int p=rrpc::model_detail_percent(options.detail);
+    if(scaled||rrpc::netplay()||p<kFullLod)return false;
+    static const int eb=[]{const char*e=std::getenv("RR_LOD_FAR");const int v=e?std::atoi(e):0;return v>=100&&v<=10000?v:0;}();
+    static const int er=[]{const char*e=std::getenv("RR_LOD_FAR_RIDER");const int v=e?std::atoi(e):0;return v>=100&&v<=10000?v:0;}();
+    // A PC that cannot hold the frame rate (stall_hunter.cpp) keeps the setting's own distance for that race, with the
+    // same table shape: the scaled stock table would put the in-between models past 4,096 from 4x up.
+    // Riders let go of the full model a tenth nearer than their bikes and take it back a tenth later, so a full
+    // rider never sits on a far-model bike: that one hangs in the sky (seen with RR_LOD_FAR=400
+    // RR_LOD_FAR_RIDER=10000); a far-model rider on a full bike draws right (the other way round, no difference).
+    int reach=rr_full_models_late()?p:std::max(p,eb?eb:std::min(10000,1600*rr_render_lines(options.resolution)/1080)),r=er?er:reach*9/10;
+    if(rrpc::two_player_match()){reach=reach*kTwoPlayerLod/100;r=r*kTwoPlayerLod/100;}
+    *bike=reach;*rider=r;return true;}
+void lod_far_table(int bike,int rider,int32_t*out){
+    const int pc[2]={bike,rider};
+    for(int k=0;k<2;k++){const int32_t d=(int32_t)((int64_t)384*pc[k]/100);
+        const int32_t t[8]={d,-2147483647,d,d,d,d,2147483647,d-d/8};std::memcpy(out+8*k,t,sizeof t);}
+}
 bool more_detail(){const int p=lod_percent();return p>(rrpc::two_player_match()?kTwoPlayerLod:100);}
 void apply_detail(){
-    static int last=-1;static int32_t target[lod_words];int p=lod_percent();if(p!=last){lod_scaled(p,target);last=p;}
+    static int last=-1;static int32_t target[lod_words],wrote[lod_words];static bool have=false;
+    int bike=0,rider=0;const bool reach=lod_far(&bike,&rider);const int p=reach?-(bike*10001+rider):lod_percent();
+    if(p!=last){if(reach)lod_far_table(bike,rider,target);else lod_scaled(p,target);last=p;}
     auto*r=memory_get_ram_ptr()+(lod_tables&0x1fffff);int32_t now[lod_words];std::memcpy(now,r,sizeof now);
     if(!std::memcmp(now,target,sizeof now))return;
-    // Only overwrite tables that hold stock values or a scale written here
-    // (any menu step, e.g. from a savestate made with another setting).
+    // Only overwrite tables that hold stock values, a scale written here (any menu step, e.g. from a savestate
+    // made with another setting) or a far table (what was written last, or its shape: levels 0-2 with one limit).
     // Percent of the scale they hold, from the rider level-0 threshold.
-    int held=(int)((int64_t)now[8]*100/lod_stock[8]);int32_t check[lod_words];lod_scaled(held,check);
-    if(std::memcmp(now,check,sizeof now))lod_scaled(held+1,check);   // the division rounded down (262%)
-    if(std::memcmp(now,check,sizeof now)){psx_mod_counter_add("rr.lod.foreign",1);return;}
-    std::memcpy(r,target,sizeof target);psx_mod_counter_add("rr.lod.applied",1);
+    const bool ours=(have&&!std::memcmp(now,wrote,sizeof now))||(now[9]==-2147483647&&now[10]==now[8]&&now[12]==now[8]&&now[1]==-2147483647&&now[2]==now[0]&&now[4]==now[0]);
+    if(!ours){int held=(int)((int64_t)now[8]*100/lod_stock[8]);int32_t check[lod_words];lod_scaled(held,check);
+        if(std::memcmp(now,check,sizeof now))lod_scaled(held+1,check);   // the division rounded down (262%)
+        if(std::memcmp(now,check,sizeof now)){psx_mod_counter_add("rr.lod.foreign",1);return;}}
+    std::memcpy(r,target,sizeof target);std::memcpy(wrote,target,sizeof wrote);have=true;psx_mod_counter_add("rr.lod.applied",1);
 }
 // Draw distance ([display] draw_distance). The race overlay's object draw
 // 0x80067AC4 (object, view) skips an object whose camera distance (object

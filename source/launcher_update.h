@@ -15,7 +15,7 @@
  * in its place. The new launcher starts and the old files are deleted on its next start.
  * launcher.ini [update] check=0 turns the automatic check off; the button still works. */
 #ifndef RR_VERSION   /* the packagers pass it too */
-#define RR_VERSION "1.3.0"
+#define RR_VERSION "1.3.1"
 #endif
 #define RR_UPDATE_API "https://api.github.com/repos/Hotwire114/jailbreak-recomp/releases/latest"
 #define RR_UPDATE_PAGE L"https://github.com/Hotwire114/jailbreak-recomp/releases/latest"
