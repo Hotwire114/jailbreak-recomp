@@ -85,6 +85,7 @@ static unsigned mo_list_key(void){
     return h;
 }
 static int mo_layers(void){
+    if(page==KEYS_PAGE)return 0;   /* two columns: a short fade instead of the glide */
     unsigned key=mo_list_key();if(mo.lvalid&&key==mo.lkey)return 1;mo.lvalid=0;
     int n=row_count(),v=list_visible(),rows=n-list_first<v?n-list_first:v;if(rows<=0||!bg_px||bg_w!=mo.w||bg_h!=mo.h)return 0;
     const double top=list_row_y(list_first);MoRect r=mo_rect(ui.cx+54,top-2,LIST_W+10,list_row_y(list_first+rows-1)-top+list_height()+10);if(!r.w||!r.h)return 0;
@@ -112,7 +113,7 @@ static void mo_start_intro(double now){
         mo_item(mo_rect(ui.cx+170,b[1]+b[3]+12,940,ui.lh-58-(b[1]+b[3]+12)),340,420,0,0);
         mo_item(mo_region(MR_TOAST),340,300,0,0);return;}
     mo_item(mo_region(MR_HEADER),0,320,0,0);
-    int n=row_count(),v=list_visible(),rows=n-list_first<v?n-list_first:v;double top=ui.by+list_top(),last=top-6;
+    int n=row_count(),v=list_visible(),rows=n-list_first<v?n-list_first:v;double top=ui.by+list_top(),last=top-6;if(page==KEYS_PAGE&&rows>11)rows=11;
     for(int i=0;i<rows;i++){double y=top+i*list_pitch();mo_item(mo_rect(ui.cx+44,y-3,556,list_pitch()),70+45*i,330,-40,0);last=y-3+list_pitch();}
     MoRect lr=mo_region(MR_LIST);double below=(lr.y+lr.h)/ui.k-last;if(below>0)mo_item(mo_rect(ui.cx+44,last,556,below),70+45*rows,330,0,0);
     mo_item(mo_region(MR_CARD),150,420,0,18);
@@ -121,7 +122,7 @@ static void mo_start_intro(double now){
 static void mo_start_glint(double now){
     if(!installed){mo.glint_r=mo_rect(ui.cx+280,ui.by+86,720,340);mo.glint_logo=1;}
     else{int n=row_count();if(selected<list_first||selected>=n||selected>=list_first+list_visible())return;
-        mo.glint_r=mo_rect(ui.cx+56,mo_row_y(selected),LIST_W,list_height());mo.glint_logo=0;}
+        mo.glint_r=mo_rect(list_row_x(selected),mo_row_y(selected),list_row_w(selected),list_height());mo.glint_logo=0;}
     if(mo.glint_r.w&&mo.glint_r.h){mo.glint=1;mo.glint_t0=now;}
 }
 /* ---- Composition ---------------------------------------------------------- */

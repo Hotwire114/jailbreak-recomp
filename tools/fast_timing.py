@@ -28,6 +28,7 @@ debug-tools runtime.
 import pathlib, re, shutil, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import direct_calls   # calls between the game's compiled functions without the dispatcher
+import wide_riders
 
 # PCs the independent adapters observe through debug_server_cyc_observe
 # (taunt_voices.cpp voice_observe: taunt-block handler 0x8001A0C0, speech request,
@@ -52,18 +53,19 @@ import direct_calls   # calls between the game's compiled functions without the 
 # Finish line (route_test.cpp / Wanted): the race overlay's per-player done check 0x800B9574 (v0 = this
 # human's done bit: race record +0x28 finished, or status +0x27 >= 248 out) feeds the end check 0x800B95AC.
 # Wanted's race HUD (solo_modes.cpp hud_enter): the race HUD's entry 0x8005E848.
+# Big Game's owned bike (solo_modes.cpp solo_observe): the race loader's name for the file of a bike's numbers 0x8006611C.
 # Rider part colours (rider_enhancements.cpp parts_draw): DrawOTag 0x80048DB4, the view's
 # riders already in the primitive ring, not yet sent.
 # HUD bar colours (rider_enhancements.cpp bar_colours): the blocks of the race overlay's six reads of its bar colour
 # table 0x800CC698 (player 0x80060F8C, 0x80061158, 0x8006127C; opponent 0x800618FC, 0x80061A34, 0x80061BF8).
-WATCHED_PCS = [0x80022110, 0x8002578C, 0x80025DB0, 0x8001A0C0, 0x8001AD30, 0x8001F174, 0x8001F2D4, 0x8002CDC8, 0x8002D058, 0x8002D078, 0x800627BC, 0x80062824,
+WATCHED_PCS = [0x80022110, 0x8002578C, 0x80025DB0, 0x800670E8, 0x80068AD0, 0x800265FC, 0x8001A0C0, 0x8001AD30, 0x8001F174, 0x8001F2D4, 0x8002CDC8, 0x8002D058, 0x8002D078, 0x800627BC, 0x80062824,
                0x80062AB0, 0x80062C00, 0x80065174, 0x800656A8, 0x800645AC, 0x80064834, 0x80064B74, 0x80064ED8,
                0x80064588, 0x800647F0,
                0x8001B700, 0x80019990, 0x8001B818, 0x8001B840, 0x8001CD5C, 0x8008AB00, 0x80012594, 0x8001C44C,
                0x8001C454, 0x8001C3F4,
                0x80060468, 0x80060470, 0x8006056C, 0x80063824, 0x80063888,
                0x80067AC4, 0x80068438, 0x80068468, 0x80068C6C, 0x80068CF8, 0x800C8B24, 0x800C8CD4, 0x800B95AC, 0x800B9574,
-               0x8005E848, 0x80048DB4,
+               0x8005E848, 0x8006611C, 0x80048DB4,
                0x80060F8C, 0x80061158, 0x8006127C, 0x800618FC, 0x80061A34, 0x80061BF8,
                0x800131DC, 0x800356D4, 0x80035958, 0x80035E30, 0x80067EA0, 0x80067EC0, 0x8007B484, 0x8007B818,
                0x8008CDF4, 0x800A2630, 0x800A2448, 0x800A27B4, 0x800A25B8]   # split screen matches solo (pc_services.cpp)
@@ -201,6 +203,7 @@ def patch_psx_cyc(src):
 # with it guest timing, stays that of a skip-off run; a loop whose registers
 # progress gets 31 passes of cooldown (g_rr_loop_cool). The detector's
 # evidence is unchanged; the skip is exact (race_timing.py EXACT_SKIP).
+# The same cooldown (29 Dec 2026) keeps a one-branch loop that only reads, and is not a wait, off the full path.
 FAST_EDGE = r'''
 #if defined(RR_FAST_TIMING) && !defined(PSX_OVERLAY_DLL_BUILD)
 /* ---- RR fast block edge (RoadRashJailbreak/tools/fast_timing.py) ---- */
@@ -236,7 +239,7 @@ static inline __attribute__((always_inline)) void rr_fast_check_interrupts_at(CP
         (cpu->cop0[13] & cpu->cop0[12] & 0x300u) == 0u &&
         !*g_rr_in_exception && !*g_rr_defer_switch_pending &&
         g_psx_cyc_batch == 0u && g_ls_suppress_record == 0 &&
-        (pc != g_rr_edge_pc || stores != g_rr_edge_stores || mmio != g_rr_edge_mmio) &&
+        (pc != g_rr_edge_pc || stores != g_rr_edge_stores || mmio != g_rr_edge_mmio || g_rr_loop_cool != 0u) &&
         --g_rr_edge_budget != 0u) {
         g_rr_edge_pc = pc; g_rr_edge_stores = stores; g_rr_edge_mmio = mmio;
         if (__builtin_expect(rr_loop_note, 0)) rr_idle_note_lean(cpu, pc);
@@ -315,6 +318,22 @@ def patch_cpu_state(src):
         "    if (RR_WATCHED(pc)) rr_cyc_observe_watch(pc);\n"
         "}\n"
         "#define debug_server_cyc_observe(pc) rr_cyc_observe_filter(pc)\n"
+        "#ifndef __cplusplus\n"
+        "/* A routine's entry: the crash report's list of the last 64 and the recursion guard, in line. Anything else (another\n"
+        " * stack, the guard's line passed, a developer log on) takes the whole function, which sets the two bounds\n"
+        " * (debug_server_release.py rr_entry_quiet). */\n"
+        "extern uintptr_t g_rr_stack_line, g_rr_stack_span;\n"
+        "extern uint32_t g_psx_recent_fn[64], g_psx_recent_fn_i;\n"
+        "extern volatile uint32_t g_psx_last_fn_entry;\n"
+        "extern void debug_server_log_call_entry(uint32_t func_addr);\n"
+        "static inline __attribute__((always_inline)) void rr_fn_entry(uint32_t func_addr) {\n"
+        "    char at;\n"
+        "    if (__builtin_expect((uintptr_t)&at - g_rr_stack_line < g_rr_stack_span, 1)) {\n"
+        "        g_psx_last_fn_entry = func_addr; g_psx_recent_fn[g_psx_recent_fn_i++ & 63u] = func_addr;\n"
+        "    } else debug_server_log_call_entry(func_addr);\n"
+        "}\n"
+        "#define debug_server_log_call_entry(a) rr_fn_entry(a)\n"
+        "#endif\n"
         "#endif\n"
         "#endif /* PSXRECOMP_CPU_STATE_H */", 'cpu_state.h')
     return src
@@ -400,11 +419,36 @@ def patch_pgxp_hooks(src):
 # more with the switch known to be on: NAME__rr_lean / NAME__rr_lean__rr_pgxp. Same instructions, same
 # per-block charge, same edge checks, so guest timing is the same. The switch is tested at entry and at
 # every block edge; when it goes off the copy carries on in the normal function at that block.
+# 29 Dec 2026: those 36 were half of the game code's work, not 73%, in a race of 16, 48 or 100 riders (most of all with 100,
+# which did not exist then). These are the routines sampled in all three, the most work for the least code first: 90%.
 LEAN_FUNCS = {
-    0x800251E4, 0x8006A630, 0x800220A4, 0x80069CF0, 0x8006D350, 0x800A4774, 0x8006DC20, 0x80068468, 0x8006E474, 0x8001034C,
-    0x80075EE0, 0x8006C888, 0x8005D63C, 0x80067064, 0x800644F4, 0x8008AE94, 0x80069784, 0x80069FF0, 0x800413F8, 0x80030530,
-    0x8005E5A4, 0x800B3AD0, 0x80067AC4, 0x80046A30, 0x8001005C, 0x800351EC, 0x80035040, 0x8007AC04, 0x8002E698, 0x8008BA18,
-    0x8003B4D4, 0x800A8498, 0x800BEBA4, 0x80068FCC, 0x80079B20, 0x800881B4}
+    0x80010028, 0x8001005C, 0x8001034C, 0x800104C8, 0x8001064C, 0x80012524, 0x8001298C, 0x80013110, 0x800131D0, 0x800131EC,
+    0x80013204, 0x80013294, 0x800138E8, 0x80015860, 0x800179D8, 0x80018E54, 0x80018FAC, 0x8001C408, 0x8001E0B4, 0x8001F874,
+    0x8001FC90, 0x8001FCB0, 0x8001FD24, 0x8001FE80, 0x8001FF3C, 0x80020018, 0x80021994, 0x800220A4, 0x8002379C, 0x800237B8,
+    0x80023900, 0x80023A18, 0x800243EC, 0x800251E4, 0x8002823C, 0x8002CDC8, 0x8002DE40, 0x8002DEC8, 0x8002E570, 0x8002E698,
+    0x8002E704, 0x8002E810, 0x8002EAD8, 0x8002EE50, 0x8002F128, 0x80030410, 0x80030500, 0x80030530, 0x800305EC, 0x800305F0,
+    0x80030E58, 0x80032D24, 0x80033198, 0x80035040, 0x800351EC, 0x800358C0, 0x80035958, 0x800363F8, 0x80036424, 0x80036438,
+    0x8003662C, 0x80036800, 0x8003697C, 0x80036B14, 0x8003701C, 0x80037104, 0x80037338, 0x80037450, 0x80037538, 0x80037A30,
+    0x800386DC, 0x800394F0, 0x80039A08, 0x80039A38, 0x80039C90, 0x80039CFC, 0x80039DFC, 0x80039F68, 0x8003A5F4, 0x8003A9D8,
+    0x8003AE24, 0x8003AF9C, 0x8003B1C4, 0x8003B4B0, 0x8003B4CC, 0x8003B4D4, 0x8003B520, 0x8003B61C, 0x8003B8F4, 0x8003B96C,
+    0x8003DCB8, 0x8003DCC4, 0x8003DDB0, 0x8003DE28, 0x8003DF54, 0x8003DFF4, 0x8003E150, 0x8003E67C, 0x8003EF34, 0x8003F408,
+    0x8003F428, 0x80040AA8, 0x80040B10, 0x800410F8, 0x800411E8, 0x800413F8, 0x80041670, 0x80041700, 0x8004237C, 0x80042500,
+    0x80042E7C, 0x80043C74, 0x80043C94, 0x80044934, 0x800467F4, 0x80046948, 0x8004694C, 0x80046A30, 0x80047580, 0x80047724,
+    0x80047AB0, 0x80047BA0, 0x800480AC, 0x80048DB4, 0x80049A94, 0x80049B2C, 0x80049C78, 0x8004A1C4, 0x8004A444, 0x8004A4BC,
+    0x8004A558, 0x8004B384, 0x8004CE14, 0x8004CF74, 0x8004D014, 0x8004D1B4, 0x8004D264, 0x8004D2A4, 0x8004EB98, 0x8004F0A8,
+    0x80051C38, 0x8005BE58, 0x8005C4EC, 0x8005CB04, 0x8005D2A8, 0x8005D36C, 0x8005D63C, 0x8005E1D8, 0x8005E2BC, 0x8005E558,
+    0x8005E5A4, 0x8005FA68, 0x800644F4, 0x800654B4, 0x800667C4, 0x80066A60, 0x80066A84, 0x80066B98, 0x80066EC4, 0x80067064,
+    0x8006745C, 0x800674D4, 0x80067690, 0x80067770, 0x80067AC4, 0x80068468, 0x80068D50, 0x80068EB8, 0x80068FCC, 0x80069200,
+    0x80069784, 0x80069CF0, 0x80069FF0, 0x8006A630, 0x8006C888, 0x8006D350, 0x8006DC20, 0x8006E474, 0x800710C0, 0x800714FC,
+    0x80071548, 0x80072FB4, 0x80073874, 0x80074170, 0x80074570, 0x80074C84, 0x8007504C, 0x80075EE0, 0x80079B20, 0x8007AC04,
+    0x8007F0BC, 0x8007FA4C, 0x800807F0, 0x80084E10, 0x800881B4, 0x8008AC80, 0x8008AE94, 0x8008B84C, 0x8008B99C, 0x8008BA18,
+    0x8008CD88, 0x8008CFDC, 0x8008D56C, 0x8008D89C, 0x8008DBCC, 0x8008DCA0, 0x8008DD20, 0x8008DE18, 0x8008F068, 0x80090814,
+    0x80093CAC, 0x80093E6C, 0x80093ED4, 0x80093F94, 0x800950E8, 0x80095410, 0x800954A0, 0x80095BF8, 0x8009AB60, 0x8009C308,
+    0x8009C4FC, 0x8009F11C, 0x8009FCDC, 0x800A13C4, 0x800A4774, 0x800A8498, 0x800A8C48, 0x800A8C58, 0x800A8C68, 0x800A8C78,
+    0x800A8FE8, 0x800AA140, 0x800AA34C, 0x800AB7A0, 0x800ABE78, 0x800B3AD0, 0x800B6AAC, 0x800B6B04, 0x800B6F40, 0x800B9794,
+    0x800BA304, 0x800BA4CC, 0x800BA7F4, 0x800BBA18, 0x800BC1EC, 0x800BCD48, 0x800BCF6C, 0x800BD4D4, 0x800BEBA4, 0x800BF0F8,
+    0x800C0BE8, 0x800C3950, 0x800C4B30, 0x800C4E18, 0x800C5078, 0x800C5168, 0x800C52A0, 0x800C5380, 0x800C569C, 0x800C89B8,
+    0x800CB304}
 LEAN = '__rr_lean'
 LEAN_CYC = r'''
 /* ---- RR race-only copies (RoadRashJailbreak/tools/fast_timing.py make_lean) ---- */
@@ -637,15 +681,16 @@ def split_units(out_dir, files, pieces=True, vertex=True):
     rows = {}
     main_units = [pathlib.Path(f) for f in files if _MAIN_UNIT.search(pathlib.Path(f).name)]
     ov_rows = direct_calls.dispatch_table(main_units[0].parent / 'SLUS_010.53_dispatch.c') if main_units else None
+    wide = set()
     for f in map(pathlib.Path, files):
-        src, dc = f.read_text(encoding='latin-1'), 0
+        src, dc = wide_riders.patch(f.read_text(encoding='latin-1'), f.name, wide)
         if _MAIN_UNIT.search(f.name):
             table = f.parent / 'SLUS_010.53_dispatch.c'
             if table not in rows: rows[table] = direct_calls.dispatch_table(table)
-            src, dc, _ = direct_calls.transform_unit(src, rows[table], set(PGXP_FULL_FUNCS) if vertex else ())
-            src = match_solo(src, f.name)
+            src, n, _ = direct_calls.transform_unit(src, rows[table], set(PGXP_FULL_FUNCS) if vertex else ())
+            src, dc = match_solo(src, f.name), dc + n
         elif ov_rows is not None and _OV_UNIT.search(f.name):
-            src, dc, _ = direct_calls.transform_ov_unit(src, ov_rows, set(PGXP_FULL_FUNCS) if vertex else ())
+            src, n, _ = direct_calls.transform_ov_unit(src, ov_rows, set(PGXP_FULL_FUNCS) if vertex else ()); dc += n
         elif ov_rows is not None and f.name == 'overlays_static.c':
             src, dc = direct_calls.patch_overlay_dispatch(src), 1
         src, n = split_vertex_path(src, f.parent) if vertex else (src, 0)
@@ -664,6 +709,7 @@ def split_units(out_dir, files, pieces=True, vertex=True):
             dst = out_dir / piece_name
             if not dst.exists() or dst.read_text(encoding='latin-1') != piece: dst.write_text(piece, encoding='latin-1')
             result.append(dst)
+    if pieces and main_units: wide_riders.check_all(wide)
     return result
 
 def make_include_dir(src_dir, dst_dir):

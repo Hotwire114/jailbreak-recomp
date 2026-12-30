@@ -87,6 +87,11 @@ enum { rr_shadow_steps = 3 };
 static inline const char *rr_shadow_name(int i){static const char *const n[]={"Off","Light","Strong"};return n[i>=0&&i<rr_shadow_steps?i:0];}
 static inline int rr_shadow_heavy(int step){(void)step;return 0;}   /* measured, PROGRESS-0.15-post-effects.md */
 
+/* [display] hdr: the brightest parts of a race above ordinary white on an HDR screen (hdr_output.cpp), half or all
+ * of the way the screen goes. */
+enum { rr_hdr_steps = 3 };
+static inline const char *rr_hdr_name(int i){static const char *const n[]={"Off","Light","Strong"};return n[i>=0&&i<rr_hdr_steps?i:0];}
+
 /* [display] draw_distance: how far away riders, bikes and traffic are still
  * drawn, in percent of the game's own cull distance (pc_services.cpp
  * apply_draw). Multiples of 50 keep every scaled value exact. */

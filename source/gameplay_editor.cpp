@@ -20,6 +20,7 @@
  * bigger loss never goes below 1 on its own. In Five-O (race mode 1) nothing
  * is changed unless "Also in Five-O" is on. Any value off 100% keeps
  * achievements locked (pc_services.cpp award). */
+#include "ram_range.h"
 #include "editor_page.h"
 #include "netplay_session.h"
 #include "mod_plugins.h"
@@ -99,17 +100,17 @@ void discard() {std::lock_guard<std::mutex> lock(gmu); for (int i = 0; i < N; i+
 
 // ---- Game side (pc_tick) ----------------------------------------------------------
 uint8_t* ram() {return memory_get_ram_ptr();}
-bool in_ram(uint32_t a, uint32_t n) {return a >= 0x80010000u && a < 0x80200000u && n <= 0x80200000u - a;}
+bool in_ram(uint32_t a, uint32_t n) {return a >= 0x80010000u && a < RR_RAM_TOP && n <= RR_RAM_TOP - a;}
 uint32_t word(uint32_t a) {uint32_t v; std::memcpy(&v, ram() + (a & 0x1ffffc), 4); return v;}
 void store(uint32_t a, const void* v, uint32_t n) {
-    if (std::memcmp(ram() + (a & 0x1fffff), v, n)) {psx_mod_host_write_ram(a, v, n); psx_mod_counter_add("rr.gameplay.writes", 1);}
+    if (std::memcmp(ram() + (a & RR_RAM_MASK), v, n)) {psx_mod_host_write_ram(a, v, n); psx_mod_counter_add("rr.gameplay.writes", 1);}
 }
 void store8(uint32_t a, int v) {uint8_t b = (uint8_t)clampi(v, 0, 255); store(a, &b, 1);}
 constexpr uint32_t kCurve = 0x3C, kSteer = 0xE4; constexpr int kCurveN = 29;
 struct Block {int32_t orig[kCurveN + 1], wrote[kCurveN + 1];};
 struct Record {int max_orig = -1, max_wrote = -1, last_health = -1, last_bike = -1;};
 std::map<uint32_t, Block> blocks; std::map<uint32_t, Record> records;
-void read_block(uint32_t ph, int32_t* v) {std::memcpy(v, ram() + (ph & 0x1fffff) + kCurve, 4 * kCurveN); std::memcpy(v + kCurveN, ram() + (ph & 0x1fffff) + kSteer, 4);}
+void read_block(uint32_t ph, int32_t* v) {std::memcpy(v, ram() + (ph & RR_RAM_MASK) + kCurve, 4 * kCurveN); std::memcpy(v + kCurveN, ram() + (ph & RR_RAM_MASK) + kSteer, 4);}
 void apply_block(uint32_t ph, int speed, int steer, bool you) {
     int32_t cur[kCurveN + 1]; read_block(ph, cur);
     auto it = blocks.find(ph);
@@ -123,7 +124,7 @@ void apply_block(uint32_t ph, int speed, int steer, bool you) {
 }
 // Maximum health from the game's value; health keeps its share of the bar.
 void apply_health(uint32_t rec, Record& r, int pct) {
-    const int mx = ram()[(rec + 0x0D) & 0x1fffff], hp = ram()[(rec + 0x0F) & 0x1fffff];
+    const int mx = ram()[(rec + 0x0D) & RR_RAM_MASK], hp = ram()[(rec + 0x0F) & RR_RAM_MASK];
     if (r.max_wrote < 0 || mx != r.max_wrote) r.max_orig = mx;   // first sight, or a new race reset it
     if (r.max_orig <= 0) return;
     const int want = clampi(r.max_orig * pct / 100, 1, 255);
@@ -132,7 +133,7 @@ void apply_health(uint32_t rec, Record& r, int pct) {
 }
 // Scale a loss since the last frame; leave a loss to 0 and any gain to the game.
 void scale_loss(uint32_t at, int& last, int pct) {
-    const int now = ram()[at & 0x1fffff];
+    const int now = ram()[at & RR_RAM_MASK];
     if (last >= 0 && now < last && now > 0 && pct != 100) {
         const int loss = last - now, want = clampi(last - (loss * pct + 50) / 100, 1, 255);
         if (want != now) store8(at, want);
@@ -154,8 +155,8 @@ void gameplay_tick(bool racing, bool paused) {
     // was written here means the game loaded it afresh (see the top of the file).
     if (netplay() || !racing || paused) return;
     const uint32_t ctx = word(0x8005B2F8), base = word(0x8005B3A0);
-    if (!in_ram(ctx, 0x40) || !in_ram(base, 0x448 * 24) || ram()[ctx & 0x1fffff] != 1) return;
-    if ((ram()[(ctx + 4) & 0x1fffff] & ~2) == 1 && !live_five_o.load()) {   // race mode 1 (or 3) = Five-O, as pc_services.cpp race_results
+    if (!in_ram(ctx, 0x40) || !in_ram(base, 0x448 * 24) || ram()[ctx & RR_RAM_MASK] != 1) return;
+    if ((ram()[(ctx + 4) & RR_RAM_MASK] & ~2) == 1 && !live_five_o.load()) {   // race mode 1 (or 3) = Five-O, as pc_services.cpp race_results
         // Five-O: give the game's values back (a block of ours from before), change nothing else.
         for (auto& [ph, b] : blocks) {int32_t cur[kCurveN + 1]; read_block(ph, cur); if (!std::memcmp(cur, b.wrote, sizeof cur)) {store(ph + kCurve, b.orig, 4 * kCurveN); store(ph + kSteer, &b.orig[kCurveN], 4);}}
         blocks.clear(); records.clear(); return;

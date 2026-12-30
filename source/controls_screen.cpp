@@ -72,6 +72,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
 #include <string>
 #include <vector>
 extern "C" uint8_t* memory_get_ram_ptr(void);
@@ -259,17 +260,11 @@ void test_pads_init() {}
 void test_pads_poll() {}
 #endif
 
+std::wstring load_keys();   // the files' paths and Player 1 / 2's keys (below)
 void init() {
     ready = true;
-    wchar_t path[32768];
-    DWORD n = GetModuleFileNameW(nullptr, path, 32768);
-    wchar_t* slash = n ? std::wcsrchr(path, L'\\') : nullptr;
-    if (!slash) return;
-    slash[1] = 0;
-    std::wstring dir = path;
-    keybinds = dir + L"keybinds.ini"; input = dir + L"input.ini";
-    wchar_t full[32768];
-    GetFullPathNameW((dir + L"..\\launcher.ini").c_str(), 32768, full, nullptr); ini = full;
+    const std::wstring dir = load_keys();
+    if (dir.empty()) return;
     const std::string toml = game_toml();
     // Players 3 and 4 (controllers on the multitap) are in the runtime's settings.toml,
     // which the launcher writes next to it (game.toml has Players 1 and 2 only).
@@ -305,7 +300,9 @@ void init() {
             if (seat.chosen >= 3) seat.chosen = -1;
             continue;
         }
-        // A controller starts in the kind of its remembered configuration (analog by default).
+        // A controller starts in the kind of its remembered configuration. A new install has Digital 1 there from its
+        // first run (launcher.c default_controls: Cross / A accelerates); one from before 1.3.0 with none chosen stays
+        // on Analog 1, as it has been (owner, 29 Dec: no change for people already playing).
         seat.analog = seat.chosen < 0 || analog_config(seat.chosen);
         if (psx_mod_set_controller_presentation_policy((uint32_t)s, presentation,
                 seat.analog ? PSX_MOD_CONTROLLER_ANALOG : PSX_MOD_CONTROLLER_DIGITAL, 1))
@@ -407,23 +404,71 @@ uint16_t deliver_left(int slot, uint16_t out) {
 // they are. A key held when the menu keys switch on or off counts again only
 // once released: Enter that paused the race does not also pick the pause
 // menu's first row, and Enter that started a race does not pause it.
+//
+// 1.4.0's layouts (launcher.ini [controls] keys_v=2: new installs, and whoever
+// picks one of them in the launcher) drive with Up / Down or W / S. There
+//  - W and S, where they accelerate and brake, are the D-pad's Up and Down in
+//    the menus and on our own screens;
+//  - Enter is Cross on the "X : Continue" screens after a race too, and the menu
+//    keys work online;
+//  - the Nitro key is Square in the menus, where the brake key moves down.
+// Every other install keeps its keys and its menus as they were.
 }
-namespace rrpc { bool rider_menu_is_open(); bool race_pause_menu(); bool online_open(); bool showroom_active(); bool photo_active(); }
+extern "C" int psx_netplay_local_slot(void);
+namespace rrpc { bool netplay(); bool rider_menu_is_open(); bool race_pause_menu(); bool online_open(); bool showroom_active(); bool photo_active(); }
 namespace {
 constexpr SDL_Scancode kMenuKeys[] = {SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
-                                      SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER, SDL_SCANCODE_ESCAPE, SDL_SCANCODE_BACKSPACE};
+                                      SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER, SDL_SCANCODE_ESCAPE, SDL_SCANCODE_BACKSPACE,
+                                      SDL_SCANCODE_W, SDL_SCANCODE_S};
 constexpr int kMenuKeyCount = (int)(sizeof kMenuKeys / sizeof kMenuKeys[0]);
-constexpr int kMenuKeyBits[kMenuKeyCount] = {4, 6, 7, 5, 14, 14, 12, 12};   // pad bits: Up Down Left Right, Cross x2, Triangle x2
+constexpr int kMenuKeyBits[kMenuKeyCount] = {4, 6, 7, 5, 14, 14, 12, 12, 4, 6};   // pad bits: Up Down Left Right, Cross x2, Triangle x2, Up Down
+constexpr int kKeyW = 8, kKeyS = 9;   // in use only where they accelerate / brake (MenuKeys::driving)
+constexpr unsigned kEnterKeys = 1u << 4 | 1u << 5;
 // keybinds.ini names in pad-bit order (bit 0 Select ... bit 15 Square).
 const char* const kPadBitNames[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
                                       "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
 std::string ini_string(const std::wstring& file, const wchar_t* section, const char* key);
-std::atomic<unsigned> menu_held{0};   // menu keys down (bit = index in kMenuKeys), from the event thread
-struct MenuKeys { bool loaded = false; int key_of_bit[16]; unsigned stale = 0; bool was_on = false; } menu_keys[2];
+std::atomic<unsigned> menu_held{0};   // menu keys down (bit = index in kMenuKeys): key events, and each keyboard word
+struct MenuKeys { int key_of_bit[16]; unsigned driving = 0, stale = 0; int was_on = 0; } menu_keys[2];
+bool new_keys = false;   // [controls] keys_v=2: 1.4.0's layouts
+std::string nitro_name;  // Player 1's Nitro key (the game never uses R3; keybinds.ini has the key there)
 int menu_key_index(SDL_Scancode sc) {
     for (int k = 0; k < kMenuKeyCount; k++) if (kMenuKeys[k] == sc) return k;
     return -1;
 }
+// Player 1's and 2's race keys that are menu keys. Read before anything else uses them: online the pads
+// are never set up here (init), but the keyboard's word is still ours.
+std::wstring load_keys() {
+    static std::wstring dir; static bool done = false;
+    if (done) return dir;
+    done = true;
+    wchar_t path[32768];
+    DWORD n = GetModuleFileNameW(nullptr, path, 32768);
+    wchar_t* slash = n ? std::wcsrchr(path, L'\\') : nullptr;
+    if (!slash) return dir;
+    slash[1] = 0;
+    dir = path;
+    keybinds = dir + L"keybinds.ini"; input = dir + L"input.ini";
+    wchar_t full[32768];
+    GetFullPathNameW((dir + L"..\\launcher.ini").c_str(), 32768, full, nullptr); ini = full;
+    new_keys = GetPrivateProfileIntW(L"controls", L"keys_v", 1, ini.c_str()) >= 2;
+    nitro_name = ini_string(keybinds, L"player1", "r3");
+    for (int p = 0; p < 2; p++) {
+        MenuKeys& mk = menu_keys[p];
+        for (int b = 0; b < 16; b++) {
+            const std::string name = ini_string(keybinds, p ? L"player2" : L"player1", kPadBitNames[b]);
+            const int k = name.empty() ? -1 : menu_key_index(SDL_GetScancodeFromName(name.c_str()));
+            const bool drives = new_keys && ((k == kKeyW && b == 14) || (k == kKeyS && b == 15));
+            if (drives) mk.driving |= 1u << k;
+            mk.key_of_bit[b] = k >= kKeyW && !drives ? -1 : k;
+        }
+    }
+    return dir;
+}
+// The text routine's lines tell when the game's pause menu or an "X : Continue" line is up; both also online,
+// where the PC menu, which knows the pause menu, is off.
+uint64_t pause_text_at = 0, continue_text_at = 0;   // the game's thread only
+bool lately(uint64_t at) { return at && SDL_GetTicks() - at < 250; }
 // A frontend menu with rows the cursor can be on (the rows the mouse can point at, mouse_menus.cpp).
 bool frontend_rows_up() {
     if (word(0x80069D98) != 0x25058C84u) return false;   // the frontend overlay
@@ -449,7 +494,7 @@ bool menu_sticky = false, menu_rows = false;   // the event / pad thread only
 bool menu_keys_on() {
     menu_rows = false;
     if (rrpc::rider_menu_is_open() || rrpc::online_open() || rrpc::showroom_active() || rrpc::photo_active()) return false;
-    if (rrpc::race_pause_menu()) { menu_rows = true; return true; }
+    if (rrpc::race_pause_menu() || (rrpc::netplay() && lately(pause_text_at))) { menu_rows = true; return true; }
     if (word(0x80069D98) != 0x25058C84u) { menu_sticky = false; return false; }   // no frontend: a race
     if (frontend_rows_up()) { menu_rows = true; menu_sticky = true; }
     return menu_sticky;
@@ -471,24 +516,23 @@ unsigned test_keys() {
 #else
 unsigned test_keys() { return 0; }
 #endif
+uint16_t menu_keys_word(int slot, uint16_t buttons);
 uint16_t menu_keys_pad(int slot, uint16_t buttons) {
     if (slot > 1) return buttons;
     // The keyboard is Player 1's (a controller seat takes it too) unless Player 2 is the keyboard seat.
     const Device d = seats[slot].device;
     if (slot == 1 ? d != KEYBOARD : d == NONE || (d == GAMEPAD && seats[1].device == KEYBOARD)) return buttons;
+    return menu_keys_word(slot, buttons);
+}
+uint16_t menu_keys_word(int slot, uint16_t buttons) {
     MenuKeys& mk = menu_keys[slot];
-    if (!mk.loaded) {
-        mk.loaded = true;
-        for (int b = 0; b < 16; b++) {
-            const std::string name = ini_string(keybinds, slot ? L"player2" : L"player1", kPadBitNames[b]);
-            mk.key_of_bit[b] = name.empty() ? -1 : menu_key_index(SDL_GetScancodeFromName(name.c_str()));
-        }
-    }
     const unsigned held = menu_held.load() | (slot == 0 ? test_keys() : 0);
-    const bool on = menu_keys_on();
+    // 1 in the game's menus; 2 on our own screens, which take the fixed keys as key events: there they are only
+    // held back from the pad, and W / S are its Up and Down.
+    const int on = menu_keys_on() ? 1 : new_keys && (rrpc::rider_menu_is_open() || rrpc::online_open() || rrpc::showroom_active()) ? 2 : 0;
     if (on != mk.was_on) {
         mk.was_on = on; mk.stale = held;
-        if (on && slot == 0) psx_mod_counter_add("rr.controls.menu_keys_on", 1);
+        if (on == 1 && slot == 0) psx_mod_counter_add("rr.controls.menu_keys_on", 1);
     }
     mk.stale &= held;
     uint16_t out = buttons;
@@ -496,15 +540,111 @@ uint16_t menu_keys_pad(int slot, uint16_t buttons) {
         const int k = mk.key_of_bit[b];
         if (k >= 0 && (held >> k & 1) && (on || (mk.stale >> k & 1))) out |= (uint16_t)(1u << b);
     }
-    if (on && slot == 0)
-        for (int k = 0; k < kMenuKeyCount; k++)
-            if ((held & ~mk.stale) >> k & 1) {
+    if (on)   // Player 2 gets here only with the keyboard (menu_keys_pad)
+        for (int k = on == 1 ? 0 : kKeyW; k < kMenuKeyCount; k++)
+            if ((held & ~mk.stale) >> k & 1 && (k < kKeyW || (mk.driving >> k & 1))) {
                 out &= (uint16_t)~(1u << kMenuKeyBits[k]);
                 // Between menus (no rows: "Press START", results) Enter is Start as well.
                 if (!menu_rows && kMenuKeyBits[k] == 14 && k < 6) out &= (uint16_t)~(1u << 3);
             }
+    // "X : Continue" after a race, with the accelerate key an arrow or W: Enter as well, and it does not pause there.
+    if (!on && new_keys && mk.key_of_bit[14] >= 0 && (held & ~mk.stale & kEnterKeys) && lately(continue_text_at))
+        out = (uint16_t)((out | 1u << 3) & ~(1u << 14));
     return out;
 }
+
+// The keyboard's own word, where the framework reads it (both pads, online too). The Nitro key is a key for
+// something the game has no button for: its nitro is Down held while accelerate is tapped twice (Digital 1; the
+// setup's own buttons otherwise). One press plays that, with the accelerate key held or not. Nothing in the
+// game's memory is touched, so online it is sent like any other press.
+// Four steps: accelerate up, down, up, down. The game counts a double tap when the second press comes within 10 of
+// its pad reads (0x8001C5F8), so each step lasts until its record of the button shows it was read, and the last
+// until its next step has taken the count (0x8001CB3C clears it). Online, where a press arrives some frames later,
+// they are 50 ms each and the last 120. Accelerate pressed just before counts as the first press: with time left the
+// next one is the double tap, else the first step waits until it no longer counts.
+struct NitroKey { bool was = false, go = false; int step = -1; uint64_t at = 0, go_at = 0; } nitro_key[2];
+// The pad bit of a button in the game's list (Left Right Up Down Square Circle Triangle Cross L1 L2 R1 R2 Start Select L3).
+int pad_bit(uint32_t button) {
+    static const int8_t bits[15] = {7, 5, 4, 6, 15, 13, 12, 14, 10, 8, 11, 9, 3, 0, 1};
+    return button < 15 ? bits[button] : -1;
+}
+bool race_on() { const uint32_t c = word(0x8005B2F8); return c >= 0x80010000u && c < 0x801FFFC0u && byte(c) == 1; }
+uint16_t nitro_word(int p, uint16_t w, bool key) {
+    NitroKey& nk = nitro_key[p];
+    const bool pressed = key && !nk.was;
+    nk.was = key;
+    if (!race_on() || rrpc::race_pause_menu() || (rrpc::netplay() && lately(pause_text_at))) {
+        nk.step = -1;
+        return key && new_keys && menu_keys[p].key_of_bit[15] >= 0 ? (uint16_t)(w & ~(1u << 15)) : w;
+    }
+    const uint64_t now = SDL_GetTicks();
+    if (pressed && nk.step < 0) {
+        const uint32_t riders = word(0x8005B3A0), rider = riders + 0x448u * (uint32_t)p;   // the players' come first; without a nitro left a press does nothing
+        if (rrpc::netplay() || riders < 0x80010000u || rider >= 0x801FFC00u || byte(rider + 0x350)) { nk.step = 0; nk.at = now; psx_mod_counter_add("rr.controls.nitro_key", 1); }
+    }
+    const int seat = rrpc::netplay() ? psx_netplay_local_slot() : p;
+    const uint32_t config = seat >= 0 && seat < 8 ? byte(kPlayer + 36 * seat + 8) : 0, table = kButtons + 60 * (config > 4 ? 0 : config);
+    const uint32_t accelerate = word(table + 12), move = word(table + 56);   // its Accelerate and its nitro / super move button
+    const int go = pad_bit(accelerate), down = pad_bit(move);
+    if (go < 0 || down < 0) { nk.step = -1; return w; }   // an analog setup: the sticks have them
+    const bool go_key = !(w & 1u << go);
+    if (go_key && !nk.go) nk.go_at = now;
+    nk.go = go_key;
+    if (nk.step < 0) return w;
+    // The game's record of a button (8 bytes each from +0x14): the time it went down, 0 or less while it is up; +5 the reads since then (up to 31), +6 its presses, 2 = a double tap.
+    const uint32_t record = kRecord + 0xC0u * (uint32_t)p + 0x14;
+    auto seen = [&](uint32_t button) { return (int32_t)word(record + 8 * button) > 0; };
+    const uint64_t since = now - nk.at;
+    const int age = byte(record + 8 * accelerate + 5);
+    const bool wait = !nk.step && (rrpc::netplay() ? now - nk.go_at < 250 : since < 400 && age > 7 && age < 13);
+    const bool next = wait ? false : rrpc::netplay() ? since >= (nk.step == 3 ? 120u : 50u) : since >= 400 ||
+        (seen(accelerate) == (nk.step & 1) && (nk.step || seen(move)) && (nk.step < 3 || !byte(record + 8 * accelerate + 6)));
+    if (next) { nk.at = now; if (!nk.step && !rrpc::netplay() && age < 8) nk.step = 2; if (++nk.step > 3) { nk.step = -1; return w; } }
+    w &= (uint16_t)~(1u << down);
+    return nk.step & 1 ? (uint16_t)(w & ~(1u << go)) : (uint16_t)(w | 1u << go);
+}
+#ifndef RR_PUBLIC_RELEASE
+// Test keyboard (private builds only): RR_TEST_KEYBOARD names a file, read every 20 ms, of SDL key names, one a
+// line, that are held down. They reach the bindings as the real ones do, and the window as key events.
+const uint8_t* test_keyboard(const uint8_t* keys) {
+    static const char* file = std::getenv("RR_TEST_KEYBOARD");
+    static uint8_t down[SDL_SCANCODE_COUNT], both[SDL_SCANCODE_COUNT]; static uint64_t next = 0;
+    if (!file || !keys) return keys;
+    const uint64_t now = SDL_GetTicks();
+    if (now >= next) {
+        next = now + 20;
+        if (FILE* f = std::fopen(file, "r")) {
+            uint8_t want[SDL_SCANCODE_COUNT]{}; char line[64];
+            while (std::fgets(line, sizeof line, f)) { line[std::strcspn(line, "\r\n")] = 0; const int sc = line[0] ? SDL_GetScancodeFromName(line) : 0; if (sc > 0) want[sc] = 1; }
+            std::fclose(f);
+            for (int sc = 0; sc < SDL_SCANCODE_COUNT; sc++) if (want[sc] != down[sc]) {
+                down[sc] = want[sc];
+                SDL_Event e{}; e.type = want[sc] ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP; e.key.scancode = (SDL_Scancode)sc; e.key.down = want[sc] != 0;
+                e.key.key = SDL_GetKeyFromScancode((SDL_Scancode)sc, SDL_KMOD_NONE, false); SDL_PushEvent(&e);
+            }
+        }
+    }
+    for (int sc = 0; sc < SDL_SCANCODE_COUNT; sc++) both[sc] = keys[sc] | down[sc];
+    return both;
+}
+#else
+const uint8_t* test_keyboard(const uint8_t* keys) { return keys; }
+#endif
+}
+extern "C" uint16_t __real_psx_keybinds_pad_word(const uint8_t* keys, int player);
+extern "C" uint16_t __wrap_psx_keybinds_pad_word(const uint8_t* keys, int player) {
+    keys = test_keyboard(keys);
+    uint16_t w = __real_psx_keybinds_pad_word(keys, player);
+    if (keys) {   // the menu keys held, from the same look at the keyboard as the word (key events may come a poll later)
+        unsigned held = 0;
+        for (int k = 0; k < kMenuKeyCount; k++) held |= keys[kMenuKeys[k]] ? 1u << k : 0u;
+        menu_held.store(held);
+    }
+    if (player < 1 || player > 2) return w;
+    load_keys();
+    const bool nitro = !(w & 1u << 2);   // R3's key
+    w = nitro_word(player - 1, (uint16_t)(w | 1u << 2), nitro);
+    return rrpc::netplay() && new_keys ? menu_keys_word(player - 1, w) : w;   // offline: menu_keys_pad, with the pads
 }
 
 namespace rrpc {
@@ -773,6 +913,10 @@ Token key_token(const std::string& name) {
     static const char* const names[][2] = {{"Return", "Enter"}, {"Escape", "Esc"}, {"Backspace", "Bksp"}, {"Keypad ", "Num "},
                                            {"Right ", "R "}, {"Left ", "L "}, {"PageUp", "PgUp"}, {"PageDown", "PgDn"}};
     std::string s = name.empty() ? "?" : name;
+    if (s.size() == 1 && !(s[0] >= '0' && s[0] <= '9')) {   // the name is the key's place: shown with the letter this keyboard has there
+        const SDL_Keycode own = SDL_GetKeyFromScancode(SDL_GetScancodeFromName(s.c_str()), SDL_KMOD_NONE, false);
+        if (own > 0x20 && own < 0x7F) s[0] = (char)std::toupper((int)own);
+    }
     for (auto& n : names) if (s.rfind(n[0], 0) == 0) s = n[1] + s.substr(std::strlen(n[0]));
     return {KEY, s};
 }
@@ -807,17 +951,35 @@ Token binding(Device device, int seat, int button) {
     return pad_token(ini_string(input, L"mapping", kButtonNames[button]), pad_style[seat & 3].load());
 }
 
+// The same for the menus' prompts, Player 1's: the key that does it there. A race key that is one of the fixed
+// menu keys only moves the cursor in a menu (menu_keys_word), so Enter, Esc and the Nitro key are named instead.
+Token menu_binding(Device device, int button) {
+    if (device != KEYBOARD || (rrpc::netplay() && !new_keys)) return binding(device, 0, button);
+    const MenuKeys& mk = menu_keys[0];
+    auto moved = [&](int bit) { const int k = mk.key_of_bit[bit]; return k >= 0 && kMenuKeyBits[k] != bit; };
+    if (button == 7 && moved(14)) return key_token("Return");
+    if (button == 6 && moved(12)) return key_token("Escape");
+    if (button == 4 && moved(15) && new_keys) return key_token(nitro_name);
+    if ((button == 2 || button == 3) && new_keys) {
+        const bool letters = mk.driving == (1u << kKeyW | 1u << kKeyS);
+        return key_token(button == 2 ? letters ? "W" : "Up" : letters ? "S" : "Down");
+    }
+    return binding(device, 0, button);
+}
+
 // The pictures' rows: guest y (of 240) and contents. 0-14 = the action with
-// that index in the button table; the rest are fixed marks.
-enum { PLUS = 100, SLASH, LS_H, LS_DOWN, RS_V, RS_UP, LS_V };
+// that index in the button table; the rest are fixed marks. Digital nitro is Down (14) + accelerate twice, whatever the picture says
+// (tested in a race, 29 Dec).
+// NITRO: the keyboard's Nitro key, or that.
+enum { PLUS = 100, SLASH, LS_H, LS_DOWN, RS_V, RS_UP, LS_V, NITRO };
 struct Row { float y; bool small; std::vector<int> items; };
 const std::vector<Row>& rows(int config) {
     static const std::vector<Row> digital12 = {
-        {23.3f, 0, {3}}, {38.3f, 0, {3, PLUS, 13}}, {52.7f, 0, {4}}, {69.0f, 0, {12}}, {84.3f, 0, {2}}, {99.3f, 0, {0}}, {114.0f, 0, {1}},
+        {23.3f, 0, {3}}, {38.3f, 0, {NITRO}}, {52.7f, 0, {4}}, {69.0f, 0, {12}}, {84.3f, 0, {2}}, {99.3f, 0, {0}}, {114.0f, 0, {1}},
         {128.7f, 0, {5, 6}}, {143.7f, 0, {9}}, {158.7f, 0, {11}}, {173.7f, 0, {10}}, {188.0f, 0, {8}}, {202.0f, 0, {PLUS, 14, SLASH, 13}},
         {217.3f, 0, {9, SLASH, 11, SLASH, 10}}};
     static const std::vector<Row> digital3 = {
-        {23.3f, 0, {3}}, {38.3f, 0, {3, PLUS, 13}}, {52.7f, 0, {4}}, {69.0f, 0, {8}}, {84.3f, 0, {12}}, {99.3f, 0, {0}}, {114.0f, 0, {1}},
+        {23.3f, 0, {3}}, {38.3f, 0, {NITRO}}, {52.7f, 0, {4}}, {69.0f, 0, {8}}, {84.3f, 0, {12}}, {99.3f, 0, {0}}, {114.0f, 0, {1}},
         {128.7f, 0, {5, 6}}, {143.7f, 0, {11}}, {158.7f, 0, {10}}, {173.7f, 0, {9}}, {188.0f, 0, {2}}, {202.0f, 0, {PLUS, 14, SLASH, 13}},
         {217.3f, 0, {11, SLASH, 10, SLASH, 9}}};
     static const std::vector<Row> analog1 = {
@@ -859,6 +1021,7 @@ using PixelStorei = void(APIENTRY*)(unsigned, int);
 std::vector<uint32_t> backdrop;
 Rect backdrop_rect{};
 uint32_t backdrop_serial;
+extern "C" unsigned rr_window_fbo(void);   // gpu_presentation.py: the window's picture, 0 unless HDR is on
 bool capture(const Rect& r, int wh) {
     static ReadPixels read_pixels; static GetIntegerv get; static BindFramebuffer bind_fb; static BindBuffer bind_buf; static ReadBuffer read_buffer; static PixelStorei store;
     if (!read_pixels) {
@@ -871,7 +1034,8 @@ bool capture(const Rect& r, int wh) {
                       BACK = 0x0405, PACK_ALIGN = 0x0D05, PACK_ROW = 0x0D02, BGRA = 0x80E1, UBYTE = 0x1401 };
     int fb = 0, buf = 0, rb = 0, align = 4, row = 0;
     get(READ_FB_BINDING, &fb); get(PACK_BUFFER_BINDING, &buf); get(PACK_ALIGN, &align); get(PACK_ROW, &row);
-    bind_fb(READ_FB, 0); get(READ_BUF, &rb); bind_buf(PACK_BUFFER, 0); store(PACK_ALIGN, 4); store(PACK_ROW, 0); read_buffer(BACK);
+    const unsigned win = rr_window_fbo();
+    bind_fb(READ_FB, win); get(READ_BUF, &rb); bind_buf(PACK_BUFFER, 0); store(PACK_ALIGN, 4); store(PACK_ROW, 0); read_buffer(win ? 0x8CE0u /* its colour */ : BACK);
     std::vector<uint32_t> img((size_t)r.w * r.h);
     read_pixels(r.x, wh - r.y - r.h, r.w, r.h, BGRA, UBYTE, img.data());
     read_buffer((unsigned)rb); store(PACK_ALIGN, align); store(PACK_ROW, row); bind_buf(PACK_BUFFER, (unsigned)buf); bind_fb(READ_FB, (unsigned)fb);
@@ -920,6 +1084,11 @@ void build(uint32_t v, const Frame& f, const Rect& r) {
             else if (item == RS_V) tokens.push_back({STICK, "R", 2});
             else if (item == RS_UP) tokens.push_back({STICK, "R", 3});
             else if (item == LS_V) tokens.push_back({STICK, "L", 2});
+            else if (item == NITRO) {
+                const std::string key = device == KEYBOARD ? ini_string(keybinds, seat ? L"player2" : L"player1", "r3") : std::string();
+                if (!key.empty()) tokens.push_back(key_token(key));
+                else { tokens.push_back(binding(device, seat, (int)table[3])); tokens.push_back({SEP, "+"}); tokens.push_back(binding(device, seat, (int)table[14])); }
+            }
             else tokens.push_back(binding(device, seat, (int)table[item]));
         }
         float h = row.small ? 0.72f * H : H, gap = 0.16f * h, total = 0;
@@ -1004,9 +1173,9 @@ extern "C" int rr_prompt_build(const uint16_t* vram, int x, int y, int w, int h,
     for (int i = 0; i < 6; i++) {
         if (!(mask >> i & 1)) continue;
         std::vector<Token> tokens;
-        if (i < 4) tokens.push_back(binding(device, 0, face[i]));
+        if (i < 4) tokens.push_back(menu_binding(device, face[i]));
         else if (device == GAMEPAD) tokens.push_back({DPAD, "", i == 4 ? 4 : 5});
-        else { tokens.push_back(binding(device, 0, i == 4 ? 2 : 0)); tokens.push_back(binding(device, 0, i == 4 ? 3 : 1)); }
+        else { tokens.push_back(menu_binding(device, i == 4 ? 2 : 0)); tokens.push_back(menu_binding(device, i == 4 ? 3 : 1)); }
         const float cell = 14.0f * s;
         float H = 9.6f * s, gap = 0.1f * H, total = 0;
         for (auto& t : tokens) total += token_width(t, H) + gap;
@@ -1031,9 +1200,10 @@ extern "C" int rr_prompt_icon(int button, uint32_t* out, int w, int h) {
     if (!inited.load() || seats[0].device == NONE || w < 4 || h < 4) return 0;
     const Device device = (Device)prompt_device.load();
     std::vector<Token> tokens;
-    if (button >= 0) tokens.push_back(binding(device, 0, button));
+    if (button >= 0x100) tokens.push_back(binding(device, 0, button - 0x100));   // + 0x100: the one a race uses
+    else if (button >= 0) tokens.push_back(menu_binding(device, button));
     else if (device == GAMEPAD) tokens.push_back({DPAD, "", button == -1 ? 5 : 4});   // as rr_prompt_build: cell 5 Left/Right, cell 4 Up/Down
-    else { tokens.push_back(binding(device, 0, button == -1 ? 0 : 2)); tokens.push_back(binding(device, 0, button == -1 ? 1 : 3)); }
+    else { tokens.push_back(menu_binding(device, button == -1 ? 0 : 2)); tokens.push_back(menu_binding(device, button == -1 ? 1 : 3)); }
     Canvas c; c.w = w; c.h = h; c.px.assign((size_t)w * h, 0);
     const float H = h * 0.92f, gap = 0.1f * H; float x = 0;
     for (auto& t : tokens) { if (x + token_width(t, H) > w) break; draw_token(c, t, x, h * 0.5f, H); x += token_width(t, H) + gap; }
@@ -1061,7 +1231,7 @@ std::string token_name(const Token& t, int style) {
 std::string button_name(int button) {
     const Device d = (Device)prompt_device.load();
     if (d == NONE || button < 0 || button > 14) return {};
-    return token_name(binding(d, 0, button), pad_style[0].load());
+    return token_name(menu_binding(d, button), pad_style[0].load());
 }
 // The game's lines, as the frontend (memory card, controller test) and the race
 // results hold them, with the button each names (the game's button list).
@@ -1106,18 +1276,19 @@ void prompt_write(PromptSlot& slot) {
 
 namespace rrpc {
 void controls_event(const void* e) {
-    if (!e || !inited.load()) return;
+    if (!e) return;
     const SDL_Event& ev = *(const SDL_Event*)e;
     // Menu keys held (menu_keys_pad): every key event, before any screen takes it.
     if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP) {
         const int k = menu_key_index(ev.key.scancode);
         if (k >= 0) { if (ev.type == SDL_EVENT_KEY_DOWN) menu_held.fetch_or(1u << k); else menu_held.fetch_and(~(1u << k)); }
     } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) menu_held.store(0);
+    if (!inited.load()) return;
     // The kind of pad each seat holds: on (un)plugging, and the pad last used.
     if (ev.type == SDL_EVENT_GAMEPAD_ADDED || ev.type == SDL_EVENT_GAMEPAD_REMOVED) { styles_from_list(); return; }
     if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) style_from_use(ev.gbutton.which);
     else if (ev.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (ev.gaxis.value > 16000 || ev.gaxis.value < -16000)) style_from_use(ev.gaxis.which);
-    if (seats[0].device != GAMEPAD) return;   // a keyboard seat has only the keyboard
+    if (seats[0].device != GAMEPAD || seats[1].device == KEYBOARD) return;   // a keyboard seat has only the keyboard; Player 2's keyboard is not Player 1's
     switch (ev.type) {
     case SDL_EVENT_KEY_DOWN: {
         const SDL_Keycode k = ev.key.key;
@@ -1135,6 +1306,16 @@ void controls_event(const void* e) {
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN: use_device(GAMEPAD); return;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: if (ev.gaxis.value > 16000 || ev.gaxis.value < -16000) use_device(GAMEPAD); return;
     default: return;
+    }
+}
+void controls_text(uint32_t text) {
+    if (!prompt_ram(text, 40)) return;
+    const char* r = (const char*)memory_get_ram_ptr() + (text & 0x1FFFFF);
+    if (!std::strncmp(r, "PAUSE MENU", 11)) { pause_text_at = SDL_GetTicks(); return; }
+    for (int i = 0; i < 32 && r[i]; i++) if (r[i] == 'C' && !std::strncmp(r + i, "Continue", 8)) {
+        continue_text_at = SDL_GetTicks();
+        if (std::getenv("RR_PROMPT_TRACE")) std::fprintf(stderr, "rr prompts: \"%.39s\" race state %d\n", r, byte(word(0x8005B2F8)));
+        return;
     }
 }
 void controls_prompt_text(uint32_t text) {

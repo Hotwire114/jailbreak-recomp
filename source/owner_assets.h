@@ -17,7 +17,9 @@ enum {RR_ART_BACKGROUND,RR_ART_CONTROLLER,RR_ART_RIDERS,RR_ART_TROPHY,RR_ART_CHO
          gang, the cops and cells of the busted screens, Spaz's story, a mugshot. */
       RR_ART_SWITCH,RR_ART_STACKS,RR_ART_BRICK,RR_ART_CHOPS,RR_ART_KAT,RR_ART_DRU,RR_ART_GANG,
       RR_ART_COP,RR_ART_DONUT_COP,RR_ART_LADY_COP,RR_ART_HELMET_COP,RR_ART_CAGED,RR_ART_GRABBED,
-      RR_ART_FREE_SPAZ,RR_ART_SPAZ_CALL,RR_ART_SPAZ_ESCORT,RR_ART_SPAZ_BAR,RR_ART_MUGSHOT,RR_ART_COUNT};
+      RR_ART_FREE_SPAZ,RR_ART_SPAZ_CALL,RR_ART_SPAZ_ESCORT,RR_ART_SPAZ_BAR,RR_ART_MUGSHOT,
+      /* FEMISC.PSH: the weapons in the game's order (0-8) and the glow behind a super weapon, 46x32, 0xAARRGGBB. */
+      RR_ART_WEAPON,RR_ART_WEAPON_LAST=RR_ART_WEAPON+8,RR_ART_HALO,RR_ART_COUNT};
 /* Validates the supported executable before decoding any artwork. */
 int rr_art_open(const wchar_t *disc);
 /* Also read the rider and bike models (rr_look_preview3d) at the next rr_art_open. */
@@ -103,6 +105,8 @@ int rr_colour_custom(int value);
  * owner's disc like Spaz's; 0 when unavailable. */
 #define RR_BUILTIN_SLOT 200
 int rr_builtin_colours(const wchar_t *disc,const uint16_t **pal);
+/* Jail Break's six characters in their own rider colours (128): 0 Switch, 1 Stacks, 2 Brick, 3 Chops, 4 Kat, 5 Dru. */
+int rr_alias_colours(const wchar_t *disc,int who,const uint16_t **pal);
 /* Road Rash 3D gang riders (outfit set RR_RR3D_SET; rr3d_riders.h): read and
  * converted from the player's own Road Rash 3D (USA) disc (launcher.ini
  * [rr3d] disc), never shipped. The outfits are listed only while that disc is

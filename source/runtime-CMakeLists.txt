@@ -55,6 +55,8 @@ endforeach()
 list(FILTER _sources EXCLUDE REGEX "[/\\]duckstation_texture_pack[.]cpp$")
 list(FILTER _sources EXCLUDE REGEX "[/\\]pgxp[.]cpp$")
 list(FILTER _sources EXCLUDE REGEX "[/\\]gte[.]cpp$")
+list(FILTER _sources EXCLUDE REGEX "[/\\](mod_runtime|iso_reader)[.]cpp$")
+list(FILTER _sources EXCLUDE REGEX "[/\\](host_sampler|freeze_heartbeat)[.]c$")
 list(FILTER _sources EXCLUDE REGEX "[/\\]debug_server[.]c$")
 # OpenBIOS_dispatch.c: exact filter in front of the BIOS-table search (bios_dispatch_fast.py).
 list(FILTER _sources EXCLUDE REGEX "[/\\]OpenBIOS_dispatch[.]c$")
@@ -97,6 +99,12 @@ rr_recipe(cdrom_fast.py cdrom.c cdrom_fast.c)
 # recomp_audio_drc.h (included by main.cpp only): up to 2% music stretch when the buffer runs low (audio_drc.py).
 rr_recipe(audio_drc.py recomp_audio_drc.h recomp_audio_drc.h)
 rr_recipe(render_fast.py render_thread.c render_fast.c)
+# Counters found by address, and the disc read ahead while it streams (host_fast.py).
+rr_recipe(host_fast.py mod_runtime.cpp mod_runtime_fast.cpp)
+rr_recipe(host_fast.py iso_reader.cpp iso_reader_fast.cpp)
+# The developer sampler that paused the game thread every millisecond, off; the freeze watcher's file once a second.
+rr_recipe(host_fast.py host_sampler.c host_sampler_off.c)
+rr_recipe(host_fast.py freeze_heartbeat.c freeze_watch.c)
 # Trampoline: skip BIOS-table searches that must miss (bios_dispatch_fast.py, PROGRESS-0.15-lowend.md).
 rr_recipe(bios_dispatch_fast.py ../../generated/OpenBIOS_dispatch.c OpenBIOS_dispatch_fast.c)
 # OpenGL ES 3.0 renderer for Android (gles_port.py, PROGRESS-android.md): rewrites the two
@@ -156,11 +164,11 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/dir
   "${RR_PRIVATE_ROOT}/stage2/guard/dirty_ram_interp_guarded.c" "${CMAKE_CURRENT_BINARY_DIR}/dirty_ram_interp_direct.c"
   COMMAND_ERROR_IS_FATAL ANY)
 target_sources(rr-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dirty_ram_interp_direct.c"
- native_guard.c native_kernel.c rider_enhancements.cpp rider_menu.cpp pc_services.cpp discord_presence.cpp custom_music.cpp native_ui.cpp taunt_voices.cpp mod_assets.cpp quick_resume.cpp menu_titles.cpp controls_screen.cpp netplay_session.cpp game_editor.cpp hud_editor.cpp gameplay_editor.cpp demo_courses.cpp jailbreak_you.cpp showroom.cpp stall_hunter.cpp solo_modes.cpp route_test.cpp mouse_menus.cpp online_screen.cpp owner_assets.c
+ native_guard.c native_kernel.c rider_enhancements.cpp rider_menu.cpp pc_services.cpp recomp_launcher.cpp discord_presence.cpp custom_music.cpp native_ui.cpp hdr_output.cpp taunt_voices.cpp mod_assets.cpp quick_resume.cpp menu_titles.cpp controls_screen.cpp netplay_session.cpp game_editor.cpp hud_editor.cpp gameplay_editor.cpp demo_courses.cpp jailbreak_you.cpp showroom.cpp stall_hunter.cpp solo_modes.cpp thrash_field.cpp route_test.cpp mouse_menus.cpp online_screen.cpp owner_assets.c
  "${RR_PRIVATE_ROOT}/stage2/kernel-native/rr_kernel_code_bios.c"
  "${RR_PRIVATE_ROOT}/stage2/kernel-native/rr_kernel_code_redirect.c"
  "${RR_PRIVATE_ROOT}/stage2/kernel-native/rr_kernel_code_sdk.c")
-target_include_directories(rr-game PRIVATE "${PSXRECOMP_ROOT}/runtime/src" "${RR_PRIVATE_ROOT}/stage2/kernel-native")
+target_include_directories(rr-game PRIVATE "${PSXRECOMP_ROOT}/runtime/src" "${RR_PRIVATE_ROOT}/stage2/kernel-native" "${CMAKE_CURRENT_SOURCE_DIR}")
 # Linux: <windows.h> and friends are linux-compat/ (the few Windows calls the PC code uses, on
 # POSIX); the Windows build never sees that folder.
 if(NOT WIN32)
@@ -316,15 +324,15 @@ endif()
 # Windows: GDI (launcher-shared text drawing), BCrypt (SHA-256), AlphaBlend. Linux: shm_open
 # (librt on older glibc) and threads.
 if(WIN32)
-target_link_options(rr-game PRIVATE "-Wl,--wrap=func_8002CDC8" "-Wl,--wrap=func_8002D718" "-Wl,--wrap=func_8002CA5C" "-Wl,--wrap=func_8001447C" "-Wl,--wrap=func_8003C590" "-Wl,--wrap=psx_mod_write_word" "-Wl,--wrap=psx_mod_write_half" "-Wl,--wrap=psx_mod_write_byte" "-Wl,--wrap=func_800144B8" "-Wl,--wrap=psx_ram_apply_size_request" "-Wl,--wrap=debug_server_cyc_observe"
+target_link_options(rr-game PRIVATE "-Wl,--wrap=func_8002CDC8" "-Wl,--wrap=func_8002D718" "-Wl,--wrap=func_8002CA5C" "-Wl,--wrap=func_8001447C" "-Wl,--wrap=func_8003C590" "-Wl,--wrap=psx_mod_write_word" "-Wl,--wrap=psx_mod_write_half" "-Wl,--wrap=psx_mod_write_byte" "-Wl,--wrap=func_800144B8" "-Wl,--wrap=func_800138E8" "-Wl,--wrap=psx_ram_apply_size_request" "-Wl,--wrap=debug_server_cyc_observe"
  "-Wl,--wrap=SDL_GL_SwapWindow" "-Wl,--wrap=gpu_vblank_tick" "-Wl,--wrap=spu_write"
  "-Wl,--wrap=SDL_CreateWindow" "-lgdi32" "-lbcrypt" "-lmsimg32"
- "-Wl,--wrap=SDL_PollEvent" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=gl_renderer_init_context")
+ "-Wl,--wrap=SDL_PollEvent" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=psx_keybinds_pad_word" "-Wl,--wrap=gl_renderer_init_context")
 else()
-target_link_options(rr-game PRIVATE "-Wl,--wrap=func_8002CDC8" "-Wl,--wrap=func_8002D718" "-Wl,--wrap=func_8002CA5C" "-Wl,--wrap=func_8001447C" "-Wl,--wrap=func_8003C590" "-Wl,--wrap=psx_mod_write_word" "-Wl,--wrap=psx_mod_write_half" "-Wl,--wrap=psx_mod_write_byte" "-Wl,--wrap=func_800144B8" "-Wl,--wrap=psx_ram_apply_size_request" "-Wl,--wrap=debug_server_cyc_observe"
+target_link_options(rr-game PRIVATE "-Wl,--wrap=func_8002CDC8" "-Wl,--wrap=func_8002D718" "-Wl,--wrap=func_8002CA5C" "-Wl,--wrap=func_8001447C" "-Wl,--wrap=func_8003C590" "-Wl,--wrap=psx_mod_write_word" "-Wl,--wrap=psx_mod_write_half" "-Wl,--wrap=psx_mod_write_byte" "-Wl,--wrap=func_800144B8" "-Wl,--wrap=func_800138E8" "-Wl,--wrap=psx_ram_apply_size_request" "-Wl,--wrap=debug_server_cyc_observe"
  "-Wl,--wrap=SDL_GL_SwapWindow" "-Wl,--wrap=gpu_vblank_tick" "-Wl,--wrap=spu_write"
  "-Wl,--wrap=SDL_CreateWindow"
- "-Wl,--wrap=SDL_PollEvent" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=gl_renderer_init_context")
+ "-Wl,--wrap=SDL_PollEvent" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=psx_keybinds_pad_word" "-Wl,--wrap=gl_renderer_init_context")
 if(NOT ANDROID)   # bionic: pthread and rt are part of libc
   target_link_libraries(rr-game PRIVATE pthread rt)
 endif()

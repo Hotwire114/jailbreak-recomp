@@ -20,6 +20,7 @@
  * Player lines are followed from the voice allocation (0x8001F174 entry,
  * 0x8001F2D4 return) to the SPU KEYON, where the clip heard is identified.
  * No original code or audio is embedded. LGPL-2.1-or-later. */
+#include "ram_range.h"
 #include "taunt_voices.h"
 #include "mod_assets.h"
 #include "rider_enhancements.h"
@@ -48,8 +49,8 @@ constexpr unsigned DATA=0x60,BLOCK=0x4000;
 // Catalogue blocks by set (1..27) and kind.
 std::array<std::array<const unsigned char*,256>,28>blocks{};const unsigned char*catalogue;unsigned catalogue_size;bool initialized;
 std::unordered_map<uint32_t,uint32_t>clip_of;   // ADPCM FNV-1a -> set<<16|kind<<8|variant
-bool valid(uint32_t p,unsigned n){return p>=0x80010000&&p<0x80200000&&n<=0x80200000-p;}
-uint32_t word(uint32_t p){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&0x1fffff),4);return v;}
+bool valid(uint32_t p,unsigned n){return p>=0x80010000&&p<RR_RAM_TOP&&n<=RR_RAM_TOP-p;}
+uint32_t word(uint32_t p){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&RR_RAM_MASK),4);return v;}
 uint32_t read32(const unsigned char*p){return p[0]|p[1]<<8|p[2]<<16|uint32_t(p[3])<<24;}
 void put32(unsigned char*p,uint32_t v){p[0]=v;p[1]=v>>8;p[2]=v>>16;p[3]=v>>24;}
 // Blocks rebuilt this race (a run can carry two blocks of one kind; the game
@@ -114,11 +115,11 @@ void rebuild(unsigned char*dst,const Clip&a,const Clip&b){unsigned n=entries(dst
  std::memset(dst+DATA,0,BLOCK-DATA);std::memcpy(dst+DATA,a.data,a.bytes);if(n>1&&second)std::memcpy(dst+DATA+second,b.data,b.bytes);}
 // Identify the ADPCM a voice starts on (SPU byte address) against the catalogue.
 uint32_t identify(uint32_t addr){unsigned char buf[BLOCK];uint32_t n=spu_ram_peek(addr,buf,sizeof buf),end=0;while(end+16<=n&&!(buf[end+1]&1))end+=16;if(end+16>n)return 0;auto it=clip_of.find(fnv(buf,end+16));return it==clip_of.end()?0:it->second;}
-uint32_t half(uint32_t p){uint16_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&0x1fffff),2);return v;}
+uint32_t half(uint32_t p){uint16_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&RR_RAM_MASK),2);return v;}
 // Five-O (race mode byte *(0x8005B2F8)+4 == 1): the player is a cop and keeps
 // the game's own cop voice and lines (owner's choice); only the name changes.
-bool five_o(){uint32_t cfg=word(0x8005b2f8);return valid(cfg,8)&&memory_get_ram_ptr()[(cfg+4)&0x1fffff]==1;}
-bool jail_mode(){uint32_t cfg=word(0x8005b2f8);return valid(cfg,8)&&(memory_get_ram_ptr()[(cfg+4)&0x1fffff]&0x20);}   // Jail Break: only the YOU rider speaks with the chosen voice (jailbreak_you.cpp)
+bool five_o(){uint32_t cfg=word(0x8005b2f8);return valid(cfg,8)&&memory_get_ram_ptr()[(cfg+4)&RR_RAM_MASK]==1;}
+bool jail_mode(){uint32_t cfg=word(0x8005b2f8);return valid(cfg,8)&&(memory_get_ram_ptr()[(cfg+4)&RR_RAM_MASK]&0x20);}   // Jail Break: only the YOU rider speaks with the chosen voice (jailbreak_you.cpp)
 // The resident slot (of nine, 32 bytes: bank, id, state, kind per variant,
 // sample per variant) holding this seat's block rebuilt with its voice, or -1.
 int own_slot(unsigned seat){
@@ -212,7 +213,7 @@ void voice_observe(uint32_t pc){
   if(FILE*f=vtrace()){std::fprintf(f,"t=%llu stream id=%04x kind=%02x set=%u header=%08x\n",(unsigned long long)SDL_GetTicks(),id,kind,set,valid(at,4)?word(at):0);std::fflush(f);}
   if(kind!=6&&kind!=0x16&&(!test_kind()||kind!=test_kind()))return;unsigned seat=kind==0x16;
   unsigned voice=five_o()||(jail_mode()&&rrpc::jail_stock_seat(seat))?0:rider_options().voice[seat];if(!voice||set<1||set>27)return;init();
-  if(!valid(at,BLOCK)||(word(at)&~0x8000u)!=(0xa0000000u|(id&0x7fff)))return;unsigned char*dst=memory_get_ram_ptr()+(at&0x1fffff);if(!entries(dst))return;
+  if(!valid(at,BLOCK)||(word(at)&~0x8000u)!=(0xa0000000u|(id&0x7fff)))return;unsigned char*dst=memory_get_ram_ptr()+(at&RR_RAM_MASK);if(!entries(dst))return;
   Clip a,b;if(!pick(voice,seat,set,a,b))return;rebuild(dst,a,b);
   Swap*w=nullptr;for(auto&s:swapped)if(s.active&&s.id==id)w=&s;if(!w)w=&swapped[swaps++%8];
   *w={true,id,voice,seat};psx_mod_counter_add(seat?"rr.voice.p2_block_swaps":"rr.voice.p1_block_swaps",1);

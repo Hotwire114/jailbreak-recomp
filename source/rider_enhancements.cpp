@@ -3,6 +3,8 @@
  * game. This source contains addresses/interfaces, not game instructions.
  * Options are read beside the local executable. Original has no options file.
  */
+#include "ram_range.h"
+#include "thrash_field.h"
 #include "cpu_state.h"
 #include <algorithm>
 #include <utility>
@@ -115,13 +117,13 @@ bool save_rider_options(const RiderOptions&next){
 }
 }
 static bool range(uint32_t p,uint32_t n){uint32_t o=p&0x1fffffff;
-    return (p<0x200000u||(p>=0x80000000u&&p<0x80200000u)||(p>=0xA0000000u&&p<0xA0200000u))&&n<=0x200000u-o;
+    return (p<RR_RAM_SIZE||(p>=0x80000000u&&p<RR_RAM_TOP)||(p>=0xA0000000u&&p<0xA0000000u+RR_RAM_SIZE))&&n<=RR_RAM_SIZE-o;
 }
-static uint32_t word(uint32_t p){p&=0x1fffff;auto*r=memory_get_ram_ptr();return r[p]|(uint32_t)r[p+1]<<8|(uint32_t)r[p+2]<<16|(uint32_t)r[p+3]<<24;}
-static int16_t half(uint32_t p){p&=0x1fffff;auto*r=memory_get_ram_ptr();return (int16_t)(r[p]|(uint16_t)r[p+1]<<8);}
-static void put_half(uint32_t p,int v){p&=0x1fffff;auto*r=memory_get_ram_ptr();r[p]=(uint8_t)v;r[p+1]=(uint8_t)(v>>8);}
-static bool race(){uint32_t c=word(0x8005B2F8);return c>=0x80010000u&&range(c,0x40)&&memory_get_ram_ptr()[c&0x1fffff]==1;}
-static uint8_t byte_at(uint32_t p){return memory_get_ram_ptr()[p&0x1fffff];}
+static uint32_t word(uint32_t p){p&=RR_RAM_MASK;auto*r=memory_get_ram_ptr();return r[p]|(uint32_t)r[p+1]<<8|(uint32_t)r[p+2]<<16|(uint32_t)r[p+3]<<24;}
+static int16_t half(uint32_t p){p&=RR_RAM_MASK;auto*r=memory_get_ram_ptr();return (int16_t)(r[p]|(uint16_t)r[p+1]<<8);}
+static void put_half(uint32_t p,int v){p&=RR_RAM_MASK;auto*r=memory_get_ram_ptr();r[p]=(uint8_t)v;r[p+1]=(uint8_t)(v>>8);}
+static bool race(){uint32_t c=word(0x8005B2F8);return c>=0x80010000u&&range(c,0x40)&&memory_get_ram_ptr()[c&RR_RAM_MASK]==1;}
+static uint8_t byte_at(uint32_t p){return memory_get_ram_ptr()[p&RR_RAM_MASK];}
 // Custom names wherever a player is named (Custom names on). All text goes
 // through 0x8002CDC8 (string pointer in a1); the string-id wrappers 0x8002CD78
 // and 0x8002CB08 keep their caller at sp+0x18 / sp+0x2C.
@@ -182,24 +184,24 @@ static int named_seat_any(CPUState*c,uint32_t origin,uint32_t table){
 static uint32_t written_at[2];static char written[2][9];
 static uint32_t race_name(uint32_t table,int seat){
     uint32_t text=word(table+(30+seat)*4);if(!range(text,9))return 0;
-    auto*r=memory_get_ram_ptr()+(text&0x1fffff);size_t len=std::strlen(options.name[seat]);
+    auto*r=memory_get_ram_ptr()+(text&RR_RAM_MASK);size_t len=std::strlen(options.name[seat]);
     if(std::memcmp(r,options.name[seat],len+1)){std::memset(r,0,9);std::memcpy(r,options.name[seat],len);}
     written_at[seat]=text;std::memcpy(written[seat],r,9);return text;
 }
 static void stock_names(uint32_t table){
     for(int seat=0;seat<2;seat++){uint32_t text=written_at[seat];
         if(!text||!range(table,32*4)||word(table+(30+seat)*4)!=text||!range(text,9))continue;
-        auto*r=memory_get_ram_ptr()+(text&0x1fffff);
+        auto*r=memory_get_ram_ptr()+(text&RR_RAM_MASK);
         if(!std::memcmp(r,written[seat],9)){char stock[9]="Player 1";stock[7]=(char)('1'+seat);std::memcpy(r,stock,9);}
         written_at[seat]=0;}
 }
 // Frontend: the name over the drawn string, the original bytes back once the
 // call has returned (after the HD-font pass has read the text).
 struct Loan{uint32_t at=0,sp=0;unsigned n=0;uint8_t saved[16];};static Loan loan;
-static void give_back(){if(loan.at){std::memcpy(memory_get_ram_ptr()+(loan.at&0x1fffff),loan.saved,loan.n);loan={};}}
+static void give_back(){if(loan.at){std::memcpy(memory_get_ram_ptr()+(loan.at&RR_RAM_MASK),loan.saved,loan.n);loan={};}}
 static bool lend_name(CPUState*c,int seat){
     uint32_t at=c->gpr[5];size_t len=std::strlen(options.name[seat]);if(!range(at,16))return false;
-    give_back();auto*r=memory_get_ram_ptr()+(at&0x1fffff);size_t old=0;while(old<15&&r[old])old++;
+    give_back();auto*r=memory_get_ram_ptr()+(at&RR_RAM_MASK);size_t old=0;while(old<15&&r[old])old++;
     loan.at=at;loan.sp=c->gpr[29];loan.n=(unsigned)(old>len?old:len)+1;std::memcpy(loan.saved,r,loan.n);
     std::memset(r,0,loan.n);std::memcpy(r,options.name[seat],len);return true;
 }
@@ -214,7 +216,7 @@ static bool lend_name(CPUState*c,int seat){
 static void record_name_entry(uint32_t origin){
     static uint64_t last,filled_at;static char filled[8];static uint32_t filled_len;
     if(origin!=0x800757C8||word(0x800757C0)!=0x0C00B2C2u||!frontend_overlay())return;   // the keyboard's SPC label
-    auto*buffer=memory_get_ram_ptr()+(0x80088C84&0x1fffff);
+    auto*buffer=memory_get_ram_ptr()+(0x80088C84&RR_RAM_MASK);
     uint64_t now=rrpc::pc_ms();bool fresh=now-last>400;last=now;   // guest clock online
     if(!fresh){
         // The page resets its cursor when it starts; keep it after the name.
@@ -580,7 +582,7 @@ static void look_apply();
 // AI riders never get it. Cleared every VBlank (native_ui.cpp
 // __wrap_gpu_vblank_tick: a guest-defined point, so online PCs do the same).
 void rrpc::unblink_players(){
-    const uint32_t cfg=word(0x8005B2F8);if(!range(cfg,0x40)||memory_get_ram_ptr()[cfg&0x1fffff]!=1)return;   // racing
+    const uint32_t cfg=word(0x8005B2F8);if(!range(cfg,0x40)||memory_get_ram_ptr()[cfg&RR_RAM_MASK]!=1)return;   // racing
     if(memory_get_ram_ptr()[0x0D5D68]<2)return;   // human players (as pc_services.cpp race_results)
     for(unsigned seat=0;seat<2;seat++){const uint32_t rec=seat_record(seat);if(!rec)continue;
         const uint32_t obj=word(rec+0x38),b=word(rec+0x24);if(b&0x800)psx_mod_write_word(rec+0x24,b&~0x800u);
@@ -607,7 +609,11 @@ void rrpc::look_tick(){
     look_apply();
 }
 void rrpc::look_guest_tick(){load_options();look_apply();}
-static void random_riders_apply(unsigned players);
+// Rider colours of our own: the renderer's bank (tools/gpu_presentation.py own_colours), reached as the slots past the game's 48
+// (tools/wide_riders.py). 0-5 Jail Break's six characters, 6 Spaz. The game's own slots are shared with traffic and people.
+extern "C" void rr_own_colours(int,const uint16_t*);extern "C" int rr_own_colours_ready(void);
+constexpr int kOwnColours=48,kOwnSpaz=6;
+static void random_riders_apply(unsigned players);static void field_dress(unsigned players);
 static void parts_apply(uint32_t rec,unsigned players,unsigned seat,unsigned o);   // part colours (end of file)
 // Riders and bikes sorted by true depth (gpu_geometry.py RIDER_DEPTH, pc_services.cpp far_observe).
 // RR_RIDER_DEPTH=0: the PS1's own order.
@@ -617,7 +623,8 @@ static void look_apply(){
     rider_depth_tick();
     if(!race())return;uint32_t cfg=word(0x8005B2F8);unsigned players=word(cfg+0x30),mode=race_mode();
     if(players<1||players>2||cop_race(mode))return;
-    if(mode==4&&(options.random_riders||series_seed)&&!rrpc::wanted_police()&&!rrpc::netplay()&&rrpc::showroom_seat()<0)random_riders_apply(players);   // never in Wanted (owner, 24 Nov)
+    if((mode==4||(mode==2&&rrpc::thrash_race()))&&(options.random_riders||series_seed)&&!rrpc::wanted_police()&&!rrpc::netplay()&&rrpc::showroom_seat()<0)random_riders_apply(players);   // never in Wanted (owner, 24 Nov)
+    else if(mode==2&&rrpc::field_riders()&&!rrpc::netplay()&&rrpc::showroom_seat()<0)field_dress(players);   // Thrash's big races: the added riders' ranks
     if(rrpc::showroom_seat()<0)captains_apply(players);   // Everyone's a captain (cheat): after the random field's dressing
     if(mode==4&&rrpc::wanted_police())police_apply(players);   // Wanted (solo_modes.cpp): every AI rider is police
     // The showroom (showroom.cpp) is a one-player race: its rider wears the look
@@ -635,7 +642,7 @@ static void look_apply(){
 // default). On, every AI rider of a Time Trial gets a random name (the game's own
 // rider names, string ids 34-65, none twice), a random outfit (a Rider look
 // outfit) in random colours (the Rider look's Colours choices, or the outfit's
-// own; Spaz keeps his, in palette slot 28) and a random bike paint (the bike's own or one of the game's six
+// own; Spaz keeps his, kOwnSpaz) and a random bike paint (the bike's own or one of the game's six
 // bike palettes), new for each race. AI riders share palette slots, so they are
 // pointed at the game's palettes rather than given copies; the hue paints need a
 // palette of their own and stay the player's. Not in the showroom, not online.
@@ -650,14 +657,15 @@ static void look_apply(){
 namespace {
 constexpr uint32_t RO_PAGE=0x8009912C,RO_STOCK=0x8008D034,RO_TABLE=0x801FA000,RO_REC=120,RO_TEXT=RO_TABLE+10*RO_REC,RO_END=RO_TEXT+24;
 constexpr unsigned RO_STOCK_RECS=8,RO_RECS=10,RO_ROW=8;
+unsigned ro_less=0;   // 2 in Thrash: no Opponents row and value (its page has Riders), the others two records earlier and 10 higher
 bool ro_ours;uint8_t ro_written[RO_END-RO_TABLE];
-bool ro_on_page(){return word(0x8009C5C8)==RO_PAGE&&word(RO_PAGE+0x10)==RO_TABLE&&(uint16_t)half(RO_PAGE+8)==RO_RECS;}
+bool ro_on_page(){return word(0x8009C5C8)==RO_PAGE&&word(RO_PAGE+0x10)==RO_TABLE&&(uint16_t)half(RO_PAGE+8)==RO_RECS-ro_less;}
 bool ro_stock_ok(){return word(RO_PAGE+0x10)==RO_STOCK&&(uint16_t)half(RO_PAGE+8)==RO_STOCK_RECS&&(uint16_t)half(RO_STOCK+2*RO_REC+20)==68&&(uint16_t)half(RO_STOCK+6*RO_REC+20)==70&&
     (uint16_t)half(RO_STOCK+6*RO_REC+8)==0x0D&&(uint16_t)half(RO_STOCK+7*RO_REC+8)==0x10&&(uint16_t)half(RO_STOCK+7*RO_REC+18)==70;}
 }
 static void random_page(){
     if(rrpc::netplay())return;
-    auto*ram=memory_get_ram_ptr();uint8_t*block=ram+(RO_TABLE&0x1fffff);
+    auto*ram=memory_get_ram_ptr();uint8_t*block=ram+(RO_TABLE&RR_RAM_MASK);
     // The block is the top of the race heap (ends near 0x801FA000, PROGRESS-0.15-
     // game-text-editor.md): after a race it holds that race's leftovers, which
     // the frontend never uses (zero in the menus until a race has run). Owner,
@@ -669,8 +677,8 @@ static void random_page(){
         // The page still on our table with our row in it while this side has let go of it (owner,
         // 22 Nov: after a race the row "still appears but now you can't switch it on"): taken
         // back as it is, so Left / Right switch it again.
-        if(!ro_ours&&word(RO_PAGE+0x10)==RO_TABLE&&(uint16_t)half(RO_PAGE+8)==RO_RECS&&!std::memcmp(block+10*RO_REC,"Random riders",14)){
-            std::memcpy(ro_written,block,sizeof ro_written);ro_ours=true;psx_mod_counter_add("rr.random.taken_back",1);return;}
+        if(!ro_ours&&word(RO_PAGE+0x10)==RO_TABLE&&((uint16_t)half(RO_PAGE+8)|2u)==RO_RECS&&!std::memcmp(block+10*RO_REC,"Random riders",14)){
+            ro_less=RO_RECS-(uint16_t)half(RO_PAGE+8);std::memcpy(ro_written,block,sizeof ro_written);ro_ours=true;psx_mod_counter_add("rr.random.taken_back",1);return;}
         if(ro_ours||!ro_stock_ok())return;
         // Our own last copy still in the block (its text tail): free to take again.
         const bool mine=ro_written[10*RO_REC]&&!std::memcmp(block+10*RO_REC,ro_written+10*RO_REC,sizeof ro_written-10*RO_REC);
@@ -678,21 +686,28 @@ static void random_page(){
         if(!empty&&!raced){psx_mod_counter_add("rr.random.no_room",1);return;}   // never over anything else
         if(!empty)psx_mod_counter_add("rr.random.race_leftovers",1);
         raced=false;
-        uint8_t*t=ro_written;const uint8_t*s=ram+(RO_STOCK&0x1fffff);std::memset(t,0,sizeof ro_written);std::memcpy(t,s,RO_STOCK_RECS*RO_REC);
+        uint8_t*t=ro_written;const uint8_t*s=ram+(RO_STOCK&RR_RAM_MASK);std::memset(t,0,sizeof ro_written);std::memcpy(t,s,RO_STOCK_RECS*RO_REC);
         uint8_t*bar=t+8*RO_REC,*val=t+9*RO_REC;std::memcpy(bar,s+6*RO_REC,RO_REC);std::memcpy(val,s+7*RO_REC,RO_REC);
         auto add=[](uint8_t*r,unsigned off,int d){int16_t v;std::memcpy(&v,r+off,2);v=(int16_t)(v+d);std::memcpy(r+off,&v,2);};
         for(unsigned off:{38u,50u,62u,86u})add(bar,off,20);   // label, bar, both arrows
         std::memcpy(bar+40,"BTNN",4);add(val,18,20);
         std::memcpy(t+10*RO_REC,"Random riders\0On\0Off",21);
+        ro_less=rrpc::thrash_race()?2:0;
+        if(ro_less){std::memmove(t+2*RO_REC,t+4*RO_REC,6*RO_REC);std::memset(t+8*RO_REC,0,2*RO_REC);
+            for(unsigned rec=2;rec<8;rec++)for(unsigned off:{38u,50u,62u,86u}){if(rec&1){add(t+rec*RO_REC,18,-10);break;}add(t+rec*RO_REC,off,-10);}
+            const unsigned lit=(uint16_t)half(RO_PAGE+4),now=lit==6?4:2;for(unsigned rec=2;rec<8;rec+=2)std::memcpy(t+rec*RO_REC+40,rec==now?"BTNH":"BTNN",4);if(now!=lit)psx_mod_write_half(RO_PAGE+4,(uint16_t)now);}
         for(unsigned i=0;i<sizeof ro_written;i++)psx_mod_write_byte(RO_TABLE+i,t[i]);
-        psx_mod_write_word(RO_PAGE+0x10,RO_TABLE);psx_mod_write_half(RO_PAGE+8,RO_RECS);ro_ours=true;psx_mod_counter_add("rr.random.row_in",1);
+        psx_mod_write_word(RO_PAGE+0x10,RO_TABLE);psx_mod_write_half(RO_PAGE+8,(uint16_t)(RO_RECS-ro_less));ro_ours=true;psx_mod_counter_add("rr.random.row_in",1);
         return;
     }
     if(!ro_ours)return;ro_ours=false;
     // The page left (or another overlay loaded): the stock table back while the
     // page struct still holds ours, with the rows' lit state; then the block
     // cleared while it is still what was written (the stock records and text).
-    if(word(RO_PAGE+0x10)==RO_TABLE&&(uint16_t)half(RO_PAGE+8)==RO_RECS){
+    if(ro_less&&word(RO_PAGE+0x10)==RO_TABLE&&(uint16_t)half(RO_PAGE+8)==RO_RECS-ro_less){
+        const unsigned lit=(uint16_t)half(RO_PAGE+4),now=lit==2?4:6;for(unsigned rec=2;rec<8;rec+=2)for(unsigned i=0;i<4;i++)psx_mod_write_byte(RO_STOCK+rec*RO_REC+40+i,(uint8_t)(rec==now?"BTNH":"BTNN")[i]);
+        psx_mod_write_half(RO_PAGE+4,(uint16_t)now);psx_mod_write_word(RO_PAGE+0x10,RO_STOCK);psx_mod_write_half(RO_PAGE+8,RO_STOCK_RECS);
+    }else if(word(RO_PAGE+0x10)==RO_TABLE&&(uint16_t)half(RO_PAGE+8)==RO_RECS){
         for(unsigned rec=2;rec<8;rec+=2)for(unsigned i=0;i<4;i++)psx_mod_write_byte(RO_STOCK+rec*RO_REC+40+i,block[rec*RO_REC+40+i]);
         if((uint16_t)half(RO_PAGE+4)==RO_ROW)psx_mod_write_half(RO_PAGE+4,6);
         psx_mod_write_word(RO_PAGE+0x10,RO_STOCK);psx_mod_write_half(RO_PAGE+8,RO_STOCK_RECS);
@@ -704,27 +719,29 @@ void rrpc::random_text(CPUState*c){
     // The row's label (x 37) and value (x 202) at y 90 are the copied Cops row's
     // texts: "Cops" and its "On" / "Off". The page's other menu (Race, Rank,
     // Bike ...) also draws a row there, so the text itself is checked too.
-    const int x=(int16_t)c->gpr[6],y=(int16_t)c->gpr[7];if(y<84||y>100||!range(c->gpr[5],8))return;
-    const char*s=(const char*)memory_get_ram_ptr()+(c->gpr[5]&0x1fffff);
+    const int x=(int16_t)c->gpr[6],y=(int16_t)c->gpr[7]+(ro_less?10:0);
+    if(y<84||y>100||!range(c->gpr[5],8))return;
+    const char*s=(const char*)memory_get_ram_ptr()+(c->gpr[5]&RR_RAM_MASK);
     if(x<150&&!std::strcmp(s,"Cops"))c->gpr[5]=RO_TEXT;
     else if(x>=150&&(!std::strcmp(s,"On")||!std::strcmp(s,"Off")))c->gpr[5]=options.random_riders?RO_TEXT+14:RO_TEXT+17;
 }
 uint16_t rrpc::random_pad(uint16_t buttons){
     static uint16_t last=0xffff,mask=0;const uint16_t pressed=(uint16_t)(last&~buttons);last=buttons;
     constexpr uint16_t LEFT=1<<7,RIGHT=1<<5;
-    if(ro_ours&&ro_on_page()&&(uint16_t)half(RO_PAGE+4)==RO_ROW&&(pressed&(LEFT|RIGHT))){
+    if(ro_ours&&ro_on_page()&&(uint16_t)half(RO_PAGE+4)==RO_ROW-ro_less&&(pressed&(LEFT|RIGHT))){
         auto next=options;next.random_riders=!next.random_riders;if(rrpc::save_rider_options(next))options.random_riders=next.random_riders;
         mask|=(uint16_t)(pressed&(LEFT|RIGHT));psx_mod_counter_add("rr.random.switched",1);}
     mask&=(uint16_t)~buttons;   // held from the game until released
     return (uint16_t)(buttons|mask);
 }
 // The picks, new for each race (the race clock starts again from 0).
-struct RandomPick{uint8_t name,outfit;int8_t scheme,colour;};static RandomPick picks[16];
+struct RandomPick{uint8_t name,outfit;int8_t scheme,colour;};static RandomPick picks[128];
+static int field_or_16(){const int n=rrpc::field_riders();return n?n:16;}   // Thrash's big races (thrash_field.cpp)
 // Championship (solo_modes.cpp): one seed for the whole series, so every round has the same field.
 static void make_picks(uint64_t seed);static void random_dress(unsigned players,uint32_t base);
 void rrpc::random_series(uint64_t seed){series_seed=seed;if(seed)make_picks(seed);}
-int rrpc::random_seat_name(unsigned seat){return seat<16?picks[seat].name:0;}
-static bool random_active(){return (options.random_riders||series_seed)&&!rrpc::wanted_police()&&!rrpc::netplay()&&rrpc::showroom_seat()<0&&race_mode()==4;}
+int rrpc::random_seat_name(unsigned seat){return seat<128?picks[seat].name:0;}
+static bool random_active(){return (options.random_riders||series_seed)&&!rrpc::wanted_police()&&!rrpc::netplay()&&rrpc::showroom_seat()<0&&(race_mode()==4||(race_mode()==2&&rrpc::thrash_race()));}
 static void random_riders_apply(unsigned players){
     const uint32_t base=word(0x8005B3A0),cfg=word(0x8005B2F8);if(!range(base,16*0x448)||!range(cfg,0x40))return;
     static uint32_t last_clock=~0u;const uint32_t clock=word(cfg+0xC);
@@ -742,14 +759,15 @@ static void make_picks(uint64_t seed){
         // Spaz's colours in these races.
         int8_t colours[32];unsigned ncol=0;colours[ncol++]=-1;
         for(int v=1;v<rr_look_count(RR_LOOK_COLOUR)&&ncol<32;v++){const int s=rr_colour_slot(v);if(s>=0&&s<28)colours[ncol++]=(int8_t)s;}
-        for(unsigned i=0;i<16;i++){uint8_t o;do o=(uint8_t)(1+next()%(unsigned)(outfits-1));while(rr_rr3d_index(o)>=0||rr_costume_index(o)>=0);   // Road Rash 3D riders and costumes: the players' only (rr3d_race.h)
-            picks[i]={names[i],o,schemes[next()%7],colours[next()%ncol]};}
+        for(unsigned i=0;i<128;i++){uint8_t o;do o=(uint8_t)(1+next()%(unsigned)(outfits-1));while(rr_rr3d_index(o)>=0||rr_costume_index(o)>=0);   // Road Rash 3D riders and costumes: the players' only (rr3d_race.h)
+            picks[i]={names[i&31],o,schemes[next()%7],colours[next()%ncol]};}
+        uint8_t given[16];for(int i=0;i<16;i++)given[i]=picks[i].name;rrpc::field_names(given,16);   // the riders past them: none of these names again
     }
 }
 static void random_dress(unsigned players,uint32_t base){
     const unsigned char*spaz_tex=nullptr;const uint16_t*spaz_pal=nullptr;rr_spaz_look(disc_path(),&spaz_tex,&spaz_pal);
-    for(unsigned i=0;i<16;i++){
-        const uint32_t rec=base+i*0x448;const unsigned seat=(uint16_t)half(rec+0xAC);if(seat<players||seat>=16)continue;
+    for(int i=0,n=field_or_16();i<n;i++){
+        const uint32_t rec=base+(uint32_t)i*0x448;const int seat=rrpc::field_ai(i,players);if(seat<0)continue;
         const RandomPick&p=picks[seat];
         // Bike: one of the game's bike palettes (the slot the bike draws through).
         const uint32_t b24=word(rec+0x24);
@@ -757,9 +775,7 @@ static void random_dress(unsigned players,uint32_t base){
         // Rider: the outfit's body and texture set, in the picked colours (Spaz: his own).
         const uint32_t rider=word(rec+0x38);if(!range(rider,0x64))continue;const uint32_t r24=word(rider+0x24);if(!(r24&0x400))continue;
         int model=0,set=0,slot=-1,profile=0;if(!rr_outfit_look(p.outfit,&model,&set,&slot,&profile)||set==RR_RR3D_SET||set==RR_COSTUME_SET)continue;
-        if(set==RR_SPAZ_SET){set=spaz_set();slot=28;if(set<0||!spaz_pal)continue;
-            int x,y;unsigned m;if(palette_xy(28,players,x,y,m)){bool same=true;for(unsigned k=0;k<m&&same;k++)same=gpu_vram_peek_cpu(x+(int)k,y)==spaz_pal[k];
-                if(!same&&upload_ok()){gpu_write_gp0(0xA0000000u);gpu_write_gp0((uint32_t)y<<16|(uint32_t)x);gpu_write_gp0(1u<<16|m);for(unsigned k=0;k<m;k+=2)gpu_write_gp0(spaz_pal[k]|(uint32_t)(k+1<m?spaz_pal[k+1]:0)<<16);}}}
+        if(set==RR_SPAZ_SET){set=spaz_set();slot=kOwnColours+kOwnSpaz;if(set<0||!spaz_pal)continue;rr_own_colours(kOwnSpaz,spaz_pal);if(!rr_own_colours_ready())continue;}
         else if(p.colour>=0)slot=p.colour;
         const uint32_t desc=0x800CE1B0u+16u*(unsigned)model;if(!range(desc,16)||(word(desc)&0xFFFF)!=(model==3?0x96u:0x9Fu))continue;
         bool changed=false;
@@ -767,6 +783,28 @@ static void random_dress(unsigned players,uint32_t base){
         if((uint16_t)half(rider+0x4A)!=(uint16_t)set){psx_mod_write_half(rider+0x4A,(uint16_t)set);changed=true;}
         if(slot>=0&&slot<64&&(r24>>12&63)!=(unsigned)slot){psx_mod_write_word(rider+0x24,(r24&~0x3F000u)|(uint32_t)slot<<12);changed=true;}
         if(changed)psx_mod_counter_add("rr.random.dressed",1);
+    }
+}
+// The riders Thrash adds to a race, with Random riders off (thrash_field.cpp field_look; owner, 28 Dec 2026): copies of the
+// first fifteen, dressed by rank as those are: a lieutenant's or a grunt's outfit in the gang's two sets of colours for it
+// (the disc's lead riders wear the first, the rest the second). Jail Break's own six wear their gang's Captain outfit in
+// their Jail Break colours (rr_alias_colours, from the player's disc), which the renderer holds itself (kOwnColours).
+static void field_dress(unsigned players){
+    static const uint8_t kOutfit[2][3]={{4,2,5},{3,1,6}},kColour[2][4]={{8,9,8,10},{4,5,4,6}};   // grunt, lieutenant, captain; look 1-4
+    const uint32_t base=word(0x8005B3A0);if(!range(base,16*0x448))return;
+    for(int k=0;k<6;k++){const uint16_t*pal=nullptr;if(rr_alias_colours(disc_path(),k,&pal))rr_own_colours(k,pal);}
+    const bool ready=rr_own_colours_ready()&&rr_alias_colours(disc_path(),0,nullptr);   // drawn with from the frame after
+    for(int i=0,n=rrpc::field_riders();i<n;i++){
+        const int look=rrpc::field_look(i);if(!look)continue;
+        const uint32_t rider=word(base+(uint32_t)i*0x448+0x38);if(!range(rider,0x64))continue;const uint32_t r24=word(rider+0x24);if(!(r24&0x400))continue;
+        const uint32_t desc=word(rider+0x60);const int gang=desc==0x800CE1B0u+16u*3?0:desc==0x800CE1B0u+16u*4?1:-1;if(gang<0)continue;
+        int model=0,set=0,slot=-1,profile=0;if(!rr_outfit_look(kOutfit[gang][look>4?2:(look-1)>>1],&model,&set,&slot,&profile))continue;
+        if(look<=4)slot=kColour[gang][look-1];
+        else if(ready)slot=kOwnColours+look-5;
+        bool changed=false;
+        if((uint16_t)half(rider+0x4A)!=(uint16_t)set){psx_mod_write_half(rider+0x4A,(uint16_t)set);changed=true;}
+        if((r24>>12&63)!=(unsigned)slot){psx_mod_write_word(rider+0x24,(r24&~0x3F000u)|(uint32_t)slot<<12);changed=true;}
+        if(changed)psx_mod_counter_add("rr.field.dressed",1);
     }
 }
 // Everyone's a captain (cheat, owner 22 Nov): every AI rider wears their gang's Captain texture
@@ -786,8 +824,8 @@ static void captains_apply(unsigned players){
         if(g>=0&&rr_outfit_look(v,&model,&set,&slot,&profile)){cap_set[g]=set;cap_model[g]=model;}}
     if(cap_set[0]<0||cap_set[1]<0)return;
     const uint32_t base=word(0x8005B3A0);if(!range(base,16*0x448))return;const int spaz=spaz_set();
-    for(unsigned i=0;i<16;i++){
-        const uint32_t rec=base+i*0x448;const unsigned seat=(uint16_t)half(rec+0xAC);if(seat<players||seat>=16)continue;
+    for(int i=0,n=field_or_16();i<n;i++){
+        const uint32_t rec=base+(uint32_t)i*0x448;const int seat=rrpc::field_ai(i,players);if(seat<0)continue;
         const uint32_t rider=word(rec+0x38);if(!range(rider,0x64))continue;if(!(word(rider+0x24)&0x400))continue;
         const uint32_t desc=word(rider+0x60);int model=-1;for(int m=0;m<8;m++)if(desc==0x800CE1B0u+16u*(unsigned)m)model=m;
         const int set=(uint16_t)half(rider+0x4A);if(model<0||set==spaz||set==14)continue;   // 14: the police set
@@ -838,7 +876,7 @@ static void police_bikes(uint32_t base,unsigned players){
         if((seat==16||seat==17)&&model_entry(word(a+0x60))&&(word(word(a+0x60))&0xFFFF)==0x76u)cop=a;}
     if(!cop)return;   // no game cop in this race: nothing to copy
     const uint32_t cdesc=word(cop+0x60);const uint16_t cset=(uint16_t)half(cop+0x4A);const uint32_t cslot=word(cop+0x24)&0x3F000u;
-    const unsigned clods=memory_get_ram_ptr()[(cdesc+4)&0x1fffff];
+    const unsigned clods=memory_get_ram_ptr()[(cdesc+4)&RR_RAM_MASK];
     uint32_t cparts=0;for(unsigned l=0;l<clods&&l<8;l++)cparts=std::max(cparts,lod_parts(cdesc,l));
     for(unsigned i=0;i<16;i++){
         const uint32_t a=base+i*0x448;const unsigned seat=(uint16_t)half(a+0xAC);if(seat<players||seat>=16)continue;
@@ -911,6 +949,7 @@ extern "C" void __wrap_func_8002CDC8(CPUState*c){
     // Menu/font arguments are valid only at the real function entry.
     if(c->pc&&c->pc!=0x8002CDC8){__real_func_8002CDC8(c);rrpc::native_ui_return(c);if(loan.at&&loan.sp==c->gpr[29])give_back();rrpc::game_text_return(c->gpr[29]);return;}
     load_options();
+    rrpc::controls_text(c->gpr[5]);   // the pause menu / "X : Continue" is up (controls_screen.cpp)
     // "Press START To Continue." etc. name the player's key / button (controls_screen.cpp).
     // Not online: the text is guest RAM and each PC has its own keys.
     if(!rrpc::netplay())rrpc::controls_prompt_text(c->gpr[5]);
@@ -1015,9 +1054,9 @@ static void wanted_grid(){
     if(changed)psx_mod_counter_add("rr.grid.wanted",changed);
 }
 void rrpc::grid_tick(){
-    const uint32_t cfg=word(0x8005B2F8);if(!range(cfg,0x40))return;const uint8_t state=memory_get_ram_ptr()[cfg&0x1fffff];
+    const uint32_t cfg=word(0x8005B2F8);if(!range(cfg,0x40))return;const uint8_t state=memory_get_ram_ptr()[cfg&RR_RAM_MASK];
     if(state!=3){grid_done=0;return;}             // not loading: the next load is a new race
-    if(!grid_done){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(0x8005B46C&0x1fffff),4);grid_done=v*2654435761u^0x9E3779B9u;if(!grid_done)grid_done=1;}   // this load's seed
+    if(!grid_done){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(0x8005B46C&RR_RAM_MASK),4);grid_done=v*2654435761u^0x9E3779B9u;if(!grid_done)grid_done=1;}   // this load's seed
     wanted_grid();
     fair_grid(grid_done);
 }
@@ -1064,10 +1103,10 @@ static void enlarge_race_text(uint32_t pc){
     if(end<start||end-start>40*64||(end-start)%40||!range(start,end-start))return;
     auto*r=memory_get_ram_ptr();bool fits=true;
     // A label that wrapped the primitive ring was written from its base (arena+0xF0).
-    auto glyphs=[&](uint32_t s,uint32_t n){if(!range(s,n))return false;for(uint32_t p=s;p<s+n;p+=40)if((r[(p+7)&0x1fffff]&0xfcu)!=0x2cu)return false;return true;};
-    if(end>start&&!glyphs(start,end-start)){uint32_t base=word(span.arena+0xF0)&0x1fffff,n=end-start;if(glyphs(base,n)){start=base;end=base+n;}}
+    auto glyphs=[&](uint32_t s,uint32_t n){if(!range(s,n))return false;for(uint32_t p=s;p<s+n;p+=40)if((r[(p+7)&RR_RAM_MASK]&0xfcu)!=0x2cu)return false;return true;};
+    if(end>start&&!glyphs(start,end-start)){uint32_t base=word(span.arena+0xF0)&RR_RAM_MASK,n=end-start;if(glyphs(base,n)){start=base;end=base+n;}}
     for(uint32_t p=start;p<end;p+=40){
-        if((r[(p+7)&0x1fffff]&0xfcu)!=0x2cu){fits=false;break;}
+        if((r[(p+7)&RR_RAM_MASK]&0xfcu)!=0x2cu){fits=false;break;}
         for(unsigned i=0;i<4;i++){int x=span.x+(half(p+8+i*8)-span.x)*5/4,y=span.y+(half(p+10+i*8)-span.y)*5/4;if(x<0||x>=384||y<0||y>=240)fits=false;}
     }
     // Keep an entire label at its original size if enlargement would clip.
@@ -1101,10 +1140,10 @@ static void tag_colour(uint32_t pc){
     uint32_t start=span.start,end=pc==0x8002D058?start+c->gpr[21]*40:word(span.arena+0x10c);
     if(end<start||end-start>40*64||(end-start)%40||!range(start,end-start))return;
     auto*r=memory_get_ram_ptr();
-    auto glyphs=[&](uint32_t s,uint32_t n){if(!range(s,n))return false;for(uint32_t p=s;p<s+n;p+=40)if((r[(p+7)&0x1fffff]&0xfcu)!=0x2cu)return false;return true;};
-    if(end>start&&!glyphs(start,end-start)){uint32_t base=word(span.arena+0xF0)&0x1fffff,n=end-start;if(!glyphs(base,n))return;start=base;end=base+n;}
+    auto glyphs=[&](uint32_t s,uint32_t n){if(!range(s,n))return false;for(uint32_t p=s;p<s+n;p+=40)if((r[(p+7)&RR_RAM_MASK]&0xfcu)!=0x2cu)return false;return true;};
+    if(end>start&&!glyphs(start,end-start)){uint32_t base=word(span.arena+0xF0)&RR_RAM_MASK,n=end-start;if(!glyphs(base,n))return;start=base;end=base+n;}
     if(span.show)rrpc::showroom_name_at(start,end);   // the showroom lets these letters through
-    if(span.rgb)for(uint32_t p=start;p<end;p+=40){uint8_t*q=r+((p+4)&0x1fffff);unsigned top=q[0]>q[1]?(q[0]>q[2]?q[0]:q[2]):(q[1]>q[2]?q[1]:q[2]);
+    if(span.rgb)for(uint32_t p=start;p<end;p+=40){uint8_t*q=r+((p+4)&RR_RAM_MASK);unsigned top=q[0]>q[1]?(q[0]>q[2]?q[0]:q[2]):(q[1]>q[2]?q[1]:q[2]);
         q[0]=(uint8_t)((span.rgb>>16&255)*top/255);q[1]=(uint8_t)((span.rgb>>8&255)*top/255);q[2]=(uint8_t)((span.rgb&255)*top/255);
         psx_mod_counter_add("rr.look.tag_glyphs",1);}
 }
@@ -1262,8 +1301,8 @@ static void parts_draw(uint32_t pc){
     using namespace parts;if((pc!=0x800C8B24u&&pc!=0x80048DB4u&&pc!=0x800C8CD4u)||!debug_cpu_ptr)return;
     if(pc==0x800C8CD4u){draw.start=0;return;}
     const uint32_t arena=word(0x8005B470);if(!range(arena,0x110))return;
-    if(pc==0x800C8B24u){draw.start=race()&&(seats[0].any||seats[1].any)?word(arena+0x10c)&0x1fffff:0;return;}
-    const uint32_t start=draw.start,end=word(arena+0x10c)&0x1fffff;draw.start=start?end:0;   // the next DrawOTag of the view goes on from here
+    if(pc==0x800C8B24u){draw.start=race()&&(seats[0].any||seats[1].any)?word(arena+0x10c)&RR_RAM_MASK:0;return;}
+    const uint32_t start=draw.start,end=word(arena+0x10c)&RR_RAM_MASK;draw.start=start?end:0;   // the next DrawOTag of the view goes on from here
     if(!start||!race()||cop_race(race_mode()))return;
     uint16_t cluts[2][RR_LOOK_PARTS]{},mine[2]{};int u0[2]{},v0[2]{};bool any=false,hair[2]{},spaz[2]{};int r3[2]{},vs[2]{1,1};   // vs: Spaz's sheet at half height
     for(int s=0;s<2;s++){const Seat&st=seats[s];if(!st.any||!range(st.rider,0x64)||(uint16_t)half(st.rider+0x4A)>=64)continue;
@@ -1276,8 +1315,8 @@ static void parts_draw(uint32_t pc){
     auto walk=[&](uint32_t a,uint32_t end){
         // Each packet: a tag (length in its top byte), then commands: the rider's are a
         // texture window (E2), the polygon, and one more setting.
-        while(a+4<=end&&a+4<=0x200000){
-            const unsigned len=r[a+3];if(!len||len>32||a+4+4*len>0x200000)break;
+        while(a+4<=end&&a+4<=RR_RAM_SIZE){
+            const unsigned len=r[a+3];if(!len||len>32||a+4+4*len>RR_RAM_SIZE)break;
             for(uint32_t w=a+4,stop=a+4+4*len;w+4<=stop;){
                 const unsigned code=r[w+3];
                 if(code>=0xE0||!code){w+=4;continue;}   // settings, no-ops
@@ -1298,6 +1337,6 @@ static void parts_draw(uint32_t pc){
         }
     };
     if(end>=start)walk(start,end);
-    else{const uint32_t top=rr_ring_top();walk(start,top?(top-1)&0x1fffff:0);walk(word(arena+0xF0)&0x1fffff,end);}   // the ring wrapped: to its top, then from its base
+    else{const uint32_t top=rr_ring_top();walk(start,top?(top-1)&RR_RAM_MASK:0);walk(word(arena+0xF0)&RR_RAM_MASK,end);}   // the ring wrapped: to its top, then from its base
     if(n)psx_mod_counter_add("rr.look.parts_polys",n);
 }

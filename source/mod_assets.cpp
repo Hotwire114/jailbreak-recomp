@@ -24,6 +24,7 @@
  * replacement key); every sample a voice plays as WAV to mods/sound-dump, at
  * the rate it first played, with index.csv (id, rate, loop, seconds, where).
  * No game code or data is embedded here. LGPL-2.1-or-later. */
+#include "ram_range.h"
 #include "mod_assets.h"
 #include "netplay_session.h"
 #include "mod_plugins.h"
@@ -50,8 +51,8 @@ std::wstring setting(const wchar_t*section,const wchar_t*key){wchar_t v[32768];G
 // A folder or file named relative to the runtime folder; empty stays empty.
 std::wstring place(const std::wstring&rel){if(rel.empty())return rel;wchar_t full[32768];std::wstring p=rel.size()>1&&rel[1]==L':'?rel:dir+rel;return GetFullPathNameW(p.c_str(),32768,full,nullptr)?full:p;}
 std::string utf8(const std::wstring&w){int n=WideCharToMultiByte(CP_UTF8,0,w.c_str(),-1,nullptr,0,nullptr,nullptr);std::string s(n>1?n-1:0,'\0');if(n>1)WideCharToMultiByte(CP_UTF8,0,w.c_str(),-1,s.data(),n,nullptr,nullptr);return s;}
-uint32_t word(uint32_t p){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&0x1fffff),4);return v;}
-bool five_o(){uint32_t c=word(0x8005b2f8);return c>=0x80010000u&&c<0x801ffff0u&&memory_get_ram_ptr()[(c+4)&0x1fffff]==1;}
+uint32_t word(uint32_t p){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&RR_RAM_MASK),4);return v;}
+bool five_o(){uint32_t c=word(0x8005b2f8);return c>=0x80010000u&&c<0x801ffff0u&&memory_get_ram_ptr()[(c+4)&RR_RAM_MASK]==1;}
 bool racing_now;
 
 // ---- Textures ---------------------------------------------------------------
@@ -183,8 +184,8 @@ struct Mesh{uint32_t nv=0;std::vector<uint32_t>faces;std::vector<uint8_t>verts;s
 std::unordered_map<uint32_t,Mesh>meshes;
 struct Resident{uint32_t sig[4]{};bool five=false,ours=false;uint32_t ours_hash=0,mesh=0;std::vector<uint8_t>verts;std::vector<std::vector<uint8_t>>lists;};
 std::unordered_map<uint32_t,Resident>resident;   // by DOD3 address
-bool valid(uint32_t p,uint32_t n){return p>=0x80010000u&&p<0x80200000u&&n<=0x80200000u-p;}
-uint8_t*at(uint32_t p){return memory_get_ram_ptr()+(p&0x1fffff);}
+bool valid(uint32_t p,uint32_t n){return p>=0x80010000u&&p<RR_RAM_TOP&&n<=RR_RAM_TOP-p;}
+uint8_t*at(uint32_t p){return memory_get_ram_ptr()+(p&RR_RAM_MASK);}
 uint32_t fnv(const uint8_t*p,size_t n,uint32_t h=2166136261u){for(size_t i=0;i<n;i++)h=(h^p[i])*16777619u;return h;}
 bool load_mesh(const std::wstring&path,bool rider){
  FILE*f=_wfopen(path.c_str(),L"rb");if(!f)return false;std::vector<uint8_t>b(1<<20);size_t n=std::fread(b.data(),1,b.size(),f);std::fclose(f);b.resize(n);
@@ -201,10 +202,10 @@ bool lod_lists(uint32_t arr,uint32_t parts,std::vector<uint32_t>&lists){
 uint32_t lod_hash(uint32_t vl,uint32_t nv,const std::vector<uint32_t>&lists){uint32_t h=fnv(at(vl),4+nv*8);for(uint32_t l:lists)h=fnv(at(l),4+word(l)*20,h);return h;}
 void models_tick(){
  if(meshes.empty())return;bool fo=five_o();uint8_t*ram=memory_get_ram_ptr();std::vector<uint32_t>lists;
- for(uint32_t s=0;s<50;s++){uint32_t a=0x800ce1b0+s*16,lods=word(a+8);unsigned n=ram[(a+4)&0x1fffff];
-  if(!word(a)||ram[(a+6)&0x1fffff]!=1||!valid(lods,n*12))continue;   // every LOD of the model has arrived
+ for(uint32_t s=0;s<50;s++){uint32_t a=0x800ce1b0+s*16,lods=word(a+8);unsigned n=ram[(a+4)&RR_RAM_MASK];
+  if(!word(a)||ram[(a+6)&RR_RAM_MASK]!=1||!valid(lods,n*12))continue;   // every LOD of the model has arrived
   for(unsigned k=0;k<n;k++){uint32_t d=word(lods+12*k),arr=word(lods+12*k+4);if(!valid(d,0x34))continue;
-   uint32_t vl=word(d+0x24),parts=ram[(d+0x18)&0x1fffff]|ram[(d+0x19)&0x1fffff]<<8;if(!valid(vl,4)||!parts||parts>64||!valid(arr,parts*4))continue;
+   uint32_t vl=word(d+0x24),parts=ram[(d+0x18)&RR_RAM_MASK]|ram[(d+0x19)&RR_RAM_MASK]<<8;if(!valid(vl,4)||!parts||parts>64||!valid(arr,parts*4))continue;
    uint32_t nv=word(vl);if(!nv||nv>4096||!valid(vl,4+nv*8))continue;
    uint32_t sig[4]={vl,nv,word(vl+4),word(vl+8)};Resident&r=resident[d];
    if(!std::memcmp(r.sig,sig,sizeof sig)&&r.five==fo)continue;   // nothing new here

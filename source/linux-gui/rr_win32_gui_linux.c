@@ -323,6 +323,26 @@ static WPARAM vk_of(SDL_Keycode k) {
     default: return 0;
     }
 }
+/* The PC scan code of the keys a player can bind by their place (launcher.c key_pos). */
+static const struct { unsigned char sc; SDL_Scancode sdl; } key_places[] = {
+    {0x02, SDL_SCANCODE_1}, {0x03, SDL_SCANCODE_2}, {0x04, SDL_SCANCODE_3}, {0x05, SDL_SCANCODE_4}, {0x06, SDL_SCANCODE_5},
+    {0x07, SDL_SCANCODE_6}, {0x08, SDL_SCANCODE_7}, {0x09, SDL_SCANCODE_8}, {0x0A, SDL_SCANCODE_9}, {0x0B, SDL_SCANCODE_0},
+    {0x0C, SDL_SCANCODE_MINUS}, {0x0D, SDL_SCANCODE_EQUALS},
+    {0x10, SDL_SCANCODE_Q}, {0x11, SDL_SCANCODE_W}, {0x12, SDL_SCANCODE_E}, {0x13, SDL_SCANCODE_R}, {0x14, SDL_SCANCODE_T},
+    {0x15, SDL_SCANCODE_Y}, {0x16, SDL_SCANCODE_U}, {0x17, SDL_SCANCODE_I}, {0x18, SDL_SCANCODE_O}, {0x19, SDL_SCANCODE_P},
+    {0x1A, SDL_SCANCODE_LEFTBRACKET}, {0x1B, SDL_SCANCODE_RIGHTBRACKET},
+    {0x1E, SDL_SCANCODE_A}, {0x1F, SDL_SCANCODE_S}, {0x20, SDL_SCANCODE_D}, {0x21, SDL_SCANCODE_F}, {0x22, SDL_SCANCODE_G},
+    {0x23, SDL_SCANCODE_H}, {0x24, SDL_SCANCODE_J}, {0x25, SDL_SCANCODE_K}, {0x26, SDL_SCANCODE_L},
+    {0x27, SDL_SCANCODE_SEMICOLON}, {0x28, SDL_SCANCODE_APOSTROPHE}, {0x29, SDL_SCANCODE_GRAVE}, {0x2B, SDL_SCANCODE_BACKSLASH},
+    {0x2C, SDL_SCANCODE_Z}, {0x2D, SDL_SCANCODE_X}, {0x2E, SDL_SCANCODE_C}, {0x2F, SDL_SCANCODE_V}, {0x30, SDL_SCANCODE_B},
+    {0x31, SDL_SCANCODE_N}, {0x32, SDL_SCANCODE_M}, {0x33, SDL_SCANCODE_COMMA}, {0x34, SDL_SCANCODE_PERIOD}, {0x35, SDL_SCANCODE_SLASH}};
+enum { KEY_PLACES = sizeof key_places / sizeof key_places[0] };
+/* What the player's own keyboard has on that key (launcher.c key_shown). */
+unsigned rr_linux_key_label(unsigned sc) {
+    for (int i = 0; i < KEY_PLACES; i++) if (key_places[i].sc == sc) {
+        SDL_Keycode k = SDL_GetKeyFromScancode(key_places[i].sdl, SDL_KMOD_NONE, false); return k < 0x100 ? (unsigned)k : 0; }
+    return 0;
+}
 static LPARAM key_lparam(const SDL_KeyboardEvent *k) {   /* scan code in bits 16-23, extended in 24 */
     int sc = 0, ext = 0;
     switch (k->scancode) {
@@ -333,7 +353,7 @@ static LPARAM key_lparam(const SDL_KeyboardEvent *k) {   /* scan code in bits 16
     case SDL_SCANCODE_UP: case SDL_SCANCODE_DOWN: case SDL_SCANCODE_LEFT: case SDL_SCANCODE_RIGHT:
     case SDL_SCANCODE_HOME: case SDL_SCANCODE_END: case SDL_SCANCODE_PAGEUP: case SDL_SCANCODE_PAGEDOWN:
     case SDL_SCANCODE_INSERT: case SDL_SCANCODE_DELETE: ext = 1; break;
-    default: break;
+    default: for (int i = 0; i < KEY_PLACES; i++) if (key_places[i].sdl == k->scancode) sc = key_places[i].sc; break;
     }
     return (LPARAM)(1 | (sc << 16) | (ext << 24) | (k->repeat ? 1 << 30 : 0));
 }
@@ -376,6 +396,7 @@ static void translate(const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN: {
         Win *w = win_of_sdl(e->key.windowID); WPARAM vk = vk_of(e->key.key);
+        if (!vk) for (int i = 0; i < KEY_PLACES; i++) if (key_places[i].sdl == e->key.scancode) vk = VK_OEM_8;   /* a letter only this keyboard has */
         if (!w || !w->enabled || !vk) return;
         int alt = (e->key.mod & SDL_KMOD_ALT) != 0;
         if (vk == VK_LSHIFT || vk == VK_RSHIFT) vk = VK_SHIFT;

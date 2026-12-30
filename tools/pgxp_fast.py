@@ -71,6 +71,84 @@ extern "C" int rr_pgxp_snap(uint32_t addr, uint32_t word, int32_t *x, int32_t *y
     *x = pv->x16; *y = pv->y16; *z = (pv->flags & PGXP_F_VZ) ? pv->z : 0;
     return pv->flags;
 }
+/* Whole runs of the native mesh loops (mesh_fast.h, 28 Dec 2026): the same shadows as a word at a time. */
+static inline int rr_run(uint32_t addr, uint32_t words, int64_t *at) {   /* a run of slots that lie one after the other */
+    const int64_t i = pgxp_live_index(addr), j = pgxp_live_index(addr + 4u * (words - 1u));
+    *at = i; return i >= 0 && j == i + (int64_t)words - 1 && (i >= (int64_t)PGXP_SHADOW_WORDS || s_ram != nullptr);
+}
+static inline PGXPValue *rr_slot(int64_t i) { return i < (int64_t)PGXP_SHADOW_WORDS ? &s_ram[i] : &s_scratch[i - (int64_t)PGXP_SHADOW_WORDS]; }
+static inline int rr_live_at(int64_t i) { return s_rr_live[i >> 3] >> (i & 7) & 1; }
+static inline void rr_drop(int64_t i) { if (rr_live_at(i)) { pv_kill(rr_slot(i)); s_rr_live[i >> 3] &= (uint8_t)~(1u << (i & 7)); } }
+/* 1 when both runs can be handled here: `packets` (words) and the projected corners `xy` (n words). */
+extern "C" int rr_pgxp_faces_begin(uint32_t packets, uint32_t words, uint32_t xy, uint32_t n, int64_t at[2]) {
+    return g_pgxp_active && s_ck_depth == 0 && rr_run(packets, words, &at[0]) && rr_run(xy, n, &at[1]);
+}
+/* One packet of `words` words at slot p: a corner's position every `step` words from `first`, nothing on the others. */
+extern "C" void rr_pgxp_face(int64_t p, uint32_t words, uint32_t first, uint32_t step, uint32_t corners, int64_t xy, const uint32_t *v, const uint32_t *px) {
+    uint32_t live; std::memcpy(&live, &s_rr_live[p >> 3], 4);
+    const uint32_t sh = (uint32_t)(p & 7), mask = ((1u << words) - 1u) << sh; uint32_t set = 0, k = first;
+    PGXPValue *to = rr_slot(p);
+    for (uint32_t i = 0; i < corners; i++, k += step) {
+        const int64_t s = xy + v[i]; PGXPValue *from = rr_slot(s);
+        if (!rr_live_at(s) || from->gen != s_gen) continue;
+        if (from->value != px[i]) pv_validate(from, px[i]);
+        if (from->flags) { to[k] = *from; set |= 1u << (k + sh); }
+    }
+    for (uint32_t old = live & mask & ~set; old; old &= old - 1u) pv_kill(&to[(uint32_t)__builtin_ctz(old) - sh]);
+    live = (live & ~mask) | set; std::memcpy(&s_rr_live[p >> 3], &live, 4);
+}
+/* Projected corners i of a part: the position GTE op + SWC2 would leave at slot at + i (gte.cpp projection, below). */
+extern "C" int rr_pgxp_corners_begin(uint32_t xy, uint32_t n, int64_t *at) { return g_pgxp_active && s_ck_depth == 0 && !s_store_ring && rr_run(xy, n, at); }
+extern "C" void rr_pgxp_corner(int64_t i, uint32_t packed, int32_t x16, int32_t y16, uint16_t z, const int64_t mac[3], int32_t ir1, int32_t ir2,
+                               int32_t h, int32_t ofx, int32_t ofy, int32_t xn, int32_t xd) {
+    int32_t ex, ey;
+    if (s_preserve_projection && pgxp_project_precise(mac[0], mac[1], mac[2], 12, ir1, ir2, z, (uint32_t)h, ofx, ofy, xn, xd, &ex, &ey) &&
+        pgxp_ppp_accept(ex, ey, packed)) { x16 = ex; y16 = ey; }
+    s_stats.produced++;
+    PGXPValue *pv = rr_slot(i);
+    pv->x16 = x16; pv->y16 = y16; pv->z = z; pv->flags = (uint16_t)(PGXP_F_VXY | (z ? PGXP_F_VZ : 0)); pv->value = packed; pv->gen = s_gen;
+    s_rr_live[i >> 3] |= (uint8_t)(1u << (i & 7));
+}
+/* MAC1-3 stored at 16 bytes a corner: nothing tracked there. */
+extern "C" void rr_pgxp_clear_word(uint32_t dst);
+extern "C" void rr_pgxp_clear_macs(uint32_t addr, uint32_t corners) {
+    int64_t i;
+    if (!g_pgxp_active || !corners) return;
+    if (s_ck_depth || !rr_run(addr, 4u * corners, &i)) { for (uint32_t k = 0; k < 4u * corners; k++) if ((k & 3u) != 3u) rr_pgxp_clear_word(addr + 4u * k); return; }
+    for (int64_t k = i, end = i + 4 * (int64_t)corners; k < end; ) {
+        if (!(k & 7) && k + 8 <= end && !s_rr_live[k >> 3]) { k += 8; continue; }
+        if (((k - i) & 3) != 3) rr_drop(k);
+        k++;
+    }
+}
+/* A run of words with nothing tracked on them. */
+extern "C" void rr_pgxp_clear_run(uint32_t addr, uint32_t words) {
+    int64_t i;
+    if (!g_pgxp_active || !words) return;
+    if (s_ck_depth || !rr_run(addr, words, &i)) { for (uint32_t k = 0; k < words; k++) rr_pgxp_clear_word(addr + 4u * k); return; }
+    for (const int64_t end = i + (int64_t)words; i < end; i++) rr_drop(i);
+}
+/* Tests: what is tracked on a run of words. */
+extern "C" uint32_t rr_pgxp_print(uint32_t addr, uint32_t words) {
+    uint32_t h = 2166136261u;
+    for (uint32_t k = 0; k < words; k++) {
+        const uint32_t a = addr + 4u * k; const PGXPValue *pv = pgxp_live(a) ? pgxp_ptr(a) : nullptr;
+        const uint32_t w[5] = { pv && pv->gen == s_gen && pv->flags, pv ? (uint32_t)pv->x16 : 0, pv ? (uint32_t)pv->y16 : 0, pv ? pv->z | (uint32_t)pv->flags << 16 : 0, pv ? pv->value : 0 };
+        for (int j = 0; j < 5; j++) h = (h ^ (w[0] ? w[j] : 0u)) * 16777619u;
+    }
+    return h;
+}
+/* A snapped position as the GPU takes it (pgxp_get_precise_vertex_impl): 1 taken, 0 the whole pixels, -1 not this packet's. */
+extern "C" int rr_pgxp_take(uint32_t word, int flags, int32_t ix, int32_t iy, int32_t *x, int32_t *y) {
+    int why = 1;
+    if (s_enabled && flags) {
+        const int32_t px = field_rebase(*x, word & 0xFFFFu, ix), py = field_rebase(*y, word >> 16, iy);
+        why = pgxp_accept(px, py, ix, iy, word, (uint16_t)flags);
+        if (!why) { *x = px; *y = py; return 1; }
+    }
+    *x = ix * 65536; *y = iy * 65536;
+    return why == 1 ? -1 : 0;
+}
 extern "C" void rr_pgxp_clear_word(uint32_t dst) {
     if (!g_pgxp_active || !pgxp_live(dst)) return;
     PGXPValue *pv = pgxp_ptr_w(dst);

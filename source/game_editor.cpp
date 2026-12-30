@@ -15,6 +15,7 @@
  * A change shows on the next frame. Edits go into a draft; Save writes the
  * file (the old one is kept as .bak) and adds one dated line per change to
  * game-edits-changes.log; Discard goes back to the saved file. Off online. */
+#include "ram_range.h"
 #include "game_editor.h"
 #include "editor_page.h"
 #include "netplay_session.h"
@@ -230,7 +231,7 @@ void run(){
 const uint32_t kStackGap=0x2000;
 struct TextLoan {uint32_t at=0,sp=0;unsigned n=0;uint8_t saved[64];} text_loan;
 bool in_ram(uint32_t p,uint32_t n){return p>=0x80000000u&&p<0x80200000u&&n<=0x80200000u-p;}
-uint8_t* guest(uint32_t p){return memory_get_ram_ptr()+(p&0x1fffff);}
+uint8_t* guest(uint32_t p){return memory_get_ram_ptr()+(p&RR_RAM_MASK);}
 void give_back(){if(text_loan.at){std::memcpy(guest(text_loan.at),text_loan.saved,text_loan.n);text_loan={};}}
 std::set<std::string> interned;   // stable pointers for title text (game_text_title)
 }

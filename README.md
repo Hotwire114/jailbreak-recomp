@@ -58,6 +58,7 @@ Some antivirus programs (Norton, for example) hold a newly built, unsigned exe o
 - **Texture filters:** Sharp (the PS1's own pixels), Smooth, or **xBR**, which rounds off blocky edges on signs, sky and HUD art.
 - **Precise vertices:** none of the PS1's famous wobbling geometry and warping textures. Shapes and textures stay put.
 - **Level of detail and draw distance.** Riders and bikes keep their full-detail models much further away, and traffic and riders stop popping in.
+- **HDR** (Windows only, off by default). If you have an HDR screen, bright areas like the sun and sky stand out more in races. The menus and HUD look the same. Turn on HDR in Windows first, then set HDR to Light or Strong in **Options → Display → Screen**.
 - **Effects** (all off to start): bloom, sharpening, livelier colour, vignette and **shadow smoothing** (soft-edged bike shadows instead of hard pixel steps).
 - **HD menus and lettering** in the game's own style: menus, bars, title banners, race messages and the race countdown.
 - **Display presets** (Recommended, Classic look, High end) and a first-run setup screen.
@@ -67,7 +68,7 @@ Some antivirus programs (Norton, for example) hold a newly built, unsigned exe o
 - **In-game PC menu** on the main menu's Options row and in the pause menu. Display (Screen, Picture, draw distance, Effects), riders, audio and system settings, all applied without leaving the game.
 - **Jail Break as YOU.** A fourth Alias, YOU, rides your own rider (Rider look, name and taunt voice), and a Weapon row lets you start the campaign with any weapon, taser included. The game's own aliases play exactly as they always have.
 - **Saves browser.** Play, copy, export and import memory-card saves (.mcs), with each save's profiles listed. Jail Break saves show the rider you picked, with their portrait. Both cards are backed up automatically before every launch.
-- **Quick resume.** Save and resume a race from the pause menu, or straight from the launcher.
+- **Quick resume.** Save and resume a race from the pause menu, or straight from the launcher. Not in Time Trial or in Thrash races with more than 16 riders. Big Game and Thrash slots load from the pause menu, in the same mode on the same course (and, in Big Game, with the same bike).
 - **Mouse in the game's menus.** Point at a row to select it, click to choose, right-click to go back, scroll to move.
 - **Controllers.** The game's own analog setup on a modern controller (steer with the stick, throttle and brake on the right stick). The menus show your own keys or Xbox-style buttons instead of PlayStation icons, and keys and buttons can be rebound.
 - **Two-player split screen** with two controllers, or a controller and the keyboard, and **up to four players in Side Car (Versus)**, as the game always allowed with a PlayStation Multitap. Multiplayer races now have the race music (the PS1 played none), a fair random start in the pack instead of side by side behind it, and no blue flashing on the other player's rider.
@@ -76,7 +77,8 @@ Some antivirus programs (Norton, for example) hold a newly built, unsigned exe o
 - **Robustness.** If the game reaches code the static recompile missed, it keeps running (that code is interpreted) and logs the address, instead of crashing.
 
 ### Additions
-- **Big Game (Beta)**, a career on the Solo menu: start with $5,000, buy a bike, race for cash and work up through four levels. Top three qualifies a course; qualify them all to move up (the last level has to be won). Wrecks cost repairs and getting busted costs a fine. Twelve bikes in the shop, and you pick your starting weapon. It has its own save, so your other modes aren't touched.
+- **Thrash**, a race on the Solo menu with no time limit. The first rider to finish wins. Choose **16, 24, 32, 48, 64 or 100 riders**, your rank, bike, course and starting weapon, and turn cops and traffic on or off. You need a fast PC for the bigger races, so it's set to 16 to start with.
+- **Big Game (Beta)**, a career on the Solo menu: start with $5,000, buy a bike, race for cash and work up through four levels. Top three qualifies a course; qualify them all to move up (the last level has to be won). Wrecks cost repairs and getting busted costs a fine. Twelve bikes in the shop, and you pick your starting weapon. There's also a **weapon shop**, where you can buy weapons, supercharge them and buy nitros. If a rider steals a weapon you bought, you have to buy it again. It has its own save, so your other modes aren't touched.
 - **Six beta courses restored.** The disc holds six courses the retail game never offered: **Meadows, Countryside, Alpine, Rash City, Cactus Hills and Coast**. They're raceable in Time Trial with their own records, and previewed with their original "polaroid" loading cards, also never shown in the retail game. Being unfinished beta courses, they appear to use their own fixed camera angles, which can't be changed, so a couple of the races are tricky to ride.
 - **Your own rider name.** It always seemed odd that you were just "Player 1" or "Player 2" in races, so both riders can now have a proper name of your own, shown on the race HUD and results.
 - **Taunt voices.** There are so many voice lines in the game, yet you were stuck with the default one (unless you were Player 2). You can now choose which character's voice lines your rider uses, with a preview of each.
@@ -88,7 +90,7 @@ Some antivirus programs (Norton, for example) hold a newly built, unsigned exe o
 - **Your own music.** Import WAV tracks to replace the race music, also playable from the game's Jukebox.
 - **Mods.** `.rrmod` packs can replace textures and UI art, sounds and 3D models, each switched on or off in the launcher. *Dump for modding* exports what your game uses. See [MODDING.md](MODDING.md).
 - **Cheats.** GameShark codes (built-in and your own) and the game's own unlock codes. Achievements stay locked while a cheat is on.
-- **26 achievements** to unlock, saved locally: finishing, winning, every mode, career ranks read from your saves and riding time, with progress and a reset. They stay locked while a cheat is on.
+- **33 achievements** to unlock, saved locally: finishing, winning, every mode, career ranks read from your saves and riding time, with progress and a reset. They stay locked while a cheat is on. If you start the game from **RecompLauncher**, it's told about them as you earn them.
 - **A launcher dressed in the game's own art.** Riders, gangs, cops, Spaz's story and the unused beta cards illustrate each option, all decoded from your disc at run time.
 - **Discord presence** (optional; needs your own application ID in launcher.ini).
 
@@ -114,20 +116,45 @@ Every PC needs the same release, with mods and cheats off. Online has been teste
 
 Every action can be rebound in the launcher: **Options → System → Controls**. Choose **Keyboard** or **Controller** for Player 1. Player 2 can use a second controller, or the keyboard while Player 1 is on a controller. **Up to 4 players in Side Car (Versus)**: set Player 3 and Player 4 to **Controller** there too, and the game gets a multitap with four pads (Player 1 can stay on the keyboard). Players on a controller get pads in the order the pads were plugged in, Player 1 first.
 
-| Action | Keyboard (default) | Xbox-style controller (default) | PlayStation controller (default) |
-| --- | --- | --- | --- |
-| Accelerate | X | A | Cross |
-| Brake | Z | X | Square |
-| Steer left / right | Left / Right arrows | D-pad left / right, or the left stick | D-pad left / right, or the left stick |
-| Primary attack | W | RB | R1 |
-| Alternate attack | Q | LB | L1 |
-| Kick | R | RT | R2 |
-| Pause | Enter | Start / Menu | Options |
-| Change camera | Right Shift | Back / View | Share (DualShock 4) / Create (DualSense) |
-| Menu up / down | Up / Down arrows | D-pad up / down | D-pad up / down |
-| The game's Circle / Triangle | S / A | B / Y | Circle / Triangle |
-| The game's L2 | E | LT | L2 |
-| The game's L3 / R3 | T / Y | Left / right stick click | L3 / R3 |
+**Keyboard**
+
+Presets, chosen in **Options > System > Controls > Keyboard preset** (Left / Right changes it, and it applies the next time you play):
+
+| | Arrow keys (new installs) | WASD |
+|---|---|---|
+| Accelerate / brake | Up / Down | W / S |
+| Steer | Left / Right | A / D |
+| Attack / second attack / kick | A / S / D | J / K / L |
+| Nitro (bikes with nitros) | Space | Space |
+| Change weapon | W | E |
+| Look back | Q | Q |
+| Taunt | E | R |
+| Super move, with an attack | Z or X | I or M |
+| Camera | C | C |
+| Pause | Enter | Enter |
+
+If you installed before 1.4.0, your keys stay as they are until you pick one of these. Keys you set yourself are kept as **Custom**, so you can always go back. **Classic arrows** and **Classic WASD** are the layouts from before 1.4.0. Classic arrows: X accelerate, Z brake, arrows steer, W / Q attack, R kick, A change weapon, S look back, E taunt, Right Shift camera, Y nitro. Classic WASD: Space accelerate, Left Shift brake, A / D steer, J / K attack, L kick, E change weapon, Q look back, R taunt, C camera, 2 nitro.
+
+The **Cattle prod**, **Taser** and **Mace** don't work with a normal attack; the game only uses them with a super move. Hold Z and press S for the Cattle prod or Taser, or hold Z and press A for the Mace (WASD: I + K and I + J). On a controller it's D-pad Up + LB / L1, or D-pad Up + RB / R1 for the Mace. If you play with an Analog set-up, it's the left stick up instead of the D-pad. The weapon shop shows the right buttons for your set-up.
+
+In every menu the arrows, Enter (select) and Esc / Backspace (back) always work, whatever the layout; with WASD, so do W / S / A / D. F6 opens the PC menu (on the main menu or while paused), F7 imports music in the Jukebox. In the game, the PC menu is also on the main menu's Options row and in the pause menu.
+
+**Controller**
+
+| Action | Xbox-style controller (default) | PlayStation controller (default) |
+| --- | --- | --- |
+| Accelerate | A | Cross |
+| Brake | X | Square |
+| Steer left / right | D-pad left / right, or the left stick | D-pad left / right, or the left stick |
+| Primary attack | RB | R1 |
+| Alternate attack | LB | L1 |
+| Kick | RT | R2 |
+| Pause | Start / Menu | Options |
+| Change camera | Back / View | Share (DualShock 4) / Create (DualSense) |
+| Menu up / down | D-pad up / down | D-pad up / down |
+| The game's Circle / Triangle | B / Y | Circle / Triangle |
+| The game's L2 | LT | L2 |
+| The game's L3 / R3 | Left / right stick click | L3 / R3 |
 
 On a controller the game uses its own **analog** setup: the left stick steers, and the right stick accelerates (up) and brakes (down). In the game, **Options → System → Game options → Controller** switches between the game's Analog and Digital layouts, and shows every action with your own keys or buttons. The menus show your keys or controller buttons instead of the original PlayStation icons: Xbox-style letters for Xbox and other controllers, and Cross / Circle / Square / Triangle, L1-R2 and Options / Share / Create for a **DualShock 4 or DualSense** (also a DualShock 3). They follow the controller you last used, and switch when you plug in or use another. Buttons are matched by position, so the same mapping works on either kind of pad. The launcher can also be driven by a DualShock 4 or DualSense, over USB or Bluetooth.
 

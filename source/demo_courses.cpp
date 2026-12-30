@@ -30,6 +30,7 @@
  * loaded again; races may reuse it.
  */
 #include "demo_courses.h"
+#include "solo_modes.h"
 #include "cpu_state.h"
 #include "mod_plugins.h"
 #include "netplay_session.h"
@@ -40,6 +41,7 @@
 extern "C" uint8_t* memory_get_ram_ptr(void);
 namespace {
 constexpr uint32_t DESC = 0x80086FF8, LIST9 = 0x80086F8C, MIRAGE_WIDGET = 0x800842A8, FE_RACE = 0x800D80E0;
+constexpr uint32_t RANK_INDEX = 0x8008709B, PAGE_PTR = 0x8009C5C8, TT_PAGE = 0x80099118;   // the Rank row (0-2), the page on screen
 constexpr uint32_t CFG = 0x8005B2F8, TABLE_PTR = 0x8005AC8C + 0x8B8, VBL = 0x8005B46C;
 constexpr uint32_t LIST = 0x801FC000, WIDGETS = 0x801FC0C0, STRINGS = 0x801FC600, STRINGS_END = 0x801FCE00;
 constexpr uint32_t RECORDS = 0x80053A88, RECORD_SIZE = 0xB0;   // White Knuckle's (race 56) table
@@ -111,6 +113,9 @@ void save_records() {
 }
 // Put demo course d's table (or -1: White Knuckle's own) in the record slot.
 void swap_to(int d) {
+    // Thrash has no times: the slot stays White Knuckle's own through its races, so the copy solo_modes.cpp holds and
+    // puts back (records_hold) is always that table and never a demo course's.
+    if (rrpc::thrash_race()) d = -1;
     if (d == swapped) return;
     if (swapped >= 0) {   // the demo table back out, with any new record
         std::memcpy(records[swapped], ram() + (RECORDS & 0x1fffff), RECORD_SIZE);
@@ -199,6 +204,9 @@ void demo_observe(uint32_t pc) {
 
 namespace rrpc {
 int demo_preview() {return preview.load();}
+const char* demo_course_name(int race) {return race >= FIRST && race < FIRST + COUNT ? courses[race - FIRST].name : nullptr;}
+// Thrash or Big Game is left (solo_modes.cpp tt_restore): the course raced there is not Time Trial's to come back on.
+void demo_forget() {if (!netplay() && !showroom_race) came_from = -1;}
 // The showroom's stage: the next Time Trial set up runs demo course d; -1 when
 // it is over (White Knuckle's own records back, Time Trial as the player left it).
 void demo_showroom(int d) {
@@ -229,9 +237,15 @@ void demo_tick() {
         return;
     }
     if (pristine()) build_menu();
-    if (patched() && came_from >= 0 && !showroom_race && (int)byte_at(FE_RACE) == ALIAS && byte_at(DESC + 3) < 9) {
-        // Back from a demo race: the cursor stays on that course.
-        const uint8_t index = (uint8_t)(9 + came_from); put_bytes(DESC + 3, &index, 1); psx_mod_counter_add("rr.demo.reselected", 1);
+    if (patched() && came_from >= 0 && !showroom_race && byte_at(DESC + 3) < 9) {
+        // Back from a demo race: the cursor stays on that course. At Lieutenant and Captain the game comes back on the
+        // rank's own first course (3 and 6, races 59 and 62), not White Knuckle: the page is put back on the demo course too.
+        const int rank = byte_at(RANK_INDEX), first = 3 * rank;
+        const bool rank_first = (rank == 1 || rank == 2) && word(PAGE_PTR) == TT_PAGE && byte_at(DESC + 3) == first && byte_at(FE_RACE) == ALIAS + first;
+        if (byte_at(FE_RACE) == ALIAS || rank_first) {
+            const uint8_t index = (uint8_t)(9 + came_from), id = ALIAS; put_bytes(DESC + 3, &index, 1); if (rank_first) put_bytes(FE_RACE, &id, 1);
+            psx_mod_counter_add("rr.demo.reselected", 1);
+        }
     }
     if (uint32_t t = string_table()) place_strings(t);
     const int sel = selected_demo();

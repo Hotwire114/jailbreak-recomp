@@ -17,6 +17,8 @@ void controls_event(const void* sdl_event);
 // "Press X To Continue", "Press Circle To Format") in place, within the
 // original's length, with Player 1's key or controller button.
 void controls_prompt_text(uint32_t text);
+// Text routine hook, online too: notes when the game's pause menu or an "X : Continue" line is up.
+void controls_text(uint32_t text);
 // Player 1's current name for a game button (the game's button list: 4 Square,
 // 5 Circle, 6 Triangle, 7 Cross, 12 Start, 13 Select...), e.g. "Enter", "A",
 // "View"; for our own prompt lines.

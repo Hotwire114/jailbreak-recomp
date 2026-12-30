@@ -43,11 +43,16 @@ static int cp_row_count(void);static int cp_custom_count(void);static int cp_row
 #define UNINSTALL_PAGE 40
 #define UNINSTALL_CONFIRM 41
 #define UN_PAGES(p) ((p)==UNINSTALL_PAGE||(p)==UNINSTALL_CONFIRM)
+/* Controls > Edit keyboard keys / Edit controller buttons: every action on one screen, in
+ * groups over two columns (owner, 29 Dec: "so you can see what does what"). gamepad_map
+ * says which of the two it shows. Its items stay native page 1 rows. */
+#define KEYS_PAGE 42
+static int keys_group(int k);
 static int page_live(int p){
 #ifdef RR_PUBLIC_RELEASE
     if(IS_DEV(p))return 0;   /* no Developer page */
 #endif
-    return p==5?0:p==9?11:p==12?13:IS_DEV(p)&&p<=DEV_LAST?p:LB_PAGE(p)||UN_PAGES(p)?p:p<0||p>DISPLAY_GROUP_LAST?0:p;}
+    return p==5?0:p==9?11:p==12?13:IS_DEV(p)&&p<=DEV_LAST?p:LB_PAGE(p)||UN_PAGES(p)||p==KEYS_PAGE?p:p<0||p>DISPLAY_GROUP_LAST?0:p;}
 /* Saves browser, pages 20-22 (save_browser.h, included at the end). */
 #define SB_PAGE(p) ((p)>=20&&(p)<=22)
 #define DYN_PAGE(p) (SB_PAGE(p)||LB_PAGE(p)||UN_PAGES(p))
@@ -75,13 +80,19 @@ static int view_rows(int vp,VRow*out,int cap){
         if(it->opens==15||it->page==15)continue;
         /* No Discord in this release. The page's handlers get each row's own number (row 0 is never shown). */
         if(!strcmp(it->id,"discord"))continue;
+        /* Replaced by the two rows that open the keys page. */
+        if(!strcmp(it->id,"bindings_for"))continue;
+        /* Rows that do nothing on the device shown: L3 on a keyboard, the PC's own keys on a controller. */
+        if(vp==KEYS_PAGE&&it->page==1&&(gamepad_map?it->row>=5+RR_PAD_ACTIONS&&it->row<5+RR_KEY_ACTIONS:it->row==5+14))continue;
 #ifndef _WIN32
         /* Linux: no online play, mods, uninstaller, folder change or Android build yet. */
-        {static const char*const linux_hidden[]={"multiplayer","mods","game_folder","uninstall","android_app"};int hide=0;
+        {static const char*const linux_hidden[]={"multiplayer","mods","game_folder","uninstall","android_app","hdr"};int hide=0;
          for(size_t h=0;h<sizeof linux_hidden/sizeof*linux_hidden;h++)if(!strcmp(it->id,linux_hidden[h]))hide=1;if(hide)continue;}
 #endif
         if(it->flags&TN_GROUP){int gn=it->page==CHEAT_PAGE?cp_custom_count():it->page==10?RR_ACH_COUNT:mod_count;for(int m=0;m<gn&&n<cap;m++){out[n].page=(short)it->page;out[n].row=(short)(it->row+m);out[n].item=(short)i;n++;}}
         else if(n<cap){out[n].page=(short)it->page;out[n].row=(short)it->row;out[n].item=(short)i;n++;}}
+    /* The keys page in its groups, whatever order the file lists them in. */
+    if(vp==KEYS_PAGE)for(int a=1;a<n;a++)for(int b=a;b>0&&keys_group(out[b].page==1?out[b].row-5:-1)<keys_group(out[b-1].page==1?out[b-1].row-5:-1);b--){VRow t=out[b];out[b]=out[b-1];out[b-1]=t;}
     if(vp==0&&dev_unlocked&&n<cap){out[n].page=0;out[n].row=6;out[n].item=-1;n++;}   /* Developer */
     return n;
 }
@@ -98,10 +109,10 @@ static int det_safe(void){return tn_live.lod_safe;}
 /* Level of detail step label: "Original", then the switch-distance multiple. */
 static void detail_name(int step,wchar_t*out,size_t cap){char t[16];tn_lod_name(det_percent(step),t,sizeof t);MultiByteToWideChar(CP_UTF8,0,t,-1,out,(int)cap);}
 static int mods_on(void){int n=0;for(int i=0;i<mod_count;i++)n+=mod_enabled[i]!=0;return n;}
-static int native_count(void){switch(page){case 0:return 6;case CHEAT_PAGE:return cp_row_count();case 20:case 21:case 22:return sb_row_count();case 28:case 29:case 38:return lb_row_count();case 1:return gamepad_map?5+RR_PAD_ACTIONS:6+RR_KEY_ACTIONS;case 2:return 25;case 3:return 3+mod_count;case 4:return 9;case UNINSTALL_PAGE:case UNINSTALL_CONFIRM:return 2;case 7:case 8:return 4;case 11:return 5;case 15:return 2*RR_LOOK_KINDS+1;case MULTI_PAGE:return 2;case ONLINE_PAGE:return 6;case ORIGINAL_PAGE:return ORIG_COUNT+2;default:return 3;}}
+static int native_count(void){switch(page){case 0:return 6;case CHEAT_PAGE:return cp_row_count();case 20:case 21:case 22:return sb_row_count();case 28:case 29:case 38:return lb_row_count();case 1:return 8+RR_KEY_ACTIONS;case 2:return 25;case 3:return 3+mod_count;case 4:return 9;case UNINSTALL_PAGE:case UNINSTALL_CONFIRM:return 2;case 7:case 8:return 4;case 11:return 5;case 15:return 2*RR_LOOK_KINDS+1;case MULTI_PAGE:return 2;case ONLINE_PAGE:return 6;case ORIGINAL_PAGE:return ORIG_COUNT+2;default:return 3;}}
 static int dev_row_count(void);static int dev_row(int,wchar_t*,wchar_t*,size_t);static const wchar_t*dev_help(void);static int dev_parent(int);static const wchar_t*dev_title(int);static int dev_dirty(void);
 static int row_count(void){if(nat_vp>=0||DYN_PAGE(page))return native_count();if(IS_DEV(page))return dev_row_count();VRow v[TN_ROWS+8];return view_rows(page,v,TN_ROWS+8);}
-static int static_parent(int p){switch(p){case 3:case 4:case 7:case 20:case CHEAT_PAGE:case DEV_PAGE:case MULTI_PAGE:case ORIGINAL_PAGE:return 0;case ONLINE_PAGE:case 28:return MULTI_PAGE;case 29:case 38:case 39:return 28;case 21:case 22:return 20;case UNINSTALL_PAGE:return 4;case UNINSTALL_CONFIRM:return UNINSTALL_PAGE;case 2:case 8:case 11:case 13:return 7;case 24:case 25:case 26:case 27:return 2;case 6:case 10:case 14:case 15:return 8;case 1:return 11;default:return 0;}}
+static int static_parent(int p){switch(p){case 3:case 4:case 7:case 20:case CHEAT_PAGE:case DEV_PAGE:case MULTI_PAGE:case ORIGINAL_PAGE:return 0;case ONLINE_PAGE:case 28:return MULTI_PAGE;case 29:case 38:case 39:return 28;case 21:case 22:return 20;case UNINSTALL_PAGE:return 4;case UNINSTALL_CONFIRM:return UNINSTALL_PAGE;case 2:case 8:case 11:case 13:return 7;case 24:case 25:case 26:case 27:return 2;case 6:case 10:case 14:case 15:return 8;case 1:return 11;case KEYS_PAGE:return 1;default:return 0;}}
 /* The page holding the visible item that opens p (items can move between pages). */
 static int parent_of(int p){
     if(p>DEV_PAGE&&p<=DEV_LAST)return dev_parent(p);if(p==21||p==22)return 20;
@@ -109,7 +120,7 @@ static int parent_of(int p){
     return static_parent(p);
 }
 static int parent_page(void){return parent_of(page);}
-static const wchar_t*page_title(int p){p=page_live(p);if(IS_DEV(p))return dev_title(p);if(SB_PAGE(p))return sb_page_title(p);if(LB_PAGE(p))return lb_page_title(p);if(UN_PAGES(p))return p==UNINSTALL_PAGE?L"UNINSTALL":L"ARE YOU SURE?";int q=tn_page_of_num(p);return q>=0?tn_titles[q]:L"";}
+static const wchar_t*page_title(int p){p=page_live(p);if(IS_DEV(p))return dev_title(p);if(SB_PAGE(p))return sb_page_title(p);if(LB_PAGE(p))return lb_page_title(p);if(UN_PAGES(p))return p==UNINSTALL_PAGE?L"UNINSTALL":L"ARE YOU SURE?";if(p==KEYS_PAGE&&gamepad_map)return L"EDIT BUTTONS";int q=tn_page_of_num(p);return q>=0?tn_titles[q]:L"";}
 static const wchar_t*on_off(int v){return v?L"On":L"Off";}
 static int native_row(int item,wchar_t*label,wchar_t*value,size_t cap);
 /* Achievements (achievements.h): written by the game, read here. */
@@ -165,9 +176,10 @@ static int native_row(int item,wchar_t*label,wchar_t*value,size_t cap){
         else if(item==1){const wchar_t*p2[]={L"Off",device?L"Second controller":L"Controller",L"Keyboard"};wcsncpy(label,L"Player 2",cap);wcsncpy(value,p2[p2_device],cap);}
         else if(item==2||item==3){swprintf(label,cap,L"Player %d",item+1);wcsncpy(value,(item==2?p3_device:p4_device)?L"Controller":L"Off",cap);}
         else if(item==4){wcsncpy(label,L"Edit bindings for",cap);wcsncpy(value,gamepad_map?L"Controller":L"Keyboard",cap);}
-        else if(!gamepad_map&&item==5+RR_KEY_ACTIONS){wcsncpy(label,L"Key layout",cap);wcsncpy(value,key_layout_names[key_layout()],cap);}
-        else{wcsncpy(label,control_names[item-5],cap);if(gamepad_map&&item-5>=RR_PAD_ACTIONS){wcsncpy(value,L"Keyboard only",cap);kind=ROW_INFO;}   /* the PC keys */
-        else{wcsncpy(value,binding==item-5?L"Press a key...":gamepad_map?pad_label(padcontrols[item-5]):controls[item-5][0]?controls[item-5]:L"Not set",cap);kind=gamepad_map?ROW_VALUE:ROW_ACTION;}}
+        else if(item==5+RR_KEY_ACTIONS){wcsncpy(label,L"Keyboard preset",cap);wcsncpy(value,key_layout_names[key_layout()],cap);}
+        else if(item>5+RR_KEY_ACTIONS){wcsncpy(label,item==6+RR_KEY_ACTIONS?L"Edit keyboard keys":L"Edit controller buttons",cap);kind=ROW_MENU;}
+        else{wcsncpy(label,action_name(item-5,gamepad_map),cap);if(gamepad_map&&item-5>=RR_PAD_ACTIONS){wcsncpy(value,L"Keyboard only",cap);kind=ROW_INFO;}   /* the PC keys */
+        else{wcsncpy(value,binding==item-5?L"Press a key...":gamepad_map?pad_label(padcontrols[item-5]):controls[item-5][0]?key_shown(controls[item-5]):L"Not set",cap);kind=gamepad_map?ROW_VALUE:ROW_ACTION;}}
         break;
     case 2:if(item==15){wcsncpy(label,L"Preset",cap);wcsncpy(value,preset_names[current_preset()],cap);break;}
         /* Rows 21-24: the groups (pages 24-27). */
@@ -177,6 +189,7 @@ static int native_row(int item,wchar_t*label,wchar_t*value,size_t cap){
             break;}
         /* Rows 16-19: post effects (gfx_options.h rr_post_*). */
         if(item>=16&&item<20){swprintf(label,cap,L"%hs",rr_post_label(item-16));swprintf(value,cap,L"%hs",rr_post_name(post_fx[item-16]));break;}
+        if(item==25){wcsncpy(label,L"HDR",cap);swprintf(value,cap,L"%hs",rr_hdr_name(hdr_mode));break;}
         if(item==20){wcsncpy(label,L"Shadow smoothing",cap);swprintf(value,cap,L"%hs",rr_shadow_name(shadow_mode));break;}
         {const wchar_t*names[]={L"Render resolution",L"Texture filter",L"Window",L"Steady textures",L"HD UI",L"HUD labels",L"Aspect ratio",L"Frame rate",L"Movies",L"Level of detail",
             L"Anti-aliasing",L"VSync",L"Low-latency input",L"Scanlines",L"Draw distance"};wcsncpy(label,names[item>=0&&item<15?item:0],cap);
@@ -243,6 +256,8 @@ static const wchar_t*menu_help(void){
     if(IS_DEV(page))return dev_help();
     VRow v;if(!view_at(selected,&v))return L"";
     if(v.item<0)return L"Change the launcher's menus: names, help text, order, pages and the level-of-detail steps.\nNothing changes until you save. Ctrl+Shift+D hides this page again.";
+    /* The keys page: what the action does, whatever an older file still holds. */
+    if(page==KEYS_PAGE&&v.page==1&&v.row>=5&&v.row<5+RR_KEY_ACTIONS){static wchar_t k[600];return binding>=0?L"Press the key you want for this action.\nEsc cancels.":keys_help(v.row-5,k,600);}
     /* A group (each achievement, mod, custom code) keeps its own row's help. */
     const wchar_t*h;
     if(!(tn_items[v.item].flags&TN_GROUP)&&strcmp(tn_live.help[v.item],tn_items[v.item].help)){static wchar_t t[TN_HELP];MultiByteToWideChar(CP_UTF8,0,tn_live.help[v.item],-1,t,TN_HELP);h=t;}
@@ -253,6 +268,20 @@ static const wchar_t*menu_help(void){
         swprintf(w,TN_HELP+256,L"WARNING: xBR with Supersample is very heavy (xBR runs on every supersampled pixel); at 120 FPS most PCs fall back to 60. For smooth 120 use Sharp or Smooth, or FXAA.\n%ls",h);return w;}
     return h;
 }
+/* The screen the launcher is on, for the HDR row's help (asked every two seconds at most). */
+static const wchar_t*hdr_help(void){
+#ifdef _WIN32
+    static DWORD at;static int state=RR_HDR_ON;if(!at||GetTickCount()-at>2000){at=GetTickCount();state=rr_hdr_screen_of(mainwindow).state;}
+    return state==RR_HDR_ON?hdr_mode?L"HDR is on in Windows for this screen.":L"HDR is on in Windows for this screen: pick Light or Strong.":state==RR_HDR_OFF?L"First turn on HDR in Windows (Settings > System > Display).":L"This screen has no HDR, so it does nothing here.";
+#else
+    return L"";
+#endif
+}
+#ifdef _WIN32
+#define PRESET_KEEPS L"The window, HDR, audio, riders and controls are not changed."
+#else
+#define PRESET_KEEPS L"The window setting, audio, riders and controls are not changed."
+#endif
 static const wchar_t*native_help(void){
     static wchar_t text[600];
     if(SB_PAGE(page))return sb_help();
@@ -269,31 +298,42 @@ static const wchar_t*native_help(void){
         const wchar_t*items[]={L"",L"",L"",L"Display, rider, audio and system settings, including controls.",L"Repair or move the game, check for updates, report a problem,\nand add the optional Road Rash 3D disc for extra rider looks.",L"Close the launcher.\nYour settings are already saved."};return items[selected];
     }
     if(page==1){if(binding>=0)return L"Press a key for this action.\nEsc cancels.";
-        if(selected==0)return device?L"A controller plays the game's analog setup: left stick steers, right stick accelerates and brakes. In game, Game options > Controller switches Analog / Digital. Next launch.":L"Keyboard or controller. A controller uses the game's analog controls.\nApplies next time you play.";
-        if(selected==1)return device?L"Plug in a second controller, or give Player 2 the keyboard. Controllers play analog; in game, Game options > Controller > 2 sets Player 2 up. Next launch.":L"Player 2 uses your controller (analog) while you keep the keyboard. In game, Game options > Controller > 2 sets it up. Applies on your next launch.";
+        if(selected==0)return device?L"Your controller's buttons drive the bike; the left stick steers too. In game, Game options > Controller switches between Digital (A accelerates) and Analog (right stick). Next launch.":L"Keyboard or controller. Keyboard preset, below, sets every key at once.\nApplies next time you play.";
+        if(selected==1)return device?L"Plug in a second controller, or give Player 2 the keyboard. In game, Game options > Controller > 2 sets Player 2 up. Next launch.":L"Player 2 uses your controller while you keep the keyboard. In game, Game options > Controller > 2 sets it up. Applies on your next launch.";
         if(selected==2||selected==3)return L"A controller on the game's multitap, for Side Car (Versus) with up to 4 players; all controllers then play digital. Pads go to players in the order they were plugged in, Player 1 first. Next launch.";
         if(selected==4)return L"Choose whether to edit keyboard keys or controller buttons.\nIn game, Game options > Controller shows every action with your keys.";
-        if(!gamepad_map&&selected==5+RR_KEY_ACTIONS)return L"Arrow keys: arrows steer, X accelerates, Z brakes. WASD: A / D steer, Space accelerates, Left Shift brakes, J / K / L attack and kick.\nBoth play every menu too; the arrows, Enter and Esc always work in menus. Next launch.";
-        if(!gamepad_map&&selected==5+9)return L"Moves up in menus (the game's D-pad Up). Not used in races.\nSelect, then press the new key; a key another action had moves to that action. Next launch.";
-        if(!gamepad_map&&selected==5+10)return L"Nitro: hold this and tap Accelerate twice (bikes with nitros). Moves down in menus (the game's D-pad Down).\nSelect, then press the new key. Next launch.";
+        if(selected==5+RR_KEY_ACTIONS){static const wchar_t*presets[]={L"Up / Down go and brake, Left / Right steer. A / S attack, D kicks, W changes weapon, Space is the nitro.",
+                L"W / S go and brake, A / D steer. J / K attack, L kicks, E changes weapon, Space is the nitro.",L"From before 1.4.0: X goes, Z brakes, Left / Right steer. W / Q attack, R kicks, A changes weapon.",
+                L"From before 1.4.0: Space goes, Left Shift brakes, A / D steer. J / K attack, L kicks, E changes weapon.",L"Your own keys, set in Edit keyboard keys."};
+            swprintf(text,600,L"%ls\nSets every key at once. Left / Right changes it; your own keys are kept as Custom. Next launch.",presets[key_layout()]);return text;}
+        if(selected==6+RR_KEY_ACTIONS)return L"Every action and its key on one page: riding, fighting, and view and menus.\nPick an action, then press the key you want for it.";
+        if(selected==7+RR_KEY_ACTIONS)return L"Every action and its controller button on one page.\nPick an action, then Left / Right chooses its button.";
+        if(!gamepad_map&&selected==5+9)return L"Moves up in menus. In a race, hold it with an attack for a super move.\nSelect, then press the new key; a key another action had moves to that action. Next launch.";
+        if(!gamepad_map&&selected==5+10)return L"Moves down in menus. In a race, hold it with an attack for a super move, or hold it and tap Accelerate twice for a nitro.\nSelect, then press the new key. Next launch.";
+        if(!gamepad_map&&selected==5+15)return L"One press uses a nitro (bikes with nitros). Without it: hold Menu down and tap Accelerate twice.\nSelect, then press the new key; a key another action had moves to that action. Next launch.";
         if(!gamepad_map&&selected>=5+RR_PAD_ACTIONS)return selected==5+RR_PAD_ACTIONS?L"Opens or closes the PC menu, on the game's main menu or while paused. Select, then press the new key.\nA key another action had moves to that action. Next launch.":L"Imports a music file while the game's Jukebox is open. Select, then press the new key.\nA key another action had moves to that action. Next launch.";
         return gamepad_map?L"Select to cycle through controller buttons. Names follow the game's Digital 1 setup; in Analog the sticks steer and accelerate. Next launch.":L"Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play.";}
     if(page==SETUP_PAGE){const wchar_t*help[]={L"1080p, 16:9, 60 FPS, HD menus and more detailed riders. Runs well on most PCs.",
             L"The PS1's look: 4:3, its own frame rate and menus, drawn sharp. Saves and achievements still work.",
             L"1440p, 16:9, 120 FPS, supersampling and the most detailed riders. Needs a fast PC and a 120 Hz display."};
         swprintf(text,600,L"%ls\nChange it later in Options > Display.",help[selected%3]);return text;}
-    if(page==2&&selected>=21&&selected<=24){const wchar_t*help[]={L"Render resolution, window, aspect ratio and frame rate, plus VSync and low-latency input.",
+    if(page==2&&selected>=21&&selected<=24){const wchar_t*help[]={L"Render resolution, window, aspect ratio and frame rate, plus VSync"
+#ifdef _WIN32
+            L", low-latency input and HDR.",
+#else
+            L" and low-latency input.",
+#endif
             L"Texture filter, texture correction, anti-aliasing and scanlines, plus HD UI, HUD labels and movies.",
             L"Level of detail and draw distance: how far away riders, bikes and traffic stay detailed and visible.",
             L"Bloom, sharpening, colour, vignette and shadow smoothing on the race picture. All off to start; races only."};
         return help[selected-21];}
     if(page==2&&selected==15){int p=current_preset();
-        if(p==PRESET_CUSTOM)return L"Custom: your own mix. Left / Right picks a preset again.\nThe window setting, audio, riders and controls are not changed.";
+        if(p==PRESET_CUSTOM)return L"Custom: your own mix. Left / Right picks a preset again.\n" PRESET_KEEPS;
         /* Built from the preset's values (editable on the Developer page). */
         const int shown[]={0,5,6,3,9,8,11};char s[400];size_t n=(size_t)snprintf(s,sizeof s,"%s: ",tn_preset_names[p]);
         for(int j=0;j<7&&n<sizeof s-60;j++){int k=shown[j];char v[48];tn_preset_text(&tn_live,k,preset_value(p,k),v,sizeof v);
             n+=(size_t)snprintf(s+n,sizeof s-n,k==3?"%sHD UI %s":k==8?"%sdetail %s":k==9?"%santi-aliasing %s":k==11?"%sdraw distance %s":"%s%s",j?", ":"",v);}
-        swprintf(text,600,L"%hs.\nThe window setting, audio, riders and controls are not changed.",s);return text;}
+        swprintf(text,600,L"%hs.\n" PRESET_KEEPS,s);return text;}
     if(page==2){
         /* Rows 0-7 are also on the in-game Display page, where they apply at once. */
         const wchar_t*help[]={L"How sharp the game is drawn, in whole multiples of the PS1 picture.",L"Sharp keeps the PS1's crisp pixels; Smooth blends them; xBR rounds off blocky edges and curves (sky, signs, HUD art) at high resolution.",L"Play in a window or fullscreen. The picture keeps its aspect ratio.",texture_correction==2?L"WARNING: heavy CPU load (holds 60 FPS, not 120). On: steady textures, without the PS1's wobbling and warping, on almost all of the road, scenery and riders.":L"Off: the PS1's original wobbling geometry and warping textures. On: steady textures with no wobble (heavy on the CPU).",L"On: HD lettering, smoothed menus and HUD.\nOff: the game's original look.",L"Larger rider names and race messages. Also in the pause options.",L"Menus and races in 4:3, 16:9 or 21:9: a wider view, original HUD.",L"Real game frames at the original game speed.\n120 FPS needs a 120 Hz+ display and a fast PC.",L"Full-screen movies: original 4:3 frame, or stretched to fill a widescreen display."};
@@ -303,6 +343,7 @@ static const wchar_t*native_help(void){
             else swprintf(text,600,L"How far away riders and bikes keep full detail: from 4x up, all the way. Above Original, cars do too. The PS1 swapped in low-detail models almost at once.\n%ls%ls",model_detail==det_safe()?L"Recommended maximum: holds 60 FPS everywhere. ":L"",enhanced_mode?L"Applies on your next launch.":L"Saved for Enhanced; Original ignores it.");
             return text;}
         /* Rows 16-19: post effects on the race picture (gfx_options.h). */
+        if(selected==25){swprintf(text,600,L"For HDR screens: brighter lights, flames and sky in races. The HUD and menus keep their normal brightness.\n%ls\nAlso in game: Display > Screen.",hdr_help());return text;}
         if(selected==20){swprintf(text,600,L"%lsShadow smoothing: soft edges on the bikes' and riders' shadows instead of the PS1's hard pixel steps.\nRaces only. Also in game: Display > Effects.",rr_shadow_heavy(shadow_mode)?L"WARNING: heavy GPU load. ":L"");return text;}
         if(selected>=16&&selected<20){const int e=selected-16,s=post_fx[e];
             const wchar_t*what[]={L"Bloom: a soft glow around bright areas such as lights and the sky.",L"Sharpening: crisper detail without bright outlines.",
@@ -705,16 +746,34 @@ enum {HIT_NONE,HIT_ROW,HIT_BACK,HIT_REMOVE,HIT_PREV,HIT_NEXT,HIT_FIND,HIT_FOLDER
 /* The selected value row's arrow buttons, recorded while drawing. */
 static int arrow_row=-1;static double arrow_y,arrow_h,arrow_lx,arrow_rx;
 static double list_top(void){return 150;}
-static double list_pitch(void){return page==0?66:page==4?44:58;}
-static double list_height(void){return page==0?56:page==4?38:50;}
-static int list_visible(void){return page==0?7:page==4?9:8;}
+static double list_pitch(void){return page==0?66:page==4||page==KEYS_PAGE?44:58;}
+static double list_height(void){return page==0?56:page==4||page==KEYS_PAGE?38:50;}
+static int list_visible(void){return page==0?7:page==4?9:page==KEYS_PAGE?TN_ROWS:8;}
+/* The keys page: groups 0-1 in the left column, 2-3 in the right one, over the help box. */
+static int keys_group(int k){
+    if(k<0||k>=RR_KEY_ACTIONS)return 1;
+    if(k<4||k==(gamepad_map?10:15))return 0;                          /* riding, with the nitro */
+    if(k==4||k==5||k==6||k==12||k==13)return 2;                       /* fighting */
+    if(gamepad_map?k==14||k==15:k==9||k==10)return 3;
+    return 1;}
 /* Game installation's groups (owner, 17 Dec: "not really like any groupings"): a heading
  * over each run of rows from one group. -1: not grouped. */
 #define LIST_HEAD 34.0
-static int list_group(int r){VRow v;if(page!=4||nat_vp>=0||!view_at(r,&v)||v.item<0)return -1;const char*id=tn_items[v.item].id;
+static int list_group(int r){VRow v;if((page!=4&&page!=1&&page!=KEYS_PAGE)||nat_vp>=0||!view_at(r,&v)||v.item<0)return -1;const char*id=tn_items[v.item].id;
+    if(page==KEYS_PAGE)return keys_group(v.page==1?v.row-5:-1);
+    if(page==1)return !strncmp(id,"player",6)?0:1;
     if(!strcmp(id,"updates")||!strcmp(id,"report"))return 0;if(!strcmp(id,"rr3d_disc")||!strcmp(id,"android_app"))return 1;return 2;}
 static int list_head(int r){int g=list_group(r);return g>=0&&(r==list_first||list_group(r-1)!=g);}
-static double list_row_y(int r){double y=ui.by+list_top()+(r-list_first)*list_pitch();for(int k=list_first;k<=r;k++)if(list_head(k))y+=LIST_HEAD;return y;}
+static const wchar_t*list_head_text(int g){
+    static const wchar_t*const install[]={L"UPDATES AND HELP",L"OPTIONAL EXTRAS",L"GAME FILES"},*const controls_heads[]={L"PLAYERS",L"KEYS AND BUTTONS"};
+    if(page==KEYS_PAGE)return g==0?L"RIDING":g==1?L"VIEW AND MENUS":g==2?L"FIGHTING":gamepad_map?L"STICK BUTTONS":L"MENUS AND SUPER MOVES";
+    return page==1?controls_heads[g]:install[g];}
+/* The keys page has two columns; every other list is one. */
+static int keys_right(int r){return page==KEYS_PAGE&&list_group(r)>=2;}
+static double list_row_x(int r){return ui.cx+(keys_right(r)?604:56);}
+static double list_row_w(int r){return keys_right(r)?620:LIST_W;}
+static double list_row_y(int r){if(page==KEYS_PAGE){int side=keys_right(r);double y=ui.by+list_top();for(int k=0;k<=r;k++)if(keys_right(k)==side)y+=(k<r?list_pitch():0)+(list_head(k)?LIST_HEAD:0);return y;}
+    double y=ui.by+list_top()+(r-list_first)*list_pitch();for(int k=list_first;k<=r;k++)if(list_head(k))y+=LIST_HEAD;return y;}
 static void list_scroll(void){int v=list_visible(),n=row_count();if(selected<list_first)list_first=selected;if(selected>=list_first+v)list_first=selected-v+1;if(list_first>n-v)list_first=n-v;if(list_first<0)list_first=0;}
 static double footer_y(void){return ui.lh-58;}
 static void back_rect(double*r){r[0]=ui.cx+1224-136;r[1]=footer_y()+11;r[2]=136;r[3]=36;}
@@ -731,10 +790,10 @@ static int ui_hit(int px,int py,int*row){
         if(x>=arrow_lx&&x<arrow_lx+28){*row=arrow_row;return HIT_PREV;}
         if(x>=arrow_rx&&x<arrow_rx+28){*row=arrow_row;return HIT_NEXT;}
     }
-    int n=row_count(),v=list_visible();double lx=ui.cx+56;
+    int n=row_count(),v=list_visible();
     for(int i=list_first;i<n&&i<list_first+v;i++){double ry=list_row_y(i);
         if(y<ry||y>=ry+list_height())continue;
-        if(x>=lx&&x<lx+LIST_W){*row=i;return HIT_ROW;}
+        const double lx=list_row_x(i);if(x>=lx&&x<lx+list_row_w(i)){*row=i;return HIT_ROW;}
         if(x>=lx+LIST_W+12&&x<lx+LIST_W+50&&view_is_mod(i)){*row=i;return HIT_REMOVE;}
     }
     return HIT_NONE;
@@ -769,13 +828,33 @@ static int dev_slider(int,int*,int*,int*);
 static int row_slider(int r,int*steps,int*pos,int*safe){if(IS_DEV(page))return dev_slider(r,steps,pos,safe);*steps=det_steps();*pos=model_detail;*safe=det_safe();return 1;}
 static int list_force=-1;   /* draw_list: -1 normal; 0 / 1 every row inactive / active (launcher_motion.h's glide layers) */
 static void mo_save_toast_base(void);static double mo_eased_progress(double);
+/* The keys page: an action on the left, its key as a keycap on the right. */
+static void draw_key_row(int i,const wchar_t*label,const wchar_t*value,int kind,int active,double size){
+    const double x=list_row_x(i),y=list_row_y(i),w=list_row_w(i),h=list_height();VRow v;const int waiting=binding>=0&&view_at(i,&v)&&v.page==1&&v.row-5==binding,unset=!wcscmp(value,L"Not set");
+    if(list_head(i))spaced(list_head_text(list_group(i)),x+2,y-LIST_HEAD+8,w,LIST_HEAD-12,14,FW_SEMIBOLD,C_STEEL,DT_LEFT|DT_BOTTOM|DT_SINGLELINE,1.6);
+    draw_bar(x,y,w,h,active);
+    const double vs=17,arrows=row_is_value(kind)?26:0,kw=fmin(w*.46,fmax(112,text_width(value,vs,FW_SEMIBOLD,0)+30)),kx=x+w-14-arrows-kw,ky=y+5,kh=h-10;
+    fill(kx,ky,kw,kh,waiting?RGBX(170,58,12):RGBX(8,18,46),235);outline(kx,ky,kw,kh,waiting||active?C_WHITE:C_STEEL,waiting||active?230:140);
+    text(value,kx+6,ky,kw-12,kh,vs,FW_SEMIBOLD,waiting?C_WHITE:unset?C_DIM:C_WHITE,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+    if(arrows&&active){arrow_row=i;arrow_y=y;arrow_h=h;arrow_lx=kx-28;arrow_rx=kx+kw;
+        text_shadow(L"<",kx-22,y,16,h,21,FW_SEMIBOLD,C_GOLD,DT_LEFT|DT_VCENTER|DT_SINGLELINE);text_shadow(L">",kx+kw+8,y,16,h,21,FW_SEMIBOLD,C_GOLD,DT_LEFT|DT_VCENTER|DT_SINGLELINE);}
+    text_shadow(label,x+20,y,kx-arrows-(x+24),h,size,FW_SEMIBOLD,active?C_WHITE:C_GOLD,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+}
+/* What the lit action does, under the right column. */
+static void draw_key_help(void){
+    double top=ui.by+list_top();for(int i=0;i<row_count();i++)if(keys_right(i))top=list_row_y(i)+list_pitch();
+    const double x=ui.cx+604,w=620,y=top+10,h=ui.by+150+510-y;if(h<70)return;
+    fill(x+5,y+5,w,h,C_INK,110);fill(x,y,w,h,C_PANEL,200);outline(x,y,w,h,C_STEEL,90);fill(x,y,w,3,C_GOLD,255);
+    text(menu_help(),x+18,y+14,w-36,h-22,18,FW_NORMAL,C_WHITE,DT_LEFT|DT_TOP|DT_WORDBREAK|DT_EDITCONTROL);
+}
 static void draw_list(void){
-    list_scroll();arrow_row=-1;int n=row_count(),v=list_visible();double x=ui.cx+56,size=page==0?30:page==4?23:25;
+    list_scroll();arrow_row=-1;int n=row_count(),v=list_visible();double x=ui.cx+56,size=page==0?30:page==4?23:page==KEYS_PAGE?21:25;
     for(int i=list_first;i<n&&i<list_first+v;i++){
         wchar_t label[160],value[160];int kind=launcher_row(i,label,value,160),active=list_force<0?i==selected:list_force;
+        if(page==KEYS_PAGE){draw_key_row(i,label,value,kind,active,size);continue;}
         double y=list_row_y(i),h=list_height(),right=x+LIST_W-22,vw=0;
-        if(list_head(i)){static const wchar_t*const heads[]={L"UPDATES AND HELP",L"OPTIONAL EXTRAS",L"GAME FILES"};
-            spaced(heads[list_group(i)],x+2,y-LIST_HEAD+8,LIST_W,LIST_HEAD-12,14,FW_SEMIBOLD,C_STEEL,DT_LEFT|DT_BOTTOM|DT_SINGLELINE,1.6);}
+        if(list_head(i)){
+            spaced(list_head_text(list_group(i)),x+2,y-LIST_HEAD+8,LIST_W,LIST_HEAD-12,14,FW_SEMIBOLD,C_STEEL,DT_LEFT|DT_BOTTOM|DT_SINGLELINE,1.6);}
         draw_bar(x,y,LIST_W,h,active);
         uint32_t lc=active?C_WHITE:C_GOLD,vc=active?C_WHITE:C_STEEL;
         if(row_warn)vc=RGBX(226,64,36);   /* heavy step (gfx_options.h): the slider's warning red */
@@ -806,6 +885,7 @@ static void draw_list(void){
         double thumb=th*v/n,pos=(th-thumb)*list_first/(n-v);fill(tx-1,ty+pos,6,thumb,C_GOLD,230);}
 }
 static void draw_card(void){
+    if(page==KEYS_PAGE){draw_key_help();return;}
     double x=ui.cx+604,y=ui.by+150,w=620,h=456;
     fill(x+5,y+5,w,h,C_INK,110);fill(x,y,w,h,C_PANEL,200);outline(x,y,w,h,C_STEEL,90);fill(x,y,w,3,C_GOLD,255);
     if(page==29){lb_draw_chat(x,y,w,h);return;}   /* LB_ROOM_PAGE: the room chat instead of art and help */
@@ -867,7 +947,7 @@ static void draw_footer(void){
 }
 static void draw_toast(void){
     toast_painted=toast_visible();if(!toast_painted)return;
-    double x=ui.cx+56,w=1168,h=36,y=footer_y()-h-12;
+    double x=ui.cx+(page==KEYS_PAGE?604:56),w=page==KEYS_PAGE?620:1168,h=36,y=footer_y()-h-12;   /* the keys page: beside its last row, not over it */
     fill(x+3,y+3,w,h,C_INK,120);fill(x,y,w,h,C_PANEL,235);outline(x,y,w,h,C_STEEL,80);fill(x,y,4,h,C_GOLD,255);
     text(status_text,x+20,y,w-40,h,17,FW_SEMIBOLD,C_GOLD,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
     if(busy){const int known=(busy==2||busy==6)&&build_percent>=0;const double bh=known?6:3;   /* the local build's bar: thicker, it runs for minutes */

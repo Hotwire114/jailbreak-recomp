@@ -43,6 +43,7 @@
  * The recompiled code is continuation-passing: the input handler's symbol is
  * entered again at each continuation inside one frame, so the takeover runs
  * only where the handler really returns (pc = its return address, sp back). */
+#include "ram_range.h"
 #include "netplay_session.h"
 #include "solo_modes.h"
 #include "cpu_state.h"
@@ -74,9 +75,9 @@ namespace {
 constexpr uint32_t CFG=0x8005B2F8,RIDERS=0x8005B3A0,STRIDE=0x448,AI=0x08000000u;
 constexpr int MODE_SKULL=16,MAX_SEATS=8;
 constexpr uint32_t TARGET_RANGE=600;   // attack target search, x/z units (a human punch landed at 116)
-uint32_t rd32(uint32_t a){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(a&0x1FFFFF),4);return v;}
-uint16_t rd16(uint32_t a){uint16_t v;std::memcpy(&v,memory_get_ram_ptr()+(a&0x1FFFFF),2);return v;}
-uint8_t rd8(uint32_t a){return memory_get_ram_ptr()[a&0x1FFFFF];}
+uint32_t rd32(uint32_t a){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(a&RR_RAM_MASK),4);return v;}
+uint16_t rd16(uint32_t a){uint16_t v;std::memcpy(&v,memory_get_ram_ptr()+(a&RR_RAM_MASK),2);return v;}
+uint8_t rd8(uint32_t a){return memory_get_ram_ptr()[a&RR_RAM_MASK];}
 bool ram(uint32_t a){return a>=0x80010000u&&a<0x801FF000u;}
 int target_of(int seat){return 2+2*(seat-2);}
 // Riders currently driven by a seat (for the activity check); 0 = none.
@@ -252,13 +253,13 @@ int own_view_draw(CPUState*c,void*user,uint32_t){
     // Chase camera in slot 0: ours, stepped by the game's dt; kept for the next frame right after the step.
     if(own_cam_rider!=r){   // a fresh chase camera behind this rider, as race init makes one (RASHCDI 0x80067708)
         psx_mod_write_word(fsp+16,0);psx_mod_write_word(fsp+20,1);gcall(c,0x8002F308,0x800125DC,r,CAM0,159,0);psx_mod_write_word(CAM0+0x2C,0);
-        std::memcpy(own_cam,memory_get_ram_ptr()+(CAM0&0x1FFFFF),CAM_SIZE);own_cam_rider=r;}
+        std::memcpy(own_cam,memory_get_ram_ptr()+(CAM0&RR_RAM_MASK),CAM_SIZE);own_cam_rider=r;}
     wr_block(CAM0,own_cam,CAM_SIZE);psx_mod_write_word(CAM0+0x238,r);
     for(uint32_t o=0;o<12;o+=4)psx_mod_write_word(CAM0+0x1D4+o,rd32(CAM0+0xB8+o));
     if(own_dt){gcall(c,0x800881B4,0x800125DC,CAM0,own_dt);
         if((rd32(CAM0+0x224)&0x100)&&gcall(c,0x800A421C,0x800125F8,CAM0))gcall(c,0x80086E1C,0x80012608,CAM0);
         own_dt=0;}
-    std::memcpy(own_cam,memory_get_ram_ptr()+(CAM0&0x1FFFFF),CAM_SIZE);
+    std::memcpy(own_cam,memory_get_ram_ptr()+(CAM0&RR_RAM_MASK),CAM_SIZE);
     psx_mod_counter_add("rr.takeover.ov_camera",1);
     static int stage=-1;if(stage<0){const char*e=std::getenv("RR_OWNVIEW_STAGE");stage=e?std::atoi(e):9;}   // tests: stop after a stage
     if(stage<=1){c->gpr[29]=sp;return 0;}

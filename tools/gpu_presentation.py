@@ -45,7 +45,7 @@ def extend(source, query_reads=False):
     }'''
     if source.count(old)!=1:raise ValueError('Owned window swap interface changed')
     source=source.replace(old,new)
-    source=async_probe(source)
+    source=no_waits(async_probe(source))
     source=image_uploads(source)
     source=sharp_present(source)
     source=text_sdf(source)
@@ -1079,6 +1079,122 @@ def sharp_present(source):
 # reads of the drawn frame get the same treatment through a 32x32 window (24 Oct:
 # 47 syncs a second of 2.6-5.6 ms each, 28% of the game thread at 120 FPS in the
 # pack). Every other read keeps the exact sync.
+# Asking the graphics driver for a setting (glIsEnabled, glGetIntegerv) makes the calling thread wait until the driver's
+# own thread has worked through everything queued so far, and after enough of that NVIDIA's driver stops using its thread
+# at all: nearly half of the drawing thread's work in a race was these waits (29 Dec). This file sets those values itself,
+# so it remembers them. The present thread has its own context: while it runs, nothing is remembered.
+NOWAIT = r'''
+#ifndef __ANDROID__
+static signed char s_rr_cap[4];      /* blend, depth, stencil, scissor: 0 not known, 1 off, 2 on */
+static GLuint s_rr_smask; static int s_rr_smask_ok;
+static inline int rr_cap_at(GLenum c) { return c == GL_BLEND ? 0 : c == GL_DEPTH_TEST ? 1 : c == GL_STENCIL_TEST ? 2 : c == GL_SCISSOR_TEST ? 3 : -1; }
+static inline void rr_gl_enable(GLenum c)  { const int i = rr_cap_at(c); if (i >= 0) s_rr_cap[i] = s_pt_on ? 0 : 2; glEnable(c); }
+static inline void rr_gl_disable(GLenum c) { const int i = rr_cap_at(c); if (i >= 0) s_rr_cap[i] = s_pt_on ? 0 : 1; glDisable(c); }
+static inline void rr_gl_stencil_mask(GLuint m) { s_rr_smask = m; s_rr_smask_ok = !s_pt_on; glStencilMask(m); }
+static int rr_cap_check(void) { static int on = -1; if (on < 0) { const char *e = getenv("RR_CAP_CHECK"); on = e && e[0] == '1'; } return on; }   /* dev: ask as well, and say when wrong */
+static GLboolean rr_gl_is_enabled(GLenum c) {
+    const int i = rr_cap_at(c), known = i >= 0 && !s_pt_on && s_rr_cap[i];
+    if (known && !rr_cap_check()) return s_rr_cap[i] == 2;
+    const GLboolean v = glIsEnabled(c);
+    if (rr_cap_check()) { static unsigned n, bad; n++; if (known && (s_rr_cap[i] == 2) != (v != 0)) bad++; if (n % 2000 == 0) fprintf(stderr, "rr caps: %u asked, %u remembered wrong\n", n, bad); }
+    if (i >= 0 && !s_pt_on) s_rr_cap[i] = v ? 2 : 1;
+    return v;
+}
+static GLint rr_stencil_mask(void) {
+    GLint m = 0x01;
+    if (s_rr_smask_ok && !s_pt_on && !rr_cap_check()) return (GLint)s_rr_smask;
+    glGetIntegerv(GL_STENCIL_WRITEMASK, &m);
+    if (s_rr_smask_ok && !s_pt_on && ((GLuint)m & 0xFFu) != (s_rr_smask & 0xFFu)) fprintf(stderr, "rr caps: stencil mask remembered wrong (%x, is %x)\n", s_rr_smask, (unsigned)m);
+    return m;
+}
+#define glEnable rr_gl_enable
+#define glDisable rr_gl_disable
+#define glIsEnabled rr_gl_is_enabled
+#define glStencilMask rr_gl_stencil_mask
+#else
+static GLint rr_stencil_mask(void) { GLint m = 0x01; glGetIntegerv(GL_STENCIL_WRITEMASK, &m); return m; }
+#endif
+static void rr_peek_exec(int x, int y, int w, int h, uint16_t *out);
+static void rr_context_new(void);   /* a new GL context: nothing is known, no buffer exists */
+'''
+# The sun test's window of pixels (ASYNC_PROBE) was read back on the spot: the drawing thread waited until the graphics
+# card had drawn everything before it, every frame, so on a weak card the two worked in turn instead of side by side.
+# Now the card copies it into a buffer, which is read when the next frame's copy is asked for. The reader takes the newest
+# window that has arrived. Android (no glMapBuffer) reads as before.
+PEEK_LATER = r'''
+enum { RR_PK_EACH = 4, RR_PK_BYTES = RR_WIN * RR_WIN * 2 };
+static struct { GLuint buf; int n, win[RR_PK_EACH]; uint64_t frame; } s_rr_pk[2];
+static int s_rr_pk_cur;
+static void rr_context_new(void) {
+    memset(s_rr_pk, 0, sizeof s_rr_pk);
+#ifndef __ANDROID__
+    memset(s_rr_cap, 0, sizeof s_rr_cap); s_rr_smask_ok = 0;
+#endif
+}
+static void rr_peek_exec(int x, int y, int w, int h, uint16_t *out) {
+    const ptrdiff_t at = (const uint8_t *)out - (const uint8_t *)s_rr_win[0];
+    const int b = at >= 0 && at < (ptrdiff_t)sizeof s_rr_win ? (int)(at / RR_PK_BYTES) : -1;
+#ifndef __ANDROID__
+    if (b >= 0 && w == RR_WIN && h == RR_WIN && p_glMapBuffer && p_glUnmapBuffer && p_glGenBuffers && p_glBufferData && s_raster_ok && s_ctx) {
+        if (s_rr_pk[s_rr_pk_cur].frame != s_pres_seq || !s_rr_pk[s_rr_pk_cur].buf) {   /* a new frame: last frame's copies are here */
+            if (s_rr_pk[s_rr_pk_cur].n) {
+                p_glBindBuffer(0x88EB /* PIXEL_PACK_BUFFER */, s_rr_pk[s_rr_pk_cur].buf);
+                const uint8_t *px = (const uint8_t *)p_glMapBuffer(0x88EB, 0x88B8 /* READ_ONLY */);
+                if (px) {
+                    for (int i = 0; i < s_rr_pk[s_rr_pk_cur].n; i++) {
+                        const int k = s_rr_pk[s_rr_pk_cur].win[i];
+                        memcpy(s_rr_win[k], px + (size_t)i * RR_PK_BYTES, RR_PK_BYTES);
+                        atomic_store_explicit(&s_rr_win_here[k], 1, memory_order_release);
+                    }
+                    p_glUnmapBuffer(0x88EB);
+                }
+                s_rr_pk[s_rr_pk_cur].n = 0;
+            }
+            s_rr_pk_cur ^= 1; s_rr_pk[s_rr_pk_cur].n = 0; s_rr_pk[s_rr_pk_cur].frame = s_pres_seq;
+            if (!s_rr_pk[s_rr_pk_cur].buf) {
+                p_glGenBuffers(1, &s_rr_pk[s_rr_pk_cur].buf);
+                p_glBindBuffer(0x88EB, s_rr_pk[s_rr_pk_cur].buf);
+                p_glBufferData(0x88EB, RR_PK_EACH * RR_PK_BYTES, NULL, 0x88E1 /* STREAM_READ */);
+            }
+            p_glBindBuffer(0x88EB, 0);
+        }
+        if (s_rr_pk[s_rr_pk_cur].n < RR_PK_EACH) {
+            const int i = s_rr_pk[s_rr_pk_cur].n++;
+            s_rr_pk[s_rr_pk_cur].win[i] = b;
+            flush_cpu_upload();
+            rect_add(&s_pack_dirty, x, y, x + w - 1, y + h - 1);
+            pack_flush();
+            coh_record(GL_COH_PEEK, x, y, x + w - 1, y + h - 1);
+            p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_raw_fbo);
+            p_glBindBuffer(0x88EB, s_rr_pk[s_rr_pk_cur].buf);
+            glPixelStorei(GL_PACK_ALIGNMENT, 2);
+            glReadPixels(x, y, w, h, PSXGL_RED_INTEGER, GL_UNSIGNED_SHORT, (void *)((uintptr_t)i * RR_PK_BYTES));
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            p_glBindBuffer(0x88EB, 0);
+            p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+            return;
+        }
+    }
+#endif
+    if (gl_renderer_fbo_peek(x, y, w, h, out) && b >= 0) atomic_store_explicit(&s_rr_win_here[b], 1, memory_order_release);
+}
+/* Asks for window b; read on the spot when nothing is being recorded. */
+static int rr_win_ask(int b, int x, int y) {
+    atomic_store_explicit(&s_rr_win_here[b], 0, memory_order_release);
+    const int later = rth_record_mode();
+    if (!gl_renderer_fbo_peek_deferred(x, y, RR_WIN, RR_WIN, s_rr_win[b])) return 0;
+    if (!later) atomic_store_explicit(&s_rr_win_here[b], 1, memory_order_release);
+    return 1;
+}
+'''
+def no_waits(source):
+    for old, new in (('#include "render_thread.h"\n', '#include "render_thread.h"\n' + NOWAIT),
+                     ('s_ctx = SDL_GL_CreateContext(win);', 's_ctx = SDL_GL_CreateContext(win); rr_context_new();'),
+                     ('(void)gl_renderer_fbo_peek(v[0], v[1], v[2], v[3], (uint16_t *)(uintptr_t)ptr);', 'rr_peek_exec(v[0], v[1], v[2], v[3], (uint16_t *)(uintptr_t)ptr);')):
+        if source.count(old) != 1: raise ValueError('GPU renderer changed: ' + old)
+        source = source.replace(old, new)
+    return source
+
 ASYNC_PROBE = r'''
 extern int rr_ui_in_race(void);
 enum { RR_PROBE_W = 32, RR_WIN = 64 };
@@ -1109,20 +1225,26 @@ static void rr_sync_note(int site, int x, int y) {
         for (int i = 0; i < 8; i++) if (n[i]) fprintf(stderr, "rr sync: site %d syncs=%u (last %d,%d)\n", i, n[i], lx[i], ly[i]);
         fflush(stderr);
     }
-}/* Four windows in a ring, one queued a frame: the game draws into two buffers in
+}
+/* Windows in a ring, one or two queued a frame: the game draws into two buffers in
  * turn, so the pixel it tests sits in the other buffer every other frame and is
- * served from the window of two frames ago (always landed by then). */
-enum { RR_WINS = 8, RR_WIN_PER_FRAME = 3 };
+ * served from the window of two frames ago, or four when that one hasn't arrived. */
+enum { RR_WINS = 16, RR_WIN_PER_FRAME = 3 };
 static uint16_t s_rr_win[RR_WINS][RR_WIN * RR_WIN];
 static int s_rr_win_x[RR_WINS], s_rr_win_y[RR_WINS], s_rr_win_ok[RR_WINS], s_rr_win_on = -1;
 static uint32_t s_rr_win_tick[RR_WINS], s_rr_win_q_tick = ~0u;
+static atomic_int s_rr_win_here[RR_WINS];   /* its pixels have arrived (PEEK_LATER, on the drawing thread) */
 static int s_rr_win_next, s_rr_win_queued;   /* ring slot to fill next; windows queued this frame */
-static uint16_t rr_frame_pixel(int x, int y) {
+/* While the graphics worker draws (gpu_geometry.py rr_gw_side) the read must not wait for it: only a landed window
+ * answers, and the next window's copy goes to the worker, in its turn. */
+static int s_rr_side;
+extern void rr_gw_peek(uint32_t slot, uint32_t yx);
+''' + PEEK_LATER + r'''static uint16_t rr_frame_pixel(int x, int y) {
     if (s_rr_win_on < 0) { const char *e = getenv("RR_ASYNC_PIXEL"); s_rr_win_on = !(e && e[0] == '0'); }
     if (!s_rr_win_on) { rr_sync_note(1, x, y); GL_RT_SYNC("vram_read"); return glb_vram_read(x, y); }
     int best = -1;
     for (int i = 0; i < RR_WINS; i++)   /* the newest window at least two frames old (landed) that holds the pixel */
-        if (s_rr_win_ok[i] && s_rr_tick - s_rr_win_tick[i] >= 2u && x >= s_rr_win_x[i] && x < s_rr_win_x[i] + RR_WIN &&
+        if (s_rr_win_ok[i] && s_rr_tick - s_rr_win_tick[i] >= 2u && atomic_load_explicit(&s_rr_win_here[i], memory_order_acquire) && x >= s_rr_win_x[i] && x < s_rr_win_x[i] + RR_WIN &&
             y >= s_rr_win_y[i] && y < s_rr_win_y[i] + RR_WIN && (best < 0 || s_rr_win_tick[i] - s_rr_win_tick[best] < 0x80000000u))
             best = i;
     uint16_t v;
@@ -1141,11 +1263,24 @@ static uint16_t rr_frame_pixel(int x, int y) {
         if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
         if (x0 > VRAM_W - RR_WIN) x0 = VRAM_W - RR_WIN; if (y0 > VRAM_H - RR_WIN) y0 = VRAM_H - RR_WIN;
         s_rr_win_ok[b] = 0;
-        if (gl_renderer_fbo_peek_deferred(x0, y0, RR_WIN, RR_WIN, s_rr_win[b])) {
+        if (s_rr_side ? (atomic_store(&s_rr_win_here[b], 0), rr_gw_peek((uint32_t)b, (uint32_t)y0 << 16 | (uint32_t)x0), 1) : rr_win_ask(b, x0, y0)) {
             s_rr_win_x[b] = x0; s_rr_win_y[b] = y0; s_rr_win_tick[b] = s_rr_tick; s_rr_win_ok[b] = 1;
         }
     }
     return v;
+}
+int rr_frame_pixel_side(int x, int y, uint16_t *v) {
+    if (!rr_ui_in_race() || y >= 480 || !s_rr_tick || s_rr_win_on <= 0) return 0;
+    for (int k = 0; k < 2; k++) if (y == s_rr_probe_xy[k][1] && x >= s_rr_probe_xy[k][0] && x < s_rr_probe_xy[k][0] + RR_PROBE_W) return 0;
+    int have = 0;
+    for (int i = 0; i < RR_WINS && !have; i++)
+        have = s_rr_win_ok[i] && s_rr_tick - s_rr_win_tick[i] >= 2u && atomic_load_explicit(&s_rr_win_here[i], memory_order_acquire) && x >= s_rr_win_x[i] && x < s_rr_win_x[i] + RR_WIN && y >= s_rr_win_y[i] && y < s_rr_win_y[i] + RR_WIN;
+    if (!have) return 0;
+    s_rr_side = 1; *v = rr_frame_pixel(x, y); s_rr_side = 0;
+    return 1;
+}
+void rr_frame_peek(uint32_t b, uint32_t yx) {   /* on the worker */
+    if (b < RR_WINS && !rr_win_ask((int)b, (int)(yx & 0xFFFFu), (int)(yx >> 16))) s_rr_win_ok[b] = 0;
 }
 static uint16_t rtb_vram_read(int x, int y) {
     for (int k = 0; k < 2; k++) {
@@ -1485,7 +1620,7 @@ in vec2 v_uv; out vec4 o;
 uniform sampler2D u_src; uniform sampler2D u_bloom; uniform sampler2D u_mask;
 uniform vec2 u_rcp; uniform vec4 u_map; uniform vec2 u_vram; uniform int u_use_mask;
 uniform vec4 u_k;      /* bloom strength, sharpness, colour amount, vignette */
-uniform float u_aspect;
+uniform float u_aspect; uniform float u_hdr;   /* how far above white the brightest parts go (HDR screen), 0: not */
 float ui(vec2 uv){
   if (u_use_mask == 0) return 0.0;
   return texture(u_mask, vec2(u_map.x + uv.x * u_map.z, u_map.y + (1.0 - uv.y) * u_map.w) / u_vram).r;
@@ -1510,6 +1645,16 @@ void main(){
     c = clamp(mix(vec3(l), c, 1.0 + u_k.z * (1.0 - (hi - lo))), 0.0, 1.0);
     c = mix(c, c * c * (3.0 - 2.0 * c), 0.35 * u_k.z);
   }
+  /* HDR: the bright end of the picture reaches above white: lamps, flames, signs, sun and shine the most, a wide bright
+     area (sky, a lit wall; the blurred picture of bright parts tells) less, so it doesn't dazzle. The noise hides steps. */
+  if (u_hdr > 0.0) {
+    float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+    float hi = max(c.r, max(c.g, c.b)), b = mix(dot(c, vec3(0.2126, 0.7152, 0.0722)), hi, 0.4) + n / 255.0;
+    vec3 a = texture(u_bloom, v_uv).rgb;
+    float t = smoothstep(0.62, 1.0, b), wide = mix(1.0, 0.3, smoothstep(0.25, 0.85, max(a.r, max(a.g, a.b))));
+    t *= mix(t, 1.0, 0.35) * mix(wide, 1.0, 0.8 * smoothstep(0.94, 1.0, min(c.r, min(c.g, c.b))));   /* pure white: the sun itself */
+    c *= pow(1.0 + u_hdr * t, 1.0 / 2.2);
+  }
   if (u_k.w > 0.0) {
     vec2 q = (v_uv - 0.5) * vec2(u_aspect, 1.0);
     float r = length(q) / length(vec2(u_aspect, 1.0) * 0.5);
@@ -1525,6 +1670,7 @@ RR_POST_FX = r'''
 extern int rr_ui_in_race(void);
 extern int rr_showroom_hud_off(void);   /* showroom.cpp: Rider look / photo mode, no HUD on screen */
 static int s_rr_fx[4], s_rr_fx_on;   /* bloom, sharpen, colour, vignette: 0 off, 1 light, 2 strong */
+#define RR_FX_ANY (s_rr_fx_on || s_rr_hdr_lift > 0.0f)   /* or an HDR screen's bright parts (hdr_output) */
 void gl_renderer_rr_post_set(int bloom, int sharpen, int colour, int vignette) {
     GL_RT_SYNC("rr_post");
     const int v[4] = { bloom, sharpen, colour, vignette };
@@ -1564,7 +1710,7 @@ static void rr_uim_sprite(const int *xs, const int *ys, const int *us, const int
         if (ys[i] < ys[c]) c = i; if (ys[i] > ys[d]) d = i;
     }
     const int x0 = xs[a], x1 = xs[b], y0 = ys[c], y1 = ys[d];
-    if (x1 <= x0 || y1 <= y0 || (long)(x1 - x0) * (y1 - y0) >= 160 * 120) return;
+    if (x1 <= x0 || y1 <= y0 || (long)(x1 - x0) * (y1 - y0) >= 160 * 120 || (!s_semi_en && x1 - x0 >= 160)) return;
     s_rr_sprite = 2;
     const int depth = (texpage >> 7) & 3, px = (texpage & 15) * 64, py = ((texpage >> 4) & 1) * 256;
     const float du = (float)(us[b] - us[a]) / (float)(x1 - x0), dv = (float)(vs[d] - vs[c]) / (float)(y1 - y0);
@@ -1584,13 +1730,22 @@ static void rr_uim_sprite(const int *xs, const int *ys, const int *us, const int
     }
 }
 /* Every primitive's clipped box (mark_prim_dirty). */
-static void rr_uim_prim(int x0, int y0, int x1, int y1) {
+static void rr_uim_prim(int x0, int y0, int x1, int y1, int textured) {
     const int sprite = s_rr_sprite;
     s_rr_sprite = 0;
-    if (!s_rr_fx_on || x1 < x0 || y1 < y0 || sprite == 2) return;
+    if (!RR_FX_ANY || x1 < x0 || y1 < y0 || sprite == 2) return;
     const long area = (long)(x1 - x0 + 1) * (long)(y1 - y0 + 1);
     const int ui = sprite || s_rr_tri || s_rr_text;
-    if (ui && area >= 160 * 120) return;              /* overlay panels, fades, the pause dim */
+    /* Overlay panels, fades and the pause dim are see-through. A solid picture this big is the scene: split screen's sky, drawn like a HUD piece. */
+    if (ui && (area >= 160 * 120 || (!s_semi_en && x1 - x0 >= 160))) {
+        if (!s_semi_en) rr_uim_mark(x0, y0, x1, y1, 0);
+        return;
+    }
+    /* A small piece wholly on the HUD is the HUD's too (its arrows are plain triangles): the world, drawn before it, has cleared it. */
+    if (!ui && !textured && s_rr_uim_tiles && area <= 24 * 24 && x0 >= 0 && y0 >= 0 && x1 < VRAM_W && y1 < VRAM_H) {
+        const uint8_t *a = &s_rr_uim[(size_t)y0 * VRAM_W], *b = &s_rr_uim[(size_t)y1 * VRAM_W];
+        if (a[x0] && a[x1] && b[x0] && b[x1] && s_rr_uim[(size_t)((y0 + y1) >> 1) * VRAM_W + ((x0 + x1) >> 1)]) return;
+    }
     rr_uim_mark(x0, y0, x1, y1, ui ? 0xFF : 0);
 }
 static void rr_uim_fill(int x, int y, int w, int h) {
@@ -1599,11 +1754,11 @@ static void rr_uim_fill(int x, int y, int w, int h) {
 '''+_cstr('RR_FX_BRIGHT_FS', RR_FX_BRIGHT)+_cstr('RR_FX_BLUR_FS', RR_FX_BLUR)+_cstr('RR_FX_FINAL_FS', RR_FX_FINAL)+r'''
 static GLuint s_rr_fx_prog[3], s_rr_fx_src, s_rr_fx_mask, s_rr_fx_bt[2], s_rr_fx_fbo[2];
 static int s_rr_fx_sw, s_rr_fx_sh, s_rr_fx_bw, s_rr_fx_bh, s_rr_fx_failed;
-enum { RR_FX_U = 11 };
+enum { RR_FX_U = 12 };
 static GLint s_rr_fx_u[3][RR_FX_U];
 static const char *const s_rr_fx_names[RR_FX_U] = { "u_src", "u_bloom", "u_mask", "u_rcp", "u_map", "u_vram",
-                                                    "u_use_mask", "u_k", "u_dir", "u_uv_rect", "u_aspect" };
-enum { RU_SRC, RU_BLOOM, RU_MASK, RU_RCP, RU_MAP, RU_VRAM, RU_USE, RU_K, RU_DIR, RU_UV, RU_ASPECT };
+                                                    "u_use_mask", "u_k", "u_dir", "u_uv_rect", "u_aspect", "u_hdr" };
+enum { RU_SRC, RU_BLOOM, RU_MASK, RU_RCP, RU_MAP, RU_VRAM, RU_USE, RU_K, RU_DIR, RU_UV, RU_ASPECT, RU_HDR };
 static void rr_fx_release(void) {
     memset(s_rr_fx_prog, 0, sizeof s_rr_fx_prog); s_rr_fx_src = s_rr_fx_mask = 0;
     memset(s_rr_fx_bt, 0, sizeof s_rr_fx_bt); memset(s_rr_fx_fbo, 0, sizeof s_rr_fx_fbo);
@@ -1650,7 +1805,7 @@ static uint32_t s_rr_fx_n;
 static uint64_t rr_fx_clock(int on) { if (!on) return 0; glFinish(); return SDL_GetPerformanceCounter(); }
 #endif
 static void rr_post_apply(int path, int dx, int dy, int w, int h, int lx, int ly, int lw, int lh) {
-    if (!s_rr_fx_on || path != GL_PRES_VRAM || !s_ctx || s_rr_fx_failed) return;
+    if (!RR_FX_ANY || path != GL_PRES_VRAM || !s_ctx || s_rr_fx_failed) return;
     /* The programs are built before the race (menus, loading), not on its
      * first frame, where building them stalled the picture and the sound. */
     if (!rr_ui_in_race()) { if (!s_rr_fx_prog[2]) (void)rr_fx_ready(); return; }
@@ -1692,7 +1847,7 @@ static void rr_post_apply(int path, int dx, int dy, int w, int h, int lx, int ly
     const float map[4] = { (float)dx, (float)dy, (float)w, (float)h };
     p_glBindVertexArray(s_present_vao);
     /* Bloom: bright pass at a quarter size, blurred twice. */
-    if (s_rr_fx[0]) {
+    if (s_rr_fx[0] || s_rr_hdr_lift > 0.0f) {
         const int bw = lw / 4 > 1 ? lw / 4 : 1, bh = lh / 4 > 1 ? lh / 4 : 1;
         p_glActiveTexture(PSXGL_TEXTURE0 + 1);
         if (!s_rr_fx_bt[0] || s_rr_fx_bw != bw || s_rr_fx_bh != bh) {
@@ -1747,6 +1902,7 @@ static void rr_post_apply(int path, int dx, int dy, int w, int h, int lx, int ly
     p_glUniform1i(s_rr_fx_u[2][RU_USE], use_mask);
     p_glUniform4f(s_rr_fx_u[2][RU_K], bloom[s_rr_fx[0]], sharp[s_rr_fx[1]], colour[s_rr_fx[2]], vignette[s_rr_fx[3]]);
     p_glUniform1f(s_rr_fx_u[2][RU_ASPECT], (float)lw / (float)lh);
+    p_glUniform1f(s_rr_fx_u[2][RU_HDR], s_rr_hdr_lift);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     p_glBindVertexArray(0);
     p_glUseProgram(0);
@@ -1780,11 +1936,14 @@ def post_effects(source):
     sub('        post_aa_apply(lx, ly, lw, lh);\n',
         '        post_aa_apply(lx, ly, lw, lh);\n    rr_post_apply(path, dx, dy, w, h, lx, ly, lw, lh);\n','Present record post pass')
     sub('    rr_img_clear(x0, y0, x1, y1);\n    if (s_out_scale > 1)',
-        '    rr_img_clear(x0, y0, x1, y1);\n    rr_uim_prim(x0, y0, x1, y1);\n    if (s_out_scale > 1)','Primitive mask interface')
+        '    rr_img_clear(x0, y0, x1, y1);\n    rr_uim_prim(x0, y0, x1, y1, textured);\n    if (s_out_scale > 1)','Primitive mask interface')
     sub('    const int untracked=(lim && !s_projected_uv_valid) || (!s_pc_valid && !s_pq_valid) || s_rr_tri;\n',
         '    const int untracked=(lim && !s_projected_uv_valid) || (!s_pc_valid && !s_pq_valid) || s_rr_tri;\n'
-        '    s_rr_sprite = lim != NULL;   /* GP0 sprite / textured rectangle */\n'
-        '    if (lim && s_rr_fx_on && rr_ui_in_race()) rr_uim_sprite(xs, ys, us, vs, texpage, clut_x, clut_y);\n','Sprite tag interface')
+        '    const int hud = lim != NULL && clut_y < VRAM_H;   /* a palette of our own (rr_own_colours) is a rider: never the HUD, nor in VRAM */\n'
+        '    const int glow = (s_rr_hdr_lift > 0.0f && (semi == 1 || semi == 3))   /* added light (the sun, flares): the scene, for an HDR screen */\n'
+        '                  || (semi < 0 && (texpage & 0x19F) == 0x096);   /* split screen\'s skyline: the only art on that page */\n'
+        '    s_rr_sprite = hud && !glow;   /* GP0 sprite / textured rectangle */\n'
+        '    if (hud && !glow && RR_FX_ANY && rr_ui_in_race()) rr_uim_sprite(xs, ys, us, vs, texpage, clut_x, clut_y);\n','Sprite tag interface')
     sub('        if (!k) gpu_triangle(x,   y,   c, x+w, y,   c, x,   y+h, c, semi);\n',
         '        s_rr_sprite = 1;   /* GP0 flat rectangle */\n'
         '        if (!k) gpu_triangle(x,   y,   c, x+w, y,   c, x,   y+h, c, semi);\n','Flat rect tag interface')
@@ -1999,7 +2158,7 @@ static void rr_shadow_flush(void) {
          * to them, so the check skips only (stencil & 3) == 1, pixels masked
          * by anything else. */
         GLint wmask = 0x01;
-        glGetIntegerv(GL_STENCIL_WRITEMASK, &wmask);
+        wmask = rr_stencil_mask();
         hr_begin(1);
         if (!same) { glStencilMask(0x02); glClearStencil(0); glClear(GL_STENCIL_BUFFER_BIT); }
         p_glBindVertexArray(s_geo_vao);
@@ -2133,7 +2292,243 @@ def shadow_smoothing(source):
     sub('static void glb_copy_rect(int sx,int sy,int dx,int dy,int w,int h){\n    rr_shadow_flush();\n','static void glb_copy_rect(int sx,int sy,int dx,int dy,int w,int h){\n    rr_shadow_flush(); rr_shadow_end_frame();\n','Copy shadow end interface')
     return source
 
+# One record for a world polygon, written to the batch in one go: poly_fast.h (28 Dec 2026).
+def poly_records(source):
+    def sub(old,new,what):
+        nonlocal source
+        if source.count(old)!=1:raise ValueError(what+' changed')
+        source=source.replace(old,new)
+    sub('RTH_DEPTH, RTH_HD_NOTE','RTH_DEPTH, RTH_HD_NOTE, RTH_RR_POLY','Polygon record interface')
+    sub('static void gpu_textured_triangle(const int *xs, const int *ys,\n                                  const int *us',
+        'static int s_rr_pchk_n; static void rr_poly_compare(const float *v, int depth, int filter);\n'
+        'static void gpu_textured_triangle(const int *xs, const int *ys,\n                                  const int *us','Polygon check declaration')
+    sub("        pgxp_tri_log_tri('T', tdmode, semi, &s_tb[s_tb_n * TEXV], TEXV);\n",
+        "        if (s_rr_pchk_n) rr_poly_compare(&s_tb[s_tb_n * TEXV], tdmode, filter);\n"
+        "        pgxp_tri_log_tri('T', tdmode, semi, &s_tb[s_tb_n * TEXV], TEXV);\n",'Polygon check interface')
+    # Two open batches (poly_fast.h, RR_POLY_BATCH): the earlier one is drawn first, by the same code.
+    sub('static float s_tb[TEXBATCH_MAXV * TEXV];\nstatic int   s_tb_n = 0;                    /* verts queued */\n',
+        'static float s_tb_mem[TEXBATCH_MAXV * TEXV], *s_tb = s_tb_mem;\nstatic int   s_tb_n = 0;                    /* verts queued */\n','Open batch interface')
+    sub('static uint64_t s_batch_total = 0, s_batch_reason[8];\n',
+        'static uint64_t s_batch_total = 0, s_batch_reason[8];\n#define RR_POLY_BATCH\n#include "poly_fast.h"\n','Two batches interface')
+    sub('static void flush_tex_batch_impl(void) {\n    if (s_tb_n == 0) return;\n    rr_shadow_flush();','static void rr_tb_draw(void) {\n    if (s_tb_n == 0) return;\n    rr_shadow_flush();','Batch drawing interface')
+    sub('    if (--s_cw_flush_depth == 0) s_cw_flush_ms += cw_ms() - cw_t0;\n}\n',
+        '    if (--s_cw_flush_depth == 0) s_cw_flush_ms += cw_ms() - cw_t0;\n}\n'
+        'static void rr_tb_draw_earlier(void) {\n'
+        '    if (!s_ta_n) return;\n'
+        '    float *const later = s_tb; const int n = s_tb_n, depth = s_tb_depth;\n'
+        '    s_tb = s_ta; s_tb_n = s_ta_n; s_tb_depth = s_ta_depth; s_ta_n = 0;\n'
+        '    rr_tb_draw();\n'
+        '    s_tb = later; s_tb_n = n; s_tb_depth = depth;\n'
+        '}\n'
+        'static void flush_tex_batch_impl(void) { rr_tb_draw_earlier(); rr_tb_draw(); }\n','Batch flush interface')
+    sub('            else if (tdmode != s_tb_depth) reason = 7;\n        }\n',
+        '            else if (tdmode != s_tb_depth && (!rr_tb_two || s_mask_check || gate)) reason = 7;\n        }\n','Depth change interface')
+    sub('        float *vp = &s_tb[s_tb_n * TEXV];\n','        float *const slot = rr_tb_slot(tdmode), *vp = slot;\n','Batch slot interface')
+    sub('            float *t0 = &s_tb[s_tb_n * TEXV];\n','            float *t0 = slot;\n','Batch slot depth interface')
+    sub("        if (s_rr_pchk_n) rr_poly_compare(&s_tb[s_tb_n * TEXV], tdmode, filter);\n        pgxp_tri_log_tri('T', tdmode, semi, &s_tb[s_tb_n * TEXV], TEXV);\n        s_tb_n += 3;\n",
+        "        if (s_rr_pchk_n) rr_poly_compare(slot, tdmode, filter);\n        pgxp_tri_log_tri('T', tdmode, semi, slot, TEXV);\n        rr_tb_add(slot, tdmode);\n",'Batch count interface')
+    sub('static void gl_rth_exec(void *user, const RtCmd *c, const void *payload) {\n',
+        '#define RR_POLY_RENDER\n#include "poly_fast.h"\n'
+        'static __attribute__((noinline)) void gl_rth_exec_all(void *user, const RtCmd *c, const void *payload) {\n','Replay interface')
+    sub('static void gl_rth_ctx(void *user, int current) {\n',
+        'static void gl_rth_exec(void *user, const RtCmd *c, const void *payload) {\n'
+        '    if (c->op != RTH_RR_POLY) { gl_rth_exec_all(user, c, payload); return; }\n'
+        '    if (!s_rthf_open && (atomic_load_explicit(&s_rthf_want, memory_order_relaxed) || s_fg_on)) rthf_begin();\n'
+        '    s_rthx_prim = s_rthx_tagged = s_rthx_backdrop = 0;\n'
+        '    rr_poly_exec((const RrPoly *)payload, c->flags & 1);\n'
+        '}\n'
+        'static void gl_rth_ctx(void *user, int current) {\n','Replay context interface')
+    return source
+
+# Rider colours of our own (28 Dec 2026): 24 palettes of 128 colours in rows under the PS1's 512 of the raw picture memory, where no
+# game texture or upload can reach them. rr_own_colours (game thread) sets one; it is drawn with once rr_own_colours_ready says so.
+def own_colours(source):
+    def sub(old,new,what):
+        nonlocal source
+        if source.count(old)!=1:raise ValueError(what+' changed')
+        source=source.replace(old,new)
+    sub('static void bind_textured_resources(GLuint source, GLuint palette, GLuint hd) {\n',
+        '#define RR_OWN_ROWS 8\n'
+        'static uint16_t s_rr_own[RR_OWN_ROWS * VRAM_W];\n'
+        'static atomic_uint s_rr_own_want, s_rr_own_have;\n'
+        'void rr_own_colours(int i, const uint16_t *pal) {\n'
+        '    if (i < 0 || i >= 3 * RR_OWN_ROWS) return;\n'
+        '    uint16_t *to = s_rr_own + (size_t)(i / 3) * VRAM_W + 640 + 128 * (i % 3);\n'
+        '    if (memcmp(to, pal, 256)) { memcpy(to, pal, 256); atomic_fetch_add(&s_rr_own_want, 1u); }\n'
+        '}\n'
+        'int rr_own_colours_ready(void) { return s_raster_ok && gr_backend() == GR_BACKEND_OPENGL && atomic_load(&s_rr_own_have) == atomic_load(&s_rr_own_want); }\n'
+        'static __attribute__((noinline)) void rr_own_upload(void) {\n'
+        '    const unsigned want = atomic_load(&s_rr_own_want);\n'
+        '    p_glActiveTexture(PSXGL_TEXTURE0);\n'
+        '    glBindTexture(GL_TEXTURE_2D, s_raw_tex);\n'
+        '    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, VRAM_H, VRAM_W, RR_OWN_ROWS, PSXGL_RED_INTEGER, GL_UNSIGNED_SHORT, s_rr_own);\n'
+        '    atomic_store(&s_rr_own_have, want);\n'
+        '}\n'
+        'static void bind_textured_resources(GLuint source, GLuint palette, GLuint hd) {\n'
+        '    if (atomic_load_explicit(&s_rr_own_have, memory_order_relaxed) != atomic_load_explicit(&s_rr_own_want, memory_order_relaxed)) rr_own_upload();\n','Own colours interface')
+    sub('    s_raw_tex     = make_tex(PSXGL_R16UI, VRAM_W, VRAM_H, PSXGL_RED_INTEGER, GL_UNSIGNED_SHORT);\n',
+        '    s_raw_tex     = make_tex(PSXGL_R16UI, VRAM_W, VRAM_H + RR_OWN_ROWS, PSXGL_RED_INTEGER, GL_UNSIGNED_SHORT);\n'
+        '    atomic_store(&s_rr_own_have, atomic_load(&s_rr_own_want) ^ 0x80000000u);   /* a new one: ours again */\n','Own colours texture')
+    sub('    "int palette_at(int x, int y){\\n"\n    "  ivec2 p = ivec2(x & 1023, y & 511);\\n"\n',
+        '    "int palette_at(int x, int y){\\n"\n    "  ivec2 p = ivec2(x & 1023, y < 512 ? y & 511 : y);   /* past 512: our own rows */\\n"\n','Palette lookup')
+    sub('    } else if (s_hd_native_authority && !s_selected_bank_tex) {\n','    } else if (s_hd_native_authority && !s_selected_bank_tex && clut_y < VRAM_H) {\n','Texture pack lookup')
+    return source
+
+# The graphics worker (gpu_geometry.py) records draws too. The game thread must not take the context while it does (28 Dec 2026:
+# a race stopped for good, the game thread waiting for a worker that had lost it). And glGetError answers with an error for ever
+# where there is no context: the loops that throw old errors away end after 64.
+def worker_first(source):
+    old='static void gl_rth_acquire(const char *reason) {\n    if (!s_rth_on || rt_on_render_thread() || rt_held()) return;\n'
+    if source.count(old)!=1:raise ValueError('Taking the graphics context changed')
+    source=source.replace(old,'static void gl_rth_acquire(const char *reason) {\n    if (!s_rth_on || rt_on_render_thread()) return;\n'
+        '    { extern void rr_gw_sync(const char *); rr_gw_sync(reason); }\n    if (rt_held()) return;\n')
+    loop='while (glGetError() != GL_NO_ERROR) {}'
+    if source.count(loop)!=7:raise ValueError('Old error loops changed')
+    return source.replace(loop,'for (int old_ = 0; old_ < 64 && glGetError() != GL_NO_ERROR; old_++) {}')
+
+# HDR output (30 Dec 2026, owner; hdr_output.cpp has the Windows side). While it is open the window's picture is ours, 16-bit
+# float, as the present thread's slots stand in for it: every bind of framebuffer 0 lands on it, so all that is drawn or read
+# there (effects, overlays, held frames) works unchanged. In it 1.0 is ordinary white; only the race picture's bright parts go
+# above (RR_FX_FINAL's last step), never the HUD or menus. The swap turns it into light for the screen. Off: nothing here runs.
+RR_HDR_FS = r'''
+#version 330
+in vec2 v_uv; out vec4 o;
+uniform sampler2D u_src; uniform vec4 u_h;   /* the screen shows HDR; ordinary white; the screen's top above it */
+void main(){
+  vec3 c = max(texture(u_src, v_uv).rgb, vec3(0.0));
+  if (u_h.x < 0.5) {   /* an ordinary screen: Windows turns this back into the very same values */
+    c = min(c, vec3(1.0));
+    c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+  } else {             /* 2.2, as ordinary screens show it: Windows' own curve for ordinary programs greys the shadows */
+    c = pow(c, vec3(2.2));
+    float m = max(c.r, max(c.g, c.b));
+    if (m > u_h.z) c *= u_h.z / m;
+    c *= u_h.y;
+  }
+  o = vec4(c, 1.0);
+}
+'''
+RR_HDR = _cstr('RR_HDR_FS', RR_HDR_FS)+r'''
+static GLuint s_rr_hdr_tex, s_rr_hdr_rb, s_rr_hdr_fbo, s_rr_hdr_out, s_rr_hdr_prog;
+static int s_rr_hdr_w, s_rr_hdr_h;
+static GLint s_rr_hdr_u[3];
+unsigned rr_window_fbo(void) { return s_rr_hdr_on ? rr_hdr_target_fbo() : 0; }   /* what the window's picture is drawn in */
+static GLuint rr_hdr_target_fbo(void) {
+    int ww = 0, wh = 0;
+    SDL_GL_GetDrawableSize(s_win, &ww, &wh);
+    if (ww < 1) ww = 1;
+    if (wh < 1) wh = 1;
+    if (s_rr_hdr_fbo && s_rr_hdr_w == ww && s_rr_hdr_h == wh) return s_rr_hdr_fbo;
+    GLint tex = 0, rb = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    glGetIntegerv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &rb);
+    if (s_rr_hdr_fbo) {
+        p_glDeleteFramebuffers(1, &s_rr_hdr_fbo);
+        p_glDeleteRenderbuffers(1, &s_rr_hdr_rb);
+        glDeleteTextures(1, &s_rr_hdr_tex);
+    }
+    s_rr_hdr_tex = make_tex(0x881A /* GL_RGBA16F */, ww, wh, GL_RGBA, GL_FLOAT);
+    p_glGenRenderbuffers(1, &s_rr_hdr_rb);
+    p_glBindRenderbuffer(PSXGL_RENDERBUFFER, s_rr_hdr_rb);
+    p_glRenderbufferStorage(PSXGL_RENDERBUFFER, PSXGL_DEPTH24_STENCIL8, ww, wh);
+    p_glGenFramebuffers(1, &s_rr_hdr_fbo);
+    p_glBindFramebuffer_raw(PSXGL_FRAMEBUFFER, s_rr_hdr_fbo);
+    p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_rr_hdr_tex, 0);
+    p_glFramebufferRenderbuffer(PSXGL_FRAMEBUFFER, PSXGL_DEPTH_STENCIL_ATTACHMENT, PSXGL_RENDERBUFFER, s_rr_hdr_rb);
+    if (p_glCheckFramebufferStatus(PSXGL_FRAMEBUFFER) != PSXGL_FRAMEBUFFER_COMPLETE) fprintf(stdout, "rr-hdr: the picture is incomplete\n");
+    glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+    p_glBindRenderbuffer(PSXGL_RENDERBUFFER, (GLuint)rb);
+    s_rr_hdr_w = ww; s_rr_hdr_h = wh;
+    return s_rr_hdr_fbo;
+}
+static void rr_hdr_release(void) {   /* the context is gone, and its objects with it */
+    s_rr_hdr_tex = s_rr_hdr_rb = s_rr_hdr_fbo = s_rr_hdr_out = s_rr_hdr_prog = 0;
+    s_rr_hdr_w = s_rr_hdr_h = s_rr_hdr_on = 0; s_rr_hdr_lift = 0.0f;
+}
+/* The finished picture to the screen. 0: it can't be shown this way any more. */
+static int rr_hdr_swap(void) {
+    const GLuint from = rr_hdr_target_fbo(), to = rr_hdr_lock(s_rr_hdr_w, s_rr_hdr_h);
+    (void)from;
+    if (!to) return 0;
+    if (!s_rr_hdr_prog) {
+        s_rr_hdr_prog = build_program(PRESENT_VS, RR_HDR_FS);
+        if (!s_rr_hdr_prog) { (void)rr_hdr_show(0); return 0; }
+        s_rr_hdr_u[0] = p_glGetUniformLocation(s_rr_hdr_prog, "u_src");
+        s_rr_hdr_u[1] = p_glGetUniformLocation(s_rr_hdr_prog, "u_h");
+        s_rr_hdr_u[2] = p_glGetUniformLocation(s_rr_hdr_prog, "u_uv_rect");
+    }
+    const GLboolean blend = glIsEnabled(GL_BLEND);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    if (!s_rr_hdr_out) p_glGenFramebuffers(1, &s_rr_hdr_out);
+    p_glBindFramebuffer_raw(PSXGL_FRAMEBUFFER, s_rr_hdr_out);
+    p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, to, 0);   /* every time: a new texture can have the old one's number */
+    glViewport(0, 0, s_rr_hdr_w, s_rr_hdr_h);
+    p_glActiveTexture(PSXGL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s_rr_hdr_tex);
+    p_glUseProgram(s_rr_hdr_prog);
+    p_glUniform1i(s_rr_hdr_u[0], 0);
+    p_glUniform4f(s_rr_hdr_u[1], s_rr_hdr_v[0], s_rr_hdr_v[1], s_rr_hdr_v[2], 0.0f);
+    p_glUniform4f(s_rr_hdr_u[2], 0.0f, 0.0f, 1.0f, 1.0f);   /* the first row is the top one there */
+    p_glBindVertexArray(s_present_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    p_glBindVertexArray(0);
+    p_glUseProgram(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (blend) glEnable(GL_BLEND);
+    const int shown = rr_hdr_show(s_swap_interval);
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+    return shown;
+}
+/* Between two frames: open it, take the screen's values, or go back to the window. */
+static void rr_hdr_between(int broken) {
+    const int on = !broken && !s_pt_on && s_ctx && s_raster_ok && rr_hdr_open(s_win);
+    if (on) { rr_hdr_levels(s_rr_hdr_v); s_rr_hdr_lift = s_rr_hdr_v[3]; } else s_rr_hdr_lift = 0.0f;
+    if (on == s_rr_hdr_on) return;
+    GLint d = 0, r = 0;
+    glGetIntegerv(0x8CA6 /* DRAW_FRAMEBUFFER_BINDING */, &d);
+    glGetIntegerv(0x8CAA /* READ_FRAMEBUFFER_BINDING */, &r);
+    const GLint was = s_rr_hdr_on ? (GLint)s_rr_hdr_fbo : 0;
+    s_rr_hdr_on = on;
+    if (d == was) p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+    if (r == was) p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+}
+'''
+def hdr_output(source):
+    def sub(old,new,what,count=1):
+        nonlocal source
+        if source.count(old)!=count:raise ValueError(what+' changed')
+        source=source.replace(old,new)
+    sub('static GLuint pt_target_fbo(void);\nstatic void APIENTRY gl_bind_fb_redirect(GLenum target, GLuint fb) {\n    if (fb == 0 && s_pt_on) fb = pt_target_fbo();\n',
+        'static GLuint pt_target_fbo(void);\n'
+        '/* HDR output (gpu_presentation.py hdr_output): hdr_output.cpp, and what the drawing knows of it. */\n'
+        'extern int rr_hdr_open(SDL_Window *w), rr_hdr_show(int interval);\n'
+        'extern unsigned rr_hdr_lock(int w, int h);\n'
+        'extern void rr_hdr_levels(float *v), rr_hdr_close(void);\n'
+        'static int s_rr_hdr_on; static float s_rr_hdr_v[4], s_rr_hdr_lift;\n'
+        'static GLuint rr_hdr_target_fbo(void);\n'
+        'static void rr_hdr_release(void);\n'
+        'static void APIENTRY gl_bind_fb_redirect(GLenum target, GLuint fb) {\n    if (fb == 0 && s_pt_on) fb = pt_target_fbo();\n'
+        '    else if (fb == 0 && s_rr_hdr_on) fb = rr_hdr_target_fbo();\n','HDR window interface')
+    sub('glReadBuffer(s_pt_on ? PSXGL_COLOR_ATTACHMENT0 : GL_BACK);','glReadBuffer(s_pt_on || s_rr_hdr_on ? PSXGL_COLOR_ATTACHMENT0 : GL_BACK);','HDR probe interface')
+    sub('glReadBuffer(s_pt_on?PSXGL_COLOR_ATTACHMENT0:GL_BACK);','glReadBuffer(s_pt_on||s_rr_hdr_on?PSXGL_COLOR_ATTACHMENT0:GL_BACK);','HDR copy interface')
+    sub('    if (s_hold_tw == w && s_hold_th == h)\n        return;\n    glBindTexture(GL_TEXTURE_2D, s_hold_tex);\n',
+        '    static int hdr;   /* a held frame keeps what is above white */\n'
+        '    if (s_hold_tw == w && s_hold_th == h && hdr == s_rr_hdr_on)\n        return;\n    hdr = s_rr_hdr_on;\n    glBindTexture(GL_TEXTURE_2D, s_hold_tex);\n','HDR held frame')
+    sub('    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE,\n                 NULL);\n    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_hold_fbo);\n',
+        '    glTexImage2D(GL_TEXTURE_2D, 0, hdr ? 0x881A /* GL_RGBA16F */ : GL_RGBA8, w, h, 0, GL_RGBA, hdr ? GL_FLOAT : GL_UNSIGNED_BYTE,\n                 NULL);\n    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_hold_fbo);\n','HDR held picture')
+    anchor='/* The one owned swap call: the composing thread\'s (direct) or the present\n * thread\'s. */\nstatic void gl_window_swap(void) {\n'
+    sub(anchor,RR_HDR+anchor,'HDR swap anchor')
+    sub('        SDL_GL_SwapWindow(s_win);\n    }\n',
+        '        int broken = 0;\n'
+        '        if (s_rr_hdr_on && !(broken = !rr_hdr_swap())) {}\n'
+        '        else SDL_GL_SwapWindow(s_win);\n'
+        '        if (!s_pt_on) rr_hdr_between(broken);\n    }\n','HDR swap interface')
+    sub('        ensure_cpu();\n        SDL_GL_DeleteContext(s_ctx); s_ctx = NULL;\n','        ensure_cpu();\n        rr_hdr_close();\n        SDL_GL_DeleteContext(s_ctx); s_ctx = NULL;\n','HDR close interface')
+    sub('    rr_fx_release();\n    rr_sh_release();\n','    rr_fx_release();\n    rr_sh_release();\n    rr_hdr_release();\n','HDR release interface')
+    return source
+
 # Run last, once every recipe above is defined (the public installer runs this file as a script).
 if __name__=='__main__':
     import pathlib,sys
-    pathlib.Path(sys.argv[2]).write_text(extend(pathlib.Path(sys.argv[1]).read_text()))
+    pathlib.Path(sys.argv[2]).write_text(hdr_output(worker_first(own_colours(poly_records(extend(pathlib.Path(sys.argv[1]).read_text()))))))

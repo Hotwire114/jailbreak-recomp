@@ -11,6 +11,13 @@ int solo_overlay(int ww,int wh,const uint32_t**pixels,int*w,int*h,int*x,int*y,in
 // Random riders (rider_enhancements.cpp): one field for a whole series (seed), 0 = new each race;
 // a seat's name (string id, 0 if none yet).
 void random_series(uint64_t seed);
+bool time_trial();      // the race is a Time Trial: no quick resume in it
+int solo_mode();        // what a quick resume slot is for: the mode, and Big Game's level in tens (0: none of these modes)
+void solo_loaded(int kos,int races);   // a slot of this mode was loaded; the knock-offs it had so far, and solo_races() when it was saved
+int solo_races();       // Big Game: the races scored so far
+int solo_bike();        // Big Game's bike, -1 in other modes
+int solo_kos();         // Big Game: the knock-offs in this race
+bool thrash_race();     // Thrash chosen: Race Options' Random riders works in its race too
 bool wanted_police();   // Wanted running: AI riders are police (look and names)
 const char*solo_title();   // menu_titles.cpp: the heading for a page of ours (MORE MODES: ...), or null
 void police_drive(CPUState*);    // Wanted: the chase, right after the game's input handler (0x8001CB3C)

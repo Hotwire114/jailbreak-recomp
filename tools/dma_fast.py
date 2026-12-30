@@ -25,12 +25,49 @@ FAST_HOLD = r'''
 extern int g_rr_fast_lean;   /* race_timing.py */
 #include "psx_sdl.h"
 uint64_t g_rr_walk_ticks;   /* the fast walks' host time (stall_hunter.cpp: per-frame draw-list cost) */
+/* The list by reference (28 Dec 2026). A race's list goes to the graphics worker a node at a time: the worker reads the
+ * polygon ring itself, as the PS1's graphics chip did. Copying every word (260,000 a frame with 100 riders) was over a
+ * quarter of the game thread. Only nodes that lie in the ring, and only while the ring holds three frames (rr_ring_ref,
+ * pc_services.cpp), so the next frame cannot write over what the worker still has to read; anything else is copied as before.
+ * Returns the guest time of the nodes taken: one clock a word, as dma_gpu_ll_advance charges. */
+static uint32_t rr_ref_lo, rr_ref_hi;
+static uint32_t rr_ref_nodes(void) {
+    extern uint8_t *g_psx_ram; extern uint32_t g_psx_ram_mask;
+    DMAGPULinkedList *s = &gpu_linked_list;
+    uint32_t taken = 0u;
+    while (s->phase == DMA_GPU_LL_PHASE_HEADER && s->nodes_processed < s->max_nodes) {
+        const uint32_t at = s->current_addr;
+        if ((at & 3u) || at > g_psx_ram_mask - 3u) break;
+        uint32_t h; memcpy(&h, g_psx_ram + at, 4);
+        const uint32_t n = h >> 24, next = h & 0x00FFFFFFu;
+        if (n && (at < rr_ref_lo || at + 4u + 4u * n > rr_ref_hi)) break;
+        rr_gw_push(RR_GW_SPAN, at, h);
+        s->word_count = n; s->payload_index = n; s->next_addr = next; s->emit_node = 1u;
+        s->nodes_processed++; s->total_words += 1u + n; taken += 1u + n;
+        if (!n) s->empty_rank = s->empty_rank == UINT32_MAX ? 0u : s->empty_rank + 1u;
+        if (next == 0x00FFFFFFu) {   /* dma_gpu_ll.c finish() */
+            s->active = 0; s->phase = DMA_GPU_LL_PHASE_IDLE; s->cycles_remaining = 0;
+            gpu_ll_complete(NULL, 0);
+            break;
+        }
+        s->current_addr = psx_mod_gpu_dma_resolve_address(next);
+        s->cycles_remaining = 1u;
+    }
+    return taken;
+}
 static uint32_t rr_hold_fast_walk(void) {
     const uint64_t rr_t0 = SDL_GetPerformanceCounter();
     uint32_t steps = 0u;
     uint64_t charge = 0u;
+    extern int g_ls_mode; extern volatile int g_ds_recording; extern int rr_ring_ref(uint32_t *lo, uint32_t *hi);
+    const int by_ref = rr_ring_ref(&rr_ref_lo, &rr_ref_hi) && rr_gw_queueing && g_ls_mode == 0 && !g_ds_recording;
     while (gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) && channel_enabled(2) &&
            steps < (1u << 24)) {   /* the walker's own node limit ends cyclic lists long before */
+        if (by_ref && gpu_linked_list.phase == DMA_GPU_LL_PHASE_HEADER) {
+            const uint32_t t = rr_ref_nodes();
+            charge += t; steps += t != 0u;
+            if (!gpu_linked_list.active) break;
+        }
         const uint32_t moved = gpu_linked_list.total_words;
         uint32_t c = dma_gpu_ll_cycles_to_event(&gpu_linked_list);
         if (c == UINT32_MAX) break;
@@ -67,8 +104,9 @@ static uint32_t rr_hold_fast_walk(void) {
 GW_DECL = r'''
 extern int rr_gw_begin(void);
 extern void rr_gw_push(uint32_t kind, uint32_t a, uint32_t b);
-enum { RR_GW_WORD, RR_GW_NODE, RR_GW_HEADER, RR_GW_END };
-static int rr_gw_queueing;
+enum { RR_GW_WORD, RR_GW_NODE, RR_GW_HEADER, RR_GW_END, RR_GW_SPAN, RR_GW_BEGIN };
+static int rr_gw_queueing, rr_gw_begun;
+extern int g_rr_fast_lean;
 '''
 
 def worker(src):
@@ -89,7 +127,7 @@ def worker(src):
     src = _sub(src, "    gpu_ws_end_linked_list();\n    complete_transfer(2);\n",
                "    if (rr_gw_queueing) rr_gw_push(RR_GW_END, 0, 0); else gpu_ws_end_linked_list();\n    complete_transfer(2);\n")
     src = _sub(src, "    if (g_rr_fast_lean) steps = rr_hold_fast_walk();\n",
-               "    if (g_rr_fast_lean) { rr_gw_queueing = rr_gw_begin(); steps = rr_hold_fast_walk(); rr_gw_queueing = 0; }\n")
+               "    if (g_rr_fast_lean) { rr_gw_queueing = rr_gw_begun; rr_gw_begun = 0; steps = rr_hold_fast_walk(); rr_gw_queueing = 0; }\n")
     return src
 
 # EXACT_SKIP (7 Dec 2026): race_timing.py's idle skip must not cross an async
@@ -114,7 +152,13 @@ def extend(src):
         "    else\n"
         "    while (gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) &&\n"
         "           channel_enabled(2)) {\n")
-    return worker(src) + DMA_RAM_PENDING
+    src = worker(src)
+    # The list's set-up (HUD grouping) goes to the worker in front of the list, when the list does: done here it had to wait
+    # for the list before it (28 Dec 2026).
+    src = _sub(src, "    gpu_ws_begin_linked_list();\n    /* This scan only prepares optional widescreen grouping.", "    rr_gw_begun = g_rr_fast_lean && !g_psx_render_pass_active && !psx_in_device_service && !g_ls_replay_active && !g_psx_guest_time_frozen ? rr_gw_begin() : 0;\n"
+               "    if (rr_gw_begun) rr_gw_push(RR_GW_BEGIN, start_addr, 0); else\n    gpu_ws_begin_linked_list();\n    /* This scan only prepares optional widescreen grouping.")
+    src = _sub(src, "    gpu_ws_prepass_linked_list(start_addr);\n    dma_gpu_ll_start(", "    if (!rr_gw_begun) gpu_ws_prepass_linked_list(start_addr);\n    dma_gpu_ll_start(")
+    return src + DMA_RAM_PENDING
 
 if __name__ == '__main__':
     import sys

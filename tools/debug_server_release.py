@@ -83,9 +83,33 @@ FN_LOG_NEW = ('    { const char *rr_fn = getenv("RR_FN_TRACE");   /* RR: off for
 FN_ENTRY = ('    if (s_fmv_quiet) return;\n    ls_suppress_begin();\n'
             '    if (s_synth_recurse_armed) { s_synth_recurse_armed = 0; psx_synth_recurse(0); }\n')
 FN_ENTRY_NEW = ('    if (s_fmv_quiet) return;\n'
-                '    if (!s_fn_entry && !s_synth_recurse_armed) { cyc_watch_observe(func_addr & 0x1FFFFFFFu); return; }   /* RR: RR_FN_TRACE=1 */\n'
+                '    if (!s_fn_entry && !s_synth_recurse_armed) { cyc_watch_observe(func_addr & 0x1FFFFFFFu); rr_entry_quiet(); return; }   /* RR: RR_FN_TRACE=1 */\n'
                 '    ls_suppress_begin();\n'
                 '    if (s_synth_recurse_armed) { s_synth_recurse_armed = 0; psx_synth_recurse(0); }\n')
+
+# With nothing switched on, all a routine's entry has to do is note its address for the crash report and check the stack: the game's
+# code does both itself (fast_timing.py rr_fn_entry, 29 Dec 2026) while the stack pointer lies between the two bounds set here.
+QUIET = [
+    ('uint32_t g_psx_recursion_func = 0;\n',
+     'uint32_t g_psx_recursion_func = 0;\nuintptr_t g_rr_stack_line = 0, g_rr_stack_span = 0;   /* RR: rr_entry_quiet */\nstatic void rr_entry_quiet(void);\n'),
+    ('static uint64_t s_cyc_watch_last_cycle = 0xFFFFFFFFFFFFFFFFull;\n',
+     'static uint64_t s_cyc_watch_last_cycle = 0xFFFFFFFFFFFFFFFFull;\n'
+     'static void rr_entry_quiet(void) {   /* RR: this stack, above the guard\'s line */\n'
+     '    if (s_cyc_watch_armed) { g_rr_stack_span = 0; return; }\n'
+     '#ifdef PSX_STACK_GUARD\n'
+     '    static int early = -1;\n'
+     '    const uintptr_t base = (uintptr_t)__readgsqword(0x08), low = (uintptr_t)__readgsqword(0x1478);\n'
+     '    uintptr_t room = base > low ? (base - low) / 4 : 0;\n'
+     '    if (early < 0) early = getenv("PSX_STACK_GUARD_KB") != NULL;\n'
+     '    if (room < (128u << 10)) room = 128u << 10;\n'
+     '    if (early || base <= low || base - low <= room) return;\n'
+     '    g_rr_stack_line = low + room; g_rr_stack_span = base - low - room;\n'
+     '#else\n'
+     '    g_rr_stack_line = 0; g_rr_stack_span = ~(uintptr_t)0;\n'
+     '#endif\n'
+     '}\n'),
+    ('    s_cyc_watch_armed = 1;\n', '    s_cyc_watch_armed = 1; g_rr_stack_span = 0;\n'),
+    ('{ s_synth_recurse_armed = 1; }\n', '{ s_synth_recurse_armed = 1; g_rr_stack_span = 0; }\n')]
 
 # The frame number (s_frame_count) is counted here, after a return taken when the server never opened: in the public
 # release it stood still but for videos (21 Dec 2026), and what is timed by it with it: the mouse in the menus, Big
@@ -100,6 +124,10 @@ def extend(source):
             raise ValueError('debug_server.c changed: review ' + repr(old[:40]))
     source = source.replace(QUIT, QUIT_NEW).replace(INCLUDE, INCLUDE_NEW).replace(SREG, SREG_NEW)
     source = source.replace(STOP, STOP_NEW).replace(FN_LOG, FN_LOG_NEW).replace(FN_ENTRY, FN_ENTRY_NEW).replace(FRAME, FRAME_NEW)
+    for old, new in QUIET:
+        if source.count(old) != 1:
+            raise ValueError('debug_server.c changed: review ' + repr(old[:60]))
+        source = source.replace(old, new)
     return source.replace(ANCHOR, GUARD + ANCHOR)
 
 if __name__ == '__main__':

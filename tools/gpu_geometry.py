@@ -1095,9 +1095,9 @@ int rr_gw_vertex(uint32_t addr, int32_t *x, int32_t *y, uint16_t *z, uint16_t *f
     return 1;
 }
 static uint32_t rr_vr_gpuread, rr_vr_mask, rr_vr_fast;   /* RR_GW_TRACE: VRAM reads (fast: from gpu.c's array) */
-void rr_gw_drain(void);
+void rr_gw_drain(void); int rr_gw_busy(void); uint32_t rr_gw_side_left(void); void rr_gw_tag(uint32_t prim, uint32_t what); static const char *rr_gw_who;
 #define RR_GW_ENTER() do { if (atomic_load_explicit(&rr_gw_head, memory_order_relaxed) != \
-    atomic_load_explicit(&rr_gw_tail, memory_order_acquire) && !rr_gw_self) rr_gw_drain(); } while (0)
+    atomic_load_explicit(&rr_gw_tail, memory_order_acquire) && !rr_gw_self) { rr_gw_who = __func__; rr_gw_drain(); } } while (0)
 '''
 GW_TAIL = r'''
 /* ---- RR graphics worker (RoadRashJailbreak/tools/gpu_geometry.py) ---- */
@@ -1123,7 +1123,7 @@ extern int rr_pgxp_snap(uint32_t addr, uint32_t word, int32_t *x, int32_t *y, ui
 extern void gl_renderer_worker_release(void);   /* gpu_presentation.py */
 extern int rt_held(void);                         /* render_thread.c */
 static uint32_t rr_gw_lists, rr_gw_lists_held;   /* walks given to the worker / kept here (held) */
-enum { RR_GW_WORD, RR_GW_NODE, RR_GW_HEADER, RR_GW_END };
+enum { RR_GW_WORD, RR_GW_NODE, RR_GW_HEADER, RR_GW_END, RR_GW_SPAN, RR_GW_BEGIN, RR_GW_PEEK, RR_GW_TAG };
 #define RR_GW_CAP (1u << 18)
 typedef struct { uint32_t kind, a, b; RrGwVert v; } RrGwOp;
 static RrGwOp *rr_gw_q;
@@ -1131,18 +1131,120 @@ extern void *SDL_CreateSemaphore(uint32_t); extern void SDL_SignalSemaphore(void
 extern int SDL_GetNumLogicalCPUCores(void); extern void SDL_Delay(uint32_t);
 static void *rr_gw_sem; static _Atomic int rr_gw_asleep;
 static uint32_t rr_gw_h;            /* the queue's end as the game thread has it; published in batches */
+/* Asked on the game thread: is the worker still drawing? Then the few things below are answered without waiting for it.
+ * Online never: how far the worker is depends on the PC, and every PC must read the same (it waits here, as 1.3.1 did). */
+int rr_gw_busy(void) {
+    extern int psx_netplay_active(void);
+    if (atomic_load_explicit(&rr_gw_tail, memory_order_acquire) == rr_gw_h) return 0;
+    if (psx_netplay_active() && !rr_gw_self) { rr_gw_drain(); return 0; }
+    return 1;
+}
 void rr_gw_flush(void) {
     if (atomic_load_explicit(&rr_gw_head, memory_order_relaxed) == rr_gw_h) return;
     atomic_store_explicit(&rr_gw_head, rr_gw_h, memory_order_seq_cst);
     if (atomic_load_explicit(&rr_gw_asleep, memory_order_seq_cst) && atomic_exchange(&rr_gw_asleep, 0)) SDL_SignalSemaphore(rr_gw_sem);
 }
+/* The wait for the worker: spins, then gives its time slice away, then sleeps 1 ms. Sleep(0) alone hands over only to a
+ * thread of the same priority: with every core taken by such waits the worker never ran and the game froze (28 Dec 2026,
+ * two test copies on two cores). */
+static void rr_gw_wait(uint32_t *spins) { RR_GW_PAUSE(); if (++*spins % 60000u == 0u) SDL_Delay(*spins > 180000u ? 1 : 0); }
+/* RR_GW_TRACE=1 (tests): host time a list costs: the game thread's waits for the worker (and who waited longest), the worker's work. */
+extern uint64_t SDL_GetPerformanceCounter(void), SDL_GetPerformanceFrequency(void);
+static int rr_gw_trace(void) { static int on = -1; if (on < 0) { const char *e = getenv("RR_GW_TRACE"); on = e && *e == '1'; } return on; }
+static struct { const char *who; uint64_t t, n; } rr_gw_by[16];
+static uint64_t rr_gw_t_wait, rr_gw_t_full, rr_gw_waits; static _Atomic uint64_t rr_gw_t_work; static _Atomic uint32_t rr_gw_wakes;
+/* A wait of two seconds is a hang: one log line with where the worker and the render thread's queue are. */
+static _Atomic uint32_t rr_gw_step;
+static void rr_gw_stuck(uint64_t since) {
+    static int said;
+    if (said || SDL_GetPerformanceCounter() - since < 2u * SDL_GetPerformanceFrequency()) return;
+    said = 1;
+    extern void rt_say(char *, int); char q[400]; rt_say(q, (int)sizeof q);
+    const uint32_t t = atomic_load(&rr_gw_tail), h = atomic_load(&rr_gw_head), at = atomic_load(&rr_gw_step); const RrGwOp *op = &rr_gw_q[at & (RR_GW_CAP - 1u)];
+    fprintf(stderr, "rr-gw: STUCK (%s): done %u, on %u of %u (kind %u, %08X, %08X), asleep %d; %s\n", rr_gw_who ? rr_gw_who : "?", t, at, h, op->kind, op->a, op->b, atomic_load(&rr_gw_asleep), q); fflush(stderr);
+}
+/* The render thread never waits here: the worker may be waiting for it to make room in the queue, and then both stood still for good
+ * (29 Dec 2026: rr_banner_text reads the banner's picture with gpu_get_vram while it draws; a race of 100 riders froze at its start).
+ * What it reads can change under it, as it always could: rr_menu_title_match checks its copy's fingerprint. */
+extern int rt_on_render_thread(void);
 void rr_gw_drain(void) {
-    uint32_t spins = 0;
+    if (rt_on_render_thread()) return;
+    uint32_t spins = 0; uint64_t since = 0;
+    const uint64_t t0 = rr_gw_trace() ? SDL_GetPerformanceCounter() : 0u;
     while (atomic_load_explicit(&rr_gw_tail, memory_order_acquire) !=
-           atomic_load_explicit(&rr_gw_head, memory_order_relaxed)) { RR_GW_PAUSE(); if (++spins > 60000u) { SDL_Delay(0); spins = 0; } }
+           atomic_load_explicit(&rr_gw_head, memory_order_relaxed)) {
+        rr_gw_wait(&spins);
+        if (spins % 240000u == 0u) { if (!since) since = SDL_GetPerformanceCounter(); else rr_gw_stuck(since); }
+    }
+    if (t0 && spins) {
+        const uint64_t d = SDL_GetPerformanceCounter() - t0; rr_gw_t_wait += d; rr_gw_waits++;
+        for (int i = 0; i < 16; i++) if (!rr_gw_by[i].who || rr_gw_by[i].who == rr_gw_who) { rr_gw_by[i].who = rr_gw_who ? rr_gw_who : "list"; rr_gw_by[i].t += d; rr_gw_by[i].n++; break; }
+    }
+    rr_gw_who = "list";
+}
+/* Called when a thread is about to take the graphics context (gpu_presentation.py worker_first): the game thread lets the
+ * worker finish first. A setting changed in the middle of a frame took it from under the worker's drawing. */
+void rr_gw_sync(const char *why) {
+    if (rr_gw_self || !rr_gw_q || atomic_load_explicit(&rr_gw_tail, memory_order_acquire) == atomic_load_explicit(&rr_gw_head, memory_order_relaxed)) return;
+    if (rr_gw_trace()) { static uint32_t n; if (n++ < 40u) { fprintf(stderr, "rr-gw: %s while the worker draws\n", why); fflush(stderr); } }
+    rr_gw_drain();
+}
+/* A whole node of the draw list (28 Dec 2026; dma_fast.py rr_ref_nodes): its header came with it, its words are read here,
+ * from the polygon ring, as the PS1's graphics chip read them. One textured polygon, which is nearly all of a race: the
+ * command is filled in one go. */
+extern uint8_t *g_psx_ram;
+/* RR_LIST_REF=2 (tests): the node's words and exact positions, fingerprinted when it is handed over and when it is drawn. */
+static int rr_gw_checks(void) { static int on = -1; if (on < 0) { const char *e = getenv("RR_LIST_REF"); on = e && *e == '2'; } return on; }
+static uint32_t rr_gw_print(uint32_t at, uint32_t n) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t w; int32_t x = 0, y = 0; uint16_t z = 0; memcpy(&w, g_psx_ram + at + 4u + 4u * i, 4);
+        const uint32_t f = (uint32_t)rr_pgxp_snap(at + 4u + 4u * i, w, &x, &y, &z);
+        h = (h ^ w) * 16777619u; if (f) { h = (h ^ (uint32_t)x) * 16777619u; h = (h ^ (uint32_t)y) * 16777619u; h = (h ^ z ^ f << 16) * 16777619u; }
+    }
+    return h;
+}
+#define RR_POLY_WORKER
+#include "poly_fast.h"
+static void rr_gw_span(const RrGwOp *op) {
+    const uint32_t at = op->a, n = op->b >> 24, first = at + 4u;
+    if (rr_gw_checks() && n) {
+        static uint64_t same, other; static uint32_t said;
+        if (rr_gw_print(at, n) == op->v.key) same++; else if (other++ < 20u) { fprintf(stderr, "rr-ref: node %06X (%u words) changed before it was drawn\n", at, n); fflush(stderr); }
+        if ((same + other) / 2000000u != said) { said = (uint32_t)((same + other) / 2000000u); fprintf(stderr, "rr-ref: %llu nodes unchanged, %llu changed\n", (unsigned long long)same, (unsigned long long)other); fflush(stderr); }
+    }
+    if (ws_ui_prepass_count) { gpu_ws_validate_linked_list_header(at, op->b); gpu_ws_validate_linked_list_node(at, n); }
+    gpu_set_gp0_linked_list_node(at, n);
+    if (!n) return;
+    uint32_t w[255];
+    memcpy(w, g_psx_ram + first, 4u * n);
+    if (w[0] >> 29 == 5u) rr_gw_uploads = 1;
+    const uint32_t code = w[0] >> 24, step = code & 0x10u ? 3u : 2u, corners = code & 8u ? 4u : 3u;
+    const int poly = gp0_state == GP0_IDLE && (code & 0xE4u) == 0x24u && n == step * corners + (code & 0x10u ? 0u : 1u);
+    if (poly && rr_poly_on && op->v.depth && rr_poly_take(first, w, op->v.depth)) {   /* the short way */
+        gp0_write_count += n; gp0_cmd_source_addr = first; gp0_next_source_addr = first + 4u * (n - 1u);
+        gp0_words_collected = gp0_words_needed = (int)n;
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t a = first + 4u * i;
+        RrGwVert *v = &rr_gw_vert[a >> 2 & 4095u];
+        v->key = RR_GW_KEY(a) | 1u; v->depth = op->v.depth;
+        v->flags = poly && (i == 0u || (i - 1u) % step) ? 0u : (uint16_t)rr_pgxp_snap(a, w[i], &v->x, &v->y, &v->z);
+        if (!poly) { gpu_set_gp0_source(a); gpu_write_gp0_body(w[i]); }
+    }
+    if (!poly) return;
+    memcpy(gp0_cmd_buf, w, 4u * n);
+    gp0_write_count += n; gp0_cmd_source_addr = first; gp0_next_source_addr = first + 4u * (n - 1u);
+    gp0_words_collected = gp0_words_needed = (int)n;
+    gp0_execute_command();
 }
 static void rr_gw_exec(const RrGwOp *op) {
     switch (op->kind) {
+    case RR_GW_SPAN: rr_gw_span(op); break;
+    case RR_GW_TAG: if (op->b & 4u) rr_ws_tag_text(op->a, 0, (double)(op->b & 3u) - 1.0); else gpu_ws_tag_hud_prim(op->a, (int)(op->b & 3u) - 1); break;
+    case RR_GW_PEEK: { extern void rr_frame_peek(uint32_t, uint32_t); rr_frame_peek(op->a, op->b); break; }
+    case RR_GW_BEGIN: rr_poly_list(); gpu_ws_begin_linked_list(); gpu_ws_prepass_linked_list(op->a); break;   /* a list's set-up, in its turn */
     case RR_GW_WORD: rr_gw_vert[op->a >> 2 & 4095u] = op->v; gpu_set_gp0_source(op->a); gpu_write_gp0_body(op->b); break;
     case RR_GW_NODE: gpu_ws_validate_linked_list_node(op->a, op->b); gpu_set_gp0_linked_list_node(op->a, op->b); break;
     case RR_GW_HEADER: gpu_ws_validate_linked_list_header(op->a, op->b); break;
@@ -1164,7 +1266,9 @@ static unsigned RR_GW_CALL rr_gw_main(void *unused) {
             continue;
         }
         idle = 0;
+        const uint64_t t0 = rr_gw_trace() ? SDL_GetPerformanceCounter() : 0u;
         while (t != h) {
+            atomic_store_explicit(&rr_gw_step, t, memory_order_relaxed);
             rr_gw_exec(&rr_gw_q[t & (RR_GW_CAP - 1u)]);
             t++;
             if (!(t & 255u) && t != h) atomic_store_explicit(&rr_gw_tail, t, memory_order_release);
@@ -1172,6 +1276,7 @@ static unsigned RR_GW_CALL rr_gw_main(void *unused) {
         /* A sync point here took the GL context onto this thread: give it back
          * before the queue reads empty, while no other thread can enter gpu.c. */
         gl_renderer_worker_release();
+        if (t0) atomic_fetch_add(&rr_gw_t_work, SDL_GetPerformanceCounter() - t0);
         atomic_store_explicit(&rr_gw_tail, t, memory_order_release);
     }
     return 0;
@@ -1214,8 +1319,17 @@ int rr_gw_begin(void) {
     const uint32_t ctx = psx_read_word(0x8005B2F8u);
     if (ctx < 0x80010000u || ctx >= 0x80200000u || (psx_read_word(ctx & ~3u) >> ((ctx & 3u) * 8u) & 0xFFu) != 1u) return 0;
     if (off || (!g_rr_pgxp_full && pgxp_active())) return 0;   /* the simpler correction searches the game thread's tables */
-    rr_gw_drain();   /* the last list's vertices are still in use */
     rr_gw_lists++;
+    if (rr_gw_trace() && !(rr_gw_lists & 127u)) {
+        extern uint64_t g_rr_walk_ticks; static uint64_t was[5]; const double k = 1000.0 / 128.0 / (double)SDL_GetPerformanceFrequency();
+        const uint64_t now[5] = { rr_gw_t_wait, rr_gw_t_full, atomic_load(&rr_gw_t_work), g_rr_walk_ticks, rr_gw_waits };
+        fprintf(stderr, "rr-gw: a list: game waits %.2f ms (%.1f times), queue full %.2f ms, worker works %.2f ms, hand-over %.2f ms\n", (double)(now[0] - was[0]) * k,
+                (double)(now[4] - was[4]) / 128.0, (double)(now[1] - was[1]) * k, (double)(now[2] - was[2]) * k, (double)(now[3] - was[3]) * k); fflush(stderr);
+        memcpy(was, now, sizeof was);
+        extern uint64_t s_frame_count; static uint64_t f0; fprintf(stderr, "rr-gw:   %u lists, frame %llu (+%llu);", rr_gw_lists, (unsigned long long)s_frame_count, (unsigned long long)(s_frame_count - f0)); f0 = s_frame_count;
+        for (int i = 0; i < 16 && rr_gw_by[i].who; i++) fprintf(stderr, " %s %.2f ms %.2fx,", rr_gw_by[i].who, (double)rr_gw_by[i].t * k, (double)rr_gw_by[i].n / 128.0), rr_gw_by[i].t = rr_gw_by[i].n = 0;
+        fprintf(stderr, "\n"); fflush(stderr);
+    }
     if (getenv("RR_GW_TRACE") && !(rr_gw_lists & 1023u))
         fprintf(stderr, "rr: graphics worker %u lists, %u kept (context held), VRAM reads: GPUREAD %u (%u from the array), mask check %u\n",
                 rr_gw_lists, rr_gw_lists_held, rr_vr_gpuread, rr_vr_fast, rr_vr_mask);
@@ -1226,17 +1340,24 @@ void rr_gw_push(uint32_t kind, uint32_t a, uint32_t b) {
     const uint32_t h = rr_gw_h;
     if (!(h & 63u)) {
         rr_gw_flush();
-        while (h - atomic_load_explicit(&rr_gw_tail, memory_order_acquire) >= RR_GW_CAP - 64u) RR_GW_PAUSE();
+        uint32_t spins = 0; const uint64_t t0 = rr_gw_trace() ? SDL_GetPerformanceCounter() : 0u;
+        while (h - atomic_load_explicit(&rr_gw_tail, memory_order_acquire) >= RR_GW_CAP - 64u) rr_gw_wait(&spins);
+        if (t0 && spins) rr_gw_t_full += SDL_GetPerformanceCounter() - t0;
     }
     RrGwOp *op = &rr_gw_q[h & (RR_GW_CAP - 1u)];
     op->kind = kind; op->a = a; op->b = b;
     if (kind == RR_GW_WORD) {
         op->v.key = RR_GW_KEY(a) | 1u;
         op->v.flags = (uint16_t)rr_pgxp_snap(a, b, &op->v.x, &op->v.y, &op->v.z);
-        op->v.depth = rr_depth_map[(a & 0x1FFFFFu) >> 2];
+        op->v.depth = rr_depth_map[(a & 0x7FFFFFu) >> 2];
+    } else if (kind == RR_GW_SPAN) {
+        op->v.depth = rr_depth_map[((a + 4u) & 0x7FFFFFu) >> 2];   /* a node is one object's */
+        if (rr_gw_checks()) op->v.key = rr_gw_print(a, b >> 24);
     }
     rr_gw_h = h + 1u;
 }
+void rr_gw_tag(uint32_t prim, uint32_t what) { rr_gw_push(RR_GW_TAG, prim, what); rr_gw_flush(); }
+void rr_gw_peek(uint32_t slot, uint32_t yx) { rr_gw_push(RR_GW_PEEK, slot, yx); rr_gw_flush(); }
 '''
 # Which VRAM pixels the GPU may have changed since their last upload (see gpu_worker:
 # GPUREAD). One byte per pixel: set for every drawing area, fill and VRAM copy, cleared
@@ -1261,11 +1382,54 @@ extern void rr_probe_frame(void);   /* gpu_presentation.py: the race-frame count
 # while the game is part way through its own upload was taken as that upload's pixels, and the rest of the game's
 # pixels as drawing commands: "GP0 unimplemented command" and a frozen race start (19 Dec, 1 Big Game start in 14).
 # They ask here first and try again next frame.
+RR_SIDE = r'''
+static uint32_t rr_gw_src; static int rr_gw_src_set;          /* the next word's address, kept until the worker is done */
+static uint32_t rr_side_cmd[3]; static int rr_side_n;
+static volatile int rr_gw_uploads;                            /* a list has carried an upload: gpu.c's array may be behind */
+static void gpu_write_gp0_body(uint32_t val);
+extern int rr_frame_pixel_side(int x, int y, uint16_t *v);
+static int rr_side_read(uint32_t yx, uint32_t hw) {
+    const uint32_t x = yx & 0x3FFu, y = yx >> 16 & 0x1FFu, w = hw & 0x3FFu, h = hw >> 16 & 0x1FFu;
+    if (!w || !h || w * h > 1024u || x + w > 1024u || y + h > 512u || rr_gw_uploads) return 0;
+    const int strip = (x == 588u && y == 504u) || (x == 652u && y == 376u);
+    if (strip && !rr_gd_drawn(x, y)) rr_probe_frame();        /* counts the race's frames, as GPUREAD does */
+    for (uint32_t r = 0, k = 0; r < h; r++)
+        for (uint32_t c = 0; c < w; c++, k++) {
+            if (!rr_gd_drawn(x + c, y + r)) rr_side_px[k] = vram[(y + r) * 1024u + x + c];
+            else if (strip || !rr_frame_pixel_side((int)(x + c), (int)(y + r), &rr_side_px[k])) return 0;
+        }
+    rr_side_at = 0; rr_side_left = w * h;
+    return 1;
+}
+uint32_t rr_gw_side_left(void) { return rr_side_left; }
+/* One word the game thread writes to GP0 itself: 1 when it was dealt with here, without the worker. */
+static int rr_gw_side(uint32_t val) {
+    if (!rr_side_n) {
+        if (!rr_gw_busy()) { rr_side_left = 0; return 0; }
+        if (val >> 24 == 0x01u) return 1;                     /* clear the texture cache: nothing here */
+        if (val >> 24 != 0xC0u) { rr_side_left = 0; return 0; }
+    }
+    rr_side_cmd[rr_side_n++] = val;
+    if (rr_side_n < 3) return 1;
+    rr_side_n = 0; rr_side_left = 0;
+    if (rr_gw_busy() && rr_side_read(rr_side_cmd[1], rr_side_cmd[2])) return 1;
+    RR_GW_ENTER();
+    for (int i = 0; i < 3; i++) gpu_write_gp0_body(rr_side_cmd[i]);
+    return 1;
+}
+'''
 GP0_FREE = r'''
 int rr_gp0_free(void) { RR_GW_ENTER(); return gp0_state == GP0_IDLE; }
 '''
 # Called constantly from the game thread and only read settings: no wait.
-GW_NO_WAIT = {'gpu_ws_display_width', 'gpu_vram_peek_cpu'}
+GW_NO_WAIT = {'gpu_ws_display_width', 'gpu_vram_peek_cpu', 'gpu_read_gpustat', 'gpu_ws_precise_nclip_enabled',
+              'gpu_ws_present_native_43', 'gpu_get_display_info'}
+# A frame sends about six lists, and between them the game reads the status word (its VSync(-1) before every GPU command) and
+# sets the DMA direction. Each of those waited for the worker to finish: the game and the worker took turns (28 Dec 2026:
+# the game waited as long as the worker worked). The status bits that GP0 commands change are given as they last were at rest
+# (the game never looks at them); the rest is the game thread's own. gpu_get_display_info reads only what GP1 writes set (the
+# game thread's own too). gpu_ws_present_native_43 is asked for every projected corner: in a race it answers before it looks
+# at anything of the worker's, and waits only past that point.
 
 def gpu_worker(source):
     import re
@@ -1278,6 +1442,14 @@ def gpu_worker(source):
     source = re.sub(r'^((?!static\b)[A-Za-z_][\w \t\*]*?\b(gpu_\w+|psx_ws_sprite_tag|rr_ws_tag_text)\([^;{}\n]*\)\s*\{)[ \t]*\n',
                     enter, source, flags=re.M)
     if count < 60: raise ValueError(f'gpu_worker: only {count} entry points found')
+    # The race HUD's marks (native_ui.cpp finish(): which edge of the wide picture a letter belongs to) are the worker's tables:
+    # while it is busy they join the queue, ahead of the list that holds the letters. Menus (own anchors) still wait.
+    source = _sub(source, 'void gpu_ws_tag_hud_prim(uint32_t prim, int anchor) {\n    RR_GW_ENTER();\n', 'void gpu_ws_tag_hud_prim(uint32_t prim, int anchor) {\n'
+                  '    if (!rr_gw_self && rr_gw_busy() && anchor >= -1 && anchor <= 1) { rr_gw_tag(prim, (uint32_t)(anchor + 1)); return; }\n    RR_GW_ENTER();\n', what='HUD marks')
+    source = _sub(source, 'void rr_ws_tag_text(uint32_t prim, int own, double anchor) {\n    RR_GW_ENTER();\n', 'void rr_ws_tag_text(uint32_t prim, int own, double anchor) {\n'
+                  '    if (!own && !rr_gw_self && rr_gw_busy()) { rr_gw_tag(prim, 4u | (anchor < 0 ? 0u : anchor > 0 ? 2u : 1u)); return; }\n    RR_GW_ENTER();\n', what='text marks')
+    source = _sub(source, '    if (rr_ui_race_active()) return 0;\n    if (s_ws_native_scene_predicate && s_ws_native_scene_predicate())\n',
+                  '    if (rr_ui_race_active()) return 0;\n    RR_GW_ENTER();\n    if (s_ws_native_scene_predicate && s_ws_native_scene_predicate())\n', what='4:3 question')
     # GPUREAD without a render-thread sync where the GPU never draws. Every race frame the
     # game reads back 32 palette pixels (588,504, one row) through VRAM-to-CPU; under the
     # GL backend each read synced the render thread first: 3-4 ms of every 8.3 ms frame at
@@ -1306,6 +1478,33 @@ def gpu_worker(source):
                   '                                                : (rr_vr_fast++, vram[(uint32_t)ry * 1024u + rx])) << (i * 16);\n', what='GPUREAD read')
     source = _sub(source, '            if (check_mask_bit && (gr_vram_read((int)wx, (int)wy) & 0x8000)) {\n',
                   '            if (check_mask_bit && (rr_vr_mask++, gr_vram_read((int)wx, (int)wy) & 0x8000)) {\n', what='Mask-bit read')
+    source = _sub(source, 'uint32_t gpu_read_gpustat(void) {\n', 'uint32_t gpu_read_gpustat(void) {\n    (void)rr_gw_busy();   /* online: waits */\n', what='GPUSTAT online')
+    source = _sub(source, '    stat |= (lcf & 1) << 31;\n\n    return stat;\n', '    stat |= (lcf & 1) << 31;\n\n'
+                  '    {   static uint32_t rest; const uint32_t own = 0x0100FFFFu & ~0x6000u;   /* GP0 state: page, blending, mask bits, IRQ1 */\n'
+                  '        if (rr_gw_busy()) stat = (stat & ~own) | rest; else rest = stat & own; }\n'
+                  '    return stat;\n', what='GPUSTAT')
+    # The game thread's own small commands between lists (28 Dec 2026): twice a frame it reads back a row of palette pixels and,
+    # with the sun in view, a few of the picture around it (the flare test). Each made it wait for all the drawing. While the
+    # worker is busy such a read is answered on the side: pixels the GPU never drew from gpu.c's array, drawn ones from the
+    # window copied two frames ago (gpu_presentation.py rr_frame_pixel). Anything else waits, as before.
+    source = _sub(source, 'void gpu_set_gp0_source(uint32_t addr) {\n    RR_GW_ENTER();\n', RR_SIDE +
+                  'void gpu_set_gp0_source(uint32_t addr) {\n'
+                  '    if (!rr_gw_self && rr_gw_busy()) { rr_gw_src = addr; rr_gw_src_set = 1; return; }\n', what='GP0 source')
+    source = _sub(source, 'uint32_t gpu_read_gpuread(void) {\n    RR_GW_ENTER();\n',
+                  'static uint16_t rr_side_px[1024]; static uint32_t rr_side_at, rr_side_left;\n'
+                  'uint32_t gpu_read_gpuread(void) {\n'
+                  '    if (rr_side_left && !rr_gw_self) {\n'
+                  '        const uint32_t v = rr_side_px[rr_side_at] | (rr_side_left > 1u ? (uint32_t)rr_side_px[rr_side_at + 1u] << 16 : 0u);\n'
+                  '        rr_side_at += 2u; rr_side_left -= rr_side_left > 1u ? 2u : 1u; return v; }\n'
+                  '    RR_GW_ENTER();\n', what='GPUREAD side')
+    source = _sub(source, '    if (vram_read_active)\n        stat |= (1u << 27);\n', '    if (rr_gw_side_left() || (!rr_gw_busy() && vram_read_active))\n        stat |= (1u << 27);\n', what='GPUSTAT ready to send')
+    source = _sub(source, 'void gpu_write_gp0(uint32_t val) {\n    RR_GW_ENTER();\n', 'void gpu_write_gp0(uint32_t val) {\n'
+                  '    if (!rr_gw_self && rr_gw_side(val)) return;\n    RR_GW_ENTER();\n'
+                  '    if (rr_gw_src_set && !rr_gw_self) { rr_gw_src_set = 0; gp0_next_source_addr = rr_gw_src; }\n', what='GP0 side')
+    source = _sub(source, 'void gpu_write_gp1(uint32_t val) {\n    RR_GW_ENTER();\n',
+                  'void gpu_write_gp1(uint32_t val) {\n'
+                  '    if ((val >> 24 & 0x3Fu) == 4u && !rr_gw_self) { dma_direction = val & 3u; return; }   /* before every list: nothing the worker reads */\n'
+                  '    RR_GW_ENTER();\n', what='GP1 direction')
     return GW_HEAD + GD_TRACK + source + GW_TAIL + GP0_FREE
 
 
@@ -1439,13 +1638,13 @@ RIDER_DEPTH = r'''
 /* Which words of the primitive ring hold a rider's, a bike's or a weapon's polygons (pc_services.cpp
  * far_observe): 1 + how far their depth is shifted up to the finest unit. Wiped as each frame starts to
  * draw: the ring is used again, and a piece of road with depth hid the bike under it. */
-static uint8_t rr_depth_map[0x200000 >> 2]; static uint32_t rr_depth_at[128][2]; static int rr_depth_n, rr_depth_up;
+static uint8_t rr_depth_map[0x800000 >> 2]; static uint32_t rr_depth_at[512][2]; static int rr_depth_n, rr_depth_up;
 void rr_depth_frame(void) {
     while (rr_depth_n) { rr_depth_n--; memset(rr_depth_map + rr_depth_at[rr_depth_n][0], 0, rr_depth_at[rr_depth_n][1]); }
 }
 void rr_depth_range(uint32_t from, uint32_t to, int up) {
-    from &= 0x1FFFFFu; to &= 0x1FFFFFu;
-    if (to <= from || to - from > 0x20000u || up < 0 || up > 4 || rr_depth_n >= 128) return;
+    from &= 0x7FFFFFu; to &= 0x7FFFFFu;
+    if (to <= from || to - from > 0x20000u || up < 0 || up > 4 || rr_depth_n >= 512) return;
     rr_depth_at[rr_depth_n][0] = from >> 2; rr_depth_at[rr_depth_n++][1] = (to - from) >> 2;
     memset(rr_depth_map + (from >> 2), 1 + up, (to - from) >> 2);
 }
@@ -1454,7 +1653,7 @@ static int rr_depth_poly(void) {
     if ((op & 0xE4u) != 0x24u || at == 0xFFFFFFFFu) return 0;   /* textured polygons */
     int v;
     if (rr_gw_self) { const RrGwVert *q = &rr_gw_vert[at >> 2 & 4095u]; v = q->key == (RR_GW_KEY(at) | 1u) ? (int)q->depth : 0; }
-    else v = rr_depth_map[(at & 0x1FFFFFu) >> 2];
+    else v = rr_depth_map[(at & 0x7FFFFFu) >> 2];
     rr_depth_up = v - 1;
     return v != 0;
 }
@@ -1476,7 +1675,20 @@ def bar_fades(source):
                 what='Mono rect draw')
 
 
+# A polygon's palette row; ours (the top bit, rows 490-495: rider colour slots 48-63, wide_riders.py) lie past the PS1's 512.
+def own_colours(source):
+    row = '    uint16_t clut_y = (clut >> 6) & 0x1FF;\n'
+    for shape in ('v0, texcoord0+clut, v1, texcoord1+tpage, v2, texcoord2', 'v0, tc0+clut, v1, tc1+tpage, v2, tc2, v3, tc3',
+                  'V0, TC0+clut, C1, V1, TC1+tpage, C2, V2, TC2 ', 'V0, TC0+clut, C1, V1, TC1+tpage, C2, V2, TC2, C3, V3, TC3'):
+        if source.count(shape) != 1: raise ValueError('Polygon palette interface changed')
+        at = source.index(row, source.index(shape))
+        if at - source.index(shape) > 900: raise ValueError('Polygon palette interface changed')
+        source = source[:at] + '    uint16_t clut_y = (uint16_t)RR_CLUT_ROW(clut);\n' + source[at + len(row):]
+    first = source.index('#include ')
+    return source[:first] + '#define RR_CLUT_ROW(c) (((c) >> 15 & 1u) && ((c) >> 6 & 0x1FFu) < 496u ? 1007u - ((c) >> 6 & 0x1FFu) : ((c) >> 6 & 0x1FFu))\n' + source[first:]
+
 def extend(source):
+    source = own_colours(source)
     # (0.14's rr_motion_source_id vertex identity hook was removed in 0.15 with
     # the Smooth reprojection path it served.)
     old='int gpu_ws_present_native_43(void) {\n    if (!ws_engaged()) return 0;'

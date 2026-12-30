@@ -22,6 +22,7 @@
  *  - 0x800C8CD4 draws a view's HUD when the byte 0x800D8060 + view is set:
  *    cleared at its entry, so the showroom has no speedometer or timers.
  * The side panel and the loading cover are host images (rr_ui_preview). */
+#include "ram_range.h"
 #include "showroom.h"
 #include "rider_enhancements.h"
 #include "netplay_session.h"
@@ -60,9 +61,9 @@ using rrpc::own_bike;
 namespace {
 using rrpc::RiderOptions;using rrpc::rider_options;using rrpc::save_rider_options;
 const double kPi=3.14159265358979323846;
-uint32_t word(uint32_t p){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&0x1fffff),4);return v;}
-uint8_t byte_at(uint32_t p){return memory_get_ram_ptr()[p&0x1fffff];}
-bool ram(uint32_t p,uint32_t n){return p>=0x80000000u&&p<0x80200000u&&n<=0x80200000u-p;}
+uint32_t word(uint32_t p){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&RR_RAM_MASK),4);return v;}
+uint8_t byte_at(uint32_t p){return memory_get_ram_ptr()[p&RR_RAM_MASK];}
+bool ram(uint32_t p,uint32_t n){return p>=0x80000000u&&p<RR_RAM_TOP&&n<=RR_RAM_TOP-p;}
 bool racing(){uint32_t c=word(0x8005B2F8);return c>=0x80010000u&&ram(c,0x40)&&byte_at(c)==1;}
 bool root_menu(){return word(0x8009C5C8)==0x800990B4u&&word(0x8009C5B8)==1&&word(0x8009C5BC)==3;}
 bool frontend(){return word(0x80069D98)==0x25058C84u;}
@@ -409,19 +410,19 @@ Tune tune(){static Tune t;static bool read;if(!read){read=true;const char*e=std:
 void put16(uint8_t*p,int v){int16_t h=(int16_t)std::clamp(v,-32768,32767);std::memcpy(p,&h,2);}
 void camera_in(uint32_t view){
     if(view!=0)return;const uint32_t cam=word(0x8005AEC0);const uint32_t rec=player_record();if(!ram(cam,0x70)||!rec)return;
-    uint8_t*r=memory_get_ram_ptr();std::memcpy(saved_cam,r+(cam&0x1fffff),0x70);
+    uint8_t*r=memory_get_ram_ptr();std::memcpy(saved_cam,r+(cam&RR_RAM_MASK),0x70);
     int16_t m[9];std::memcpy(m,saved_cam+0x5C,18);
     const double down_scale=[&]{double l=std::sqrt((double)m[3]*m[3]+(double)m[4]*m[4]+(double)m[5]*m[5])/4096;return l>.5&&l<1.2?l:.833;}();
     if(!yaw_set){yaw_base=std::atan2((double)m[6],(double)m[8])*180/kPi+180-35;yaw_set=true;}   // first view: the bike's front three-quarter
     const Tune t=tune();const double a=(yaw_base+yaw)*kPi/180;
-    int32_t b[3];std::memcpy(b,r+((rec+0xC)&0x1fffff),12);
+    int32_t b[3];std::memcpy(b,r+((rec+0xC)&RR_RAM_MASK),12);
     const double T[3]={(double)b[0],b[1]+t.aim,(double)b[2]},C[3]={b[0]+t.radius*std::sin(a),b[1]+t.height,b[2]+t.radius*std::cos(a)};
     double f[3]={T[0]-C[0],T[1]-C[1],T[2]-C[2]};auto unit=[](double*v){double n=std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);if(n>0)for(int i=0;i<3;i++)v[i]/=n;};unit(f);
     // Turned a little to the left of the bike, so it stands in the picture's
     // right part, clear of the panel.
     const double p=t.pan*kPi/180,fx=f[0]*std::cos(p)-f[2]*std::sin(p),fz=f[0]*std::sin(p)+f[2]*std::cos(p);f[0]=fx;f[2]=fz;unit(f);
     double rt[3]={f[2],0,-f[0]};unit(rt);const double dn[3]={f[1]*rt[2]-f[2]*rt[1],f[2]*rt[0]-f[0]*rt[2],f[0]*rt[1]-f[1]*rt[0]};
-    uint8_t*c=r+(cam&0x1fffff);
+    uint8_t*c=r+(cam&RR_RAM_MASK);
     for(int i=0;i<3;i++){int32_t v=(int32_t)std::lround(C[i]);std::memcpy(c+0x1C+4*i,&v,4);int32_t fine=v*1024;std::memcpy(c+0x10+4*i,&fine,4);}
     for(int i=0;i<3;i++){put16(c+0x5C+2*i,(int)std::lround(rt[i]*4096));put16(c+0x62+2*i,(int)std::lround(dn[i]*4096*down_scale));put16(c+0x68+2*i,(int)std::lround(f[i]*4096));}
     // The sky turns by +0x7C, the heading atan2(x, z) of the forward row in 4096ths of a turn (0x800650D0).
@@ -447,8 +448,8 @@ int players(){const uint32_t c=word(0x8005B2F8);return ram(c,0x34)?(int)word(c+0
 bool photo_possible(){return phase==OFF&&!rrpc::netplay()&&race_overlay()&&players()==1&&rrpc::race_pause_menu()&&player_record();}
 void photo_begin(){
     const uint32_t cam=word(0x8005AEC0),rec=player_record();if(!ram(cam,0x80)||!rec)return;
-    uint8_t*r=memory_get_ram_ptr();std::memcpy(ph_saved,r+(cam&0x1fffff),0x80);ph_have=true;
-    int32_t b[3],c[3];std::memcpy(b,r+((rec+0xC)&0x1fffff),12);std::memcpy(c,ph_saved+0x1C,12);
+    uint8_t*r=memory_get_ram_ptr();std::memcpy(ph_saved,r+(cam&RR_RAM_MASK),0x80);ph_have=true;
+    int32_t b[3],c[3];std::memcpy(b,r+((rec+0xC)&RR_RAM_MASK),12);std::memcpy(c,ph_saved+0x1C,12);
     // From where the game's camera is now, so the picture starts as it was.
     const double dx=c[0]-b[0],dz=c[2]-b[2];ph_yaw=std::atan2(dx,dz);ph_radius=std::clamp(std::sqrt(dx*dx+dz*dz),120.0,3000.0);ph_height=std::clamp((double)(c[1]-b[1]),-1500.0,-20.0);
     photo=true;ph_since=ph_poll=SDL_GetTicks();for(bool&k:ph_k)k=false;   // ph_last stays: the Cross that chose Photo mode is still held
@@ -459,18 +460,18 @@ void photo_begin(){
 }
 // restore false: the race is gone (or online), so the saved camera has no home.
 void photo_end(bool restore=true){
-    if(restore&&photo&&ph_have){const uint32_t cam=word(0x8005AEC0);if(ram(cam,0x80))std::memcpy(memory_get_ram_ptr()+(cam&0x1fffff),ph_saved,0x80);}
+    if(restore&&photo&&ph_have){const uint32_t cam=word(0x8005AEC0);if(ram(cam,0x80))std::memcpy(memory_get_ram_ptr()+(cam&RR_RAM_MASK),ph_saved,0x80);}
     photo=false;ph_have=false;
 }
 void photo_camera(uint32_t view){
     if(view!=0||!photo)return;const uint32_t cam=word(0x8005AEC0),rec=player_record();if(!ram(cam,0x80)||!rec)return;
-    uint8_t*r=memory_get_ram_ptr();int32_t b[3];std::memcpy(b,r+((rec+0xC)&0x1fffff),12);
+    uint8_t*r=memory_get_ram_ptr();int32_t b[3];std::memcpy(b,r+((rec+0xC)&RR_RAM_MASK),12);
     int16_t m[9];std::memcpy(m,ph_saved+0x5C,18);
     const double down_scale=[&]{double l=std::sqrt((double)m[3]*m[3]+(double)m[4]*m[4]+(double)m[5]*m[5])/4096;return l>.5&&l<1.2?l:.833;}();
     const double T[3]={(double)b[0],b[1]+PH_AIM,(double)b[2]},C[3]={b[0]+ph_radius*std::sin(ph_yaw),b[1]+ph_height,b[2]+ph_radius*std::cos(ph_yaw)};
     double f[3]={T[0]-C[0],T[1]-C[1],T[2]-C[2]};auto unit=[](double*v){double n=std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);if(n>0)for(int i=0;i<3;i++)v[i]/=n;};unit(f);
     double rt[3]={f[2],0,-f[0]};unit(rt);const double dn[3]={f[1]*rt[2]-f[2]*rt[1],f[2]*rt[0]-f[0]*rt[2],f[0]*rt[1]-f[1]*rt[0]};
-    uint8_t*c=r+(cam&0x1fffff);
+    uint8_t*c=r+(cam&RR_RAM_MASK);
     for(int i=0;i<3;i++){int32_t v=(int32_t)std::lround(C[i]);std::memcpy(c+0x1C+4*i,&v,4);int32_t fine=v*1024;std::memcpy(c+0x10+4*i,&fine,4);}
     for(int i=0;i<3;i++){put16(c+0x5C+2*i,(int)std::lround(rt[i]*4096));put16(c+0x62+2*i,(int)std::lround(dn[i]*4096*down_scale));put16(c+0x68+2*i,(int)std::lround(f[i]*4096));}
     put16(c+0x7C,(int)std::lround(std::atan2(f[0],f[2])*4096/(2*kPi))&0xFFF);
@@ -496,7 +497,7 @@ struct ShowBike{int id;const char*name,*who;int rank,kind,sheet;};
 const ShowBike kShowBikes[13]={{0,"Desperado","DeSades grunt",0,0,0},{3,"Omaha Brave","DeSades grunt",0,0,1},{9,"Firecracker 250LX","Kaffe grunt",0,1,0},{12,"Banshee 250","Kaffe grunt",0,1,1},
     {1,"AFW Falcon","DeSades lieutenant",1,0,0},{4,"AFW Bandit","DeSades lieutenant",1,0,1},{10,"Missleblade KB650","Kaffe lieutenant",1,1,0},{13,"Impotent 600LS","Kaffe lieutenant",1,1,1},
     {2,"Viper","DeSades captain",2,0,0},{5,"Nomad 1100","DeSades captain",2,0,1},{11,"Tsunami XR950","Kaffe captain",2,1,0},{14,"Vendetta 950GS","Kaffe captain",2,1,1},{-1,"Police bike","police",2,2,0}};
-uint16_t half_at(uint32_t p){uint16_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&0x1fffff),2);return v;}
+uint16_t half_at(uint32_t p){uint16_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&RR_RAM_MASK),2);return v;}
 int own_show_bike(){const int id=byte_at(0x800D81DF);for(int i=0;i<13;i++)if(kShowBikes[i].id==id)return i;return -1;}
 std::string bike_caption(){const int i=bike_view?bike_view-1:own_show_bike();if(i<0)return "Your bike";return std::string(kShowBikes[i].name)+" ("+kShowBikes[i].who+(bike_view?")":", yours)");}
 int bike_retry=-1;   // the picture was being drawn: tried again next poll
@@ -544,7 +545,7 @@ void leave(uint64_t now,int from){bars_release();wheel_close(true);if(mouse_show
     draw_cover(1,"BACK TO THE MENU","Your rider look is saved.");cover_front.store(1);}
 }
 // gpu_geometry.py HUD_EDIT (GPU side): the race's 2D overlay is moved off screen, but for the bars above.
-extern "C" int rr_showroom_hud_keep(uint32_t a){const uint32_t lo=keep_lo.load(),hi=keep_hi.load();a&=0x1FFFFFu;if(lo&&a>=lo&&a<hi)return 1;
+extern "C" int rr_showroom_hud_keep(uint32_t a){const uint32_t lo=keep_lo.load(),hi=keep_hi.load();a&=RR_RAM_MASK;if(lo&&a>=lo&&a<hi)return 1;
     for(auto&k:name_keep){const uint64_t v=k.load();if(v&&a>=(uint32_t)(v>>32)&&a<(uint32_t)v)return 1;}return 0;}
 extern "C" uint32_t spu_read(uint32_t);extern "C" void __real_spu_write(uint32_t,uint32_t);
 extern "C" int rr_showroom_hud_off(void){return phase==LIVE||photo;}
@@ -678,7 +679,8 @@ bool showroom_event(const SDL_Event&e){
         return true;   // the keys belong to photo mode while it is on
     }
     if(e.type==SDL_EVENT_KEY_DOWN||e.type==SDL_EVENT_KEY_UP){const bool down=e.type==SDL_EVENT_KEY_DOWN;
-        if(e.key.key==SDLK_Q)key_q=down;else if(e.key.key==SDLK_E)key_e=down;key_turn=(key_e?1:0)-(key_q?1:0);}
+        if(e.key.key==SDLK_Q)key_q=down;else if(e.key.key==SDLK_E)key_e=down;key_turn=(key_e?1:0)-(key_q?1:0);
+        if(down&&(e.key.key==SDLK_Q||e.key.key==SDLK_E))last_key=SDL_GetTicks();}   // Q / E only turn here: in some layouts one is also Circle or Triangle, which leaves
     if(phase==LIVE&&(e.type==SDL_EVENT_MOUSE_MOTION||e.type==SDL_EVENT_MOUSE_BUTTON_DOWN||e.type==SDL_EVENT_MOUSE_BUTTON_UP||e.type==SDL_EVENT_MOUSE_WHEEL)){
         // The panel fills the window's height from its left edge: its pixels are the
         // window's scaled by PH / height.
@@ -734,7 +736,7 @@ bool other_rider(uint32_t obj){
     for(unsigned i=0;i<16;i++){const uint32_t r=base+i*0x448;if(r!=me&&word(r+0x38)==obj)return true;}
     return false;
 }
-void unhide(){if(!hidden)return;uint8_t*r=memory_get_ram_ptr();std::memcpy(r+((hidden+0x34)&0x1fffff),&hidden_words[0],4);std::memcpy(r+((hidden+0xB0)&0x1fffff),&hidden_words[1],4);hidden=0;}
+void unhide(){if(!hidden)return;uint8_t*r=memory_get_ram_ptr();std::memcpy(r+((hidden+0x34)&RR_RAM_MASK),&hidden_words[0],4);std::memcpy(r+((hidden+0xB0)&RR_RAM_MASK),&hidden_words[1],4);hidden=0;}
 // The state a bar shows: the one whose row is being picked (owner, 18 Dec: "the hud shows each health
 // state when you are selecting each"), else full. RR_BAR_*.
 int showroom_bar_state(int bar){
@@ -743,13 +745,13 @@ int showroom_bar_state(int bar){
     return RR_BAR_FULL;}
 // The name under the bars: how far right it moves (0: not in the showroom), and where its letters are.
 int showroom_name_dx(){return phase==LIVE?BAR_DX:0;}
-void showroom_name_at(uint32_t start,uint32_t end){if(phase==LIVE)name_keep[name_next++&1].store((uint64_t)(start&0x1FFFFFu)<<32|(end&0x1FFFFFu));}
+void showroom_name_at(uint32_t start,uint32_t end){if(phase==LIVE)name_keep[name_next++&1].store((uint64_t)(start&RR_RAM_MASK)<<32|(end&RR_RAM_MASK));}
 void showroom_bar_hook(int bar,uint32_t block,uint32_t box){
     if(phase!=LIVE||bar<0||bar>1||box!=block+ST_OFF[bar*3+2]||!status_ok(block))return;
     bars_move(block,bar,BAR_DX);
     if(bar!=1)return;
     if(kept_block!=block){bars_release();bars_move(block,0,BAR_DX);bars_move(block,1,BAR_DX);kept_block=block;
-        keep_lo.store((block+ST_OFF[0])&0x1FFFFFu);keep_hi.store((block+ST_OFF[5]+16)&0x1FFFFFu);}
+        keep_lo.store((block+ST_OFF[0])&RR_RAM_MASK);keep_hi.store((block+ST_OFF[5]+16)&RR_RAM_MASK);}
 }
 void showroom_observe(uint32_t pc){
     if(pc!=0x8001CD5C&&pc!=0x80067AC4&&pc!=0x80068438&&pc!=0x800C8B24&&pc!=0x800C8CD4)return;
@@ -768,8 +770,8 @@ void showroom_observe(uint32_t pc){
     if(pc==0x80067AC4){if(word(0x80067AC4)!=0x27BDFF88u||word(0x80068438)!=0x8FBF0074u)return;camera_in(0);
         unhide();const uint32_t obj=debug_cpu_ptr->gpr[4];
         static const bool hide=[]{const char*e=std::getenv("RR_SHOWROOM_HIDE");return !e||e[0]!='0';}();   // dev: 0 keeps the other riders drawn
-        if(hide&&ram(obj,0xB4)&&other_rider(obj)){uint8_t*r=memory_get_ram_ptr();hidden=obj;std::memcpy(&hidden_words[0],r+((obj+0x34)&0x1fffff),4);std::memcpy(&hidden_words[1],r+((obj+0xB0)&0x1fffff),4);
-            const uint32_t z=0,none=0xffffffffu;std::memcpy(r+((obj+0x34)&0x1fffff),&z,4);std::memcpy(r+((obj+0xB0)&0x1fffff),&none,4);}
+        if(hide&&ram(obj,0xB4)&&other_rider(obj)){uint8_t*r=memory_get_ram_ptr();hidden=obj;std::memcpy(&hidden_words[0],r+((obj+0x34)&RR_RAM_MASK),4);std::memcpy(&hidden_words[1],r+((obj+0xB0)&RR_RAM_MASK),4);
+            const uint32_t z=0,none=0xffffffffu;std::memcpy(r+((obj+0x34)&RR_RAM_MASK),&z,4);std::memcpy(r+((obj+0xB0)&RR_RAM_MASK),&none,4);}
         return;}
     const uint32_t view=debug_cpu_ptr->gpr[4];if(view>3)return;
     if(pc==0x800C8B24)camera_in(view);

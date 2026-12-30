@@ -64,6 +64,25 @@ def extend(src):
         "            s_last_interrupt_check_cycle = psx_get_cycle_count();\n"
         "            psx_idle_note_check(cpu, check_pc);\n",
         "            psx_idle_note_check(cpu, check_pc);   /* RR: no check stamps (interrupt_edges.py EXACT_SKIP) */\n")
+    # Speed (29 Dec 2026): the common check finds nothing pending and no waiting loop. It counts itself as the full one does and
+    # leaves; the full one, with its half kilobyte of stack and eight saved registers, is only entered for the rest.
+    src = _sub(src, "\nvoid psx_check_interrupts(CPUState* cpu) {\n",
+        "\nstatic __attribute__((noinline)) void rr_check_interrupts_full(CPUState* cpu);\n"
+        "void psx_check_interrupts(CPUState* cpu) {\n"
+        "#ifndef PSX_COSIM\n"
+        "    extern int g_ls_suppress_record, psx_netplay_active(void), rr_idle_note_quick(uint32_t);\n"
+        "    if (!g_psx_guest_time_frozen && g_psx_cyc_batch == 0u && (!g_psx_cyc_local_acc || *g_psx_cyc_local_acc == 0u) &&\n"
+        "        !(in_exception | s_defer_switch_pending) && (i_stat & i_mask) == 0u && g_idle_skip_enabled > 0 &&\n"
+        "        (cpu->cop0[COP0_CAUSE] & cpu->cop0[COP0_SR] & 0x0300u) == 0u && ((s_fast_maintenance + 1u) & 0x3FFFu) != 0u &&\n"
+        "        !psx_netplay_active() && rr_idle_note_quick(g_dirty_safe_resume_pc ? g_dirty_safe_resume_pc : s_compiled_interrupt_resume_pc)) {\n"
+        "        s_irq_path_entry++; s_irq_path_fast_none++; s_fast_maintenance++;\n"
+        "        if (g_ls_suppress_record > 0) g_ls_suppress_record--;\n"
+        "        return;\n"
+        "    }\n"
+        "#endif\n"
+        "    rr_check_interrupts_full(cpu);\n"
+        "}\n"
+        "static __attribute__((noinline)) void rr_check_interrupts_full(CPUState* cpu) {\n")
     # Direct calls (direct_calls.py, 7 Dec 2026): a ReturnFromException longjmp unwinds past the
     # trampoline's stop-address restore (bios_dispatch_fast.py) and past direct calls in
     # progress, as it does past the dispatch depth: save both with it.

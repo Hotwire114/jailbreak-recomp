@@ -133,7 +133,26 @@ def extend(src):
     src = _sub(src, "    atomic_store(&R.wpos, w + size);\n", "    R.rr_w = w + size;\n    atomic_store(&R.wpos, w + size);\n")
     src = _sub(src, "    uint64_t w = atomic_load(&R.wpos);\n    emu_wait(pred_drained, w);\n",
         "    publish();\n    uint64_t w = atomic_load(&R.wpos);\n    emu_wait(pred_drained, w);\n")
-    if src.count("&R.wpos") != 9:
+    src = _sub(src, "void rt_drain(void) {\n",
+        "/* RR: the queue in words, for a hang's log line (gpu_geometry.py rr_gw_stuck). */\n"
+        "void rt_say(char *out, int n) {\n"
+        "    snprintf(out, (size_t)n, \"queue: written %llu (%u unpublished), published %llu, read %llu, last seen %llu; render sleeps %d, producer sleeps %d; held %d, asked %d, given %d, pending %d (op %u); frames %llu made, %llu shown\",\n"
+        "        (unsigned long long)R.rr_w, (unsigned)R.rr_unpub, (unsigned long long)atomic_load(&R.wpos), (unsigned long long)atomic_load(&R.rpos), (unsigned long long)R.rr_seen,\n"
+        "        atomic_load(&R.render_sleeping), atomic_load(&R.emu_sleeping), R.held, R.release_req, atomic_load(&R.released), R.pending, (unsigned)R.pend_op,\n"
+        "        (unsigned long long)atomic_load(&R.frames_produced), (unsigned long long)atomic_load(&R.frames_consumed));\n"
+        "}\n"
+        "void rt_drain(void) {\n")
+    src = _sub(src, "#include <stdlib.h>\n", "#include <stdlib.h>\n#include <stdio.h>\n")
+    # The queue has room for one writer. During a race's draw list that is the graphics worker (gpu_geometry.py rr_gw_*), so the
+    # game thread lets it finish before it writes, waits or takes the context itself. Two at once spoil a record, or one of them
+    # sleeps through its wake-up, and the game stands still for good (28 Dec 2026: twice in some 75 rides with 100 riders).
+    src = _sub(src, "static inline uint64_t align_up(uint64_t n) {\n", "extern void rr_gw_sync(const char *why);   /* RR (render_fast.py): one writer at a time */\nstatic inline uint64_t align_up(uint64_t n) {\n")
+    for at in ("    if (!rt_running() || R.pending || op == OP_PAD) return NULL;\n", "void rt_frame_end(void) {\n    if (!rt_running()) return;\n",
+               "void rt_drain(void) {\n    if (!rt_running() || R.held) return;\n", "void rt_acquire(const char *reason) {\n    if (!rt_running() || R.held) return;\n",
+               "void rt_release(void) {\n    if (!rt_running() || !R.held) return;\n", "void rt_stop(void) {\n    if (!rt_running()) return;\n"):
+        if at.startswith("    "): src = _sub(src, at, "    if (!rt_running() || op == OP_PAD) return NULL;\n    rr_gw_sync(\"a draw command\");\n    if (R.pending) return NULL;\n")
+        else: src = _sub(src, at, at + '    rr_gw_sync("%s");\n' % at.split('(')[0].split()[-1])
+    if src.count("&R.wpos") != 10:
         raise RuntimeError(f'render_fast: the ring position is used somewhere new ({src.count("&R.wpos")}); review publish()')
     return src
 

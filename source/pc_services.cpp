@@ -1,5 +1,7 @@
 /* Built-in PC graphics, local achievements and optional presence.
  * LGPL-2.1-or-later. No original game code or assets. */
+#include "ram_range.h"
+#include "thrash_field.h"
 #include "pc_services.h"
 #include "cpu_state.h"
 struct CPUState;extern "C" CPUState* debug_cpu_ptr;
@@ -20,11 +22,13 @@ extern "C" int psx_netplay_active(void);
 #include "gpu.h"
 #include "pgxp.h"
 #include "achievements.h"
+#include "recomp_launcher.h"
 #include "memcard.h"
 #include "game_icon.h"
 #include "netplay_session.h"
 #include "showroom.h"
 #include "solo_modes.h"
+#include "quick_resume.h"
 #include <algorithm>
 #include <SDL3/SDL.h>
 #include <windows.h>
@@ -59,6 +63,7 @@ extern "C" void rr_fps120_set(int);
 extern "C" void gr_set_texture_filter(int);
 extern "C" void gl_renderer_rr_post_set(int,int,int,int);   // gpu_presentation.py post_effects
 extern "C" void gl_renderer_rr_post_time(int);
+extern "C" void rr_hdr_set(int);   // hdr_output.cpp
 extern "C" void gl_renderer_rr_shadow_set(int);   // gpu_presentation.py shadow_smoothing
 extern "C" void rr_sky_hd_set(int);   // native_ui.cpp: the new sky paintings
 // Launcher Display > Movies: Widescreen ([display] fmv_wide). Read once, on the
@@ -94,7 +99,11 @@ void flush(){
     for(int i=0;i<RR_ACH_COUNT;i++){wchar_t key[16],value[32];std::swprintf(key,16,L"unlock%d",i);std::swprintf(value,32,L"%llu",(unsigned long long)unlock[i]);ok=WritePrivateProfileStringW(L"achievements",key,value,achievements)&&ok;}
     WritePrivateProfileStringW(nullptr,nullptr,nullptr,achievements);if(ok)dirty=false;
 }
-void shutdown(){flush();rrpc::presence_stop();}
+void career_last();
+void shutdown(){career_last();flush();rrpc::presence_stop();rrpc::rl_stop();}
+// RecompLauncher (recomp_launcher.cpp): what it was told this run, 1 as earned before, 2 as earned now.
+uint8_t told[RR_ACH_COUNT];
+void tell(int id,bool now){if(told[id]>=(now?2:1))return;told[id]=now?2:1;rrpc::rl_event(rr_achievements[id].event,!now);}
 void load(){
     if(loaded)return;wchar_t path[32768];DWORD n=GetModuleFileNameW(nullptr,path,32768);if(!n||n>=32768)return;
     auto*slash=std::wcsrchr(path,L'\\');if(!slash)return;std::wcscpy(slash+1,L"..\\launcher.ini");GetFullPathNameW(path,32768,settings,nullptr);
@@ -116,7 +125,7 @@ void load(){
     options.texture_correction=rr_tc_load(step(L"texture_correction",rr_tc_steps));if(options.texture_correction>=tc_steps)options.texture_correction=0;   // Precise vertices: 0 Off, 2 On (Full); the old On (1) reads as Off
     options.aa=step(L"antialiasing",rr_aa_steps);options.scanlines=step(L"scanlines",rr_scanline_steps);options.draw=step(L"draw_distance",rr_draw_steps);
     for(int e=0;e<rr_post_effects;e++){wchar_t key[16];std::swprintf(key,16,RR_WFMT_CHARS,rr_post_key(e));options.post[e]=step(key,rr_post_steps);}
-    options.shadow=step(L"shadow",rr_shadow_steps);
+    options.shadow=step(L"shadow",rr_shadow_steps);options.hdr=step(L"hdr",rr_hdr_steps);
     rr_sky_hd_set(GetPrivateProfileIntW(L"display",L"new_skies",1,settings)!=0);   // [display] new_skies=0: the game's own clouds (no menu row yet)
     // Online: the host's settings that change game state (netplay_session.cpp);
     // texture correction (GTE geometry correction) off on both PCs.
@@ -154,11 +163,18 @@ void set_window_icon(SDL_Window*w){
 bool apply_aspect(int aspect){const int nums[]={4,16,21},dens[]={3,9,9};psx_ws_set_native_wide(0);gpu_ws_set_nw_hud_corners(0);gpu_ws_set_full_2d(1);gpu_ws_set_nw_backdrop(0);if(!psx_debug_display_aspect(nums[aspect],dens[aspect],0))return false;if(auto*w=window()){int width,height;SDL_GetWindowSize(w,&width,&height);if(!options.fullscreen)SDL_SetWindowSize(w,width,width*dens[aspect]/nums[aspect]);}return true;}
 // Nothing unlocks while a cheat is on (cheats_runtime.h) or a Gameplay value of
 // the F2 editor is not 100% (gameplay_editor.cpp).
-void award(int id){if(id<0||id>=RR_ACH_COUNT||unlock[id]||rrpc::cheats_active()||rrpc::gameplay_active())return;unlock[id]=(uint64_t)std::time(nullptr);dirty=true;flush();psx_mod_counter_add("rr.achievement.unlocked",1);}
-void award_counts(){
-    if(finishes>=1)award(RR_A_FINISH1);if(finishes>=10)award(RR_A_FINISH10);if(finishes>=50)award(RR_A_FINISH50);
-    if(wins>=1)award(RR_A_WIN1);if(wins>=3)award(RR_A_WIN3);if(wins>=10)award(RR_A_WIN10);
-    if(rr_mode_count(modes)>=4)award(RR_A_ALL_MODES);
+// Earned again, one from a single feat is told to RecompLauncher once a run as earned now (one it knew only as earned before can
+// so become Ranked). now: false for what was found done already: totals and saved careers.
+void award(int id,bool now=true){
+    if(id<0||id>=RR_ACH_COUNT||(unlock[id]&&(!now||told[id]==2))||rrpc::cheats_active()||rrpc::gameplay_active())return;
+    tell(id,now);if(unlock[id])return;
+    unlock[id]=(uint64_t)std::time(nullptr);dirty=true;flush();psx_mod_counter_add("rr.achievement.unlocked",1);}
+// A total: told as earned now only when it is reached now.
+void award_total(int id,bool now){if(!unlock[id])award(id,now);}
+void award_counts(bool now){
+    if(finishes>=1)award_total(RR_A_FINISH1,now);if(finishes>=10)award_total(RR_A_FINISH10,now);if(finishes>=50)award_total(RR_A_FINISH50,now);
+    if(wins>=1)award_total(RR_A_WIN1,now);if(wins>=3)award_total(RR_A_WIN3,now);if(wins>=10)award_total(RR_A_WIN10,now);
+    if(rr_mode_count(modes)>=4)award_total(RR_A_ALL_MODES,now);
 }
 // Race results. The race flag *(0x8005B2F8) is 1 while racing and 6 on the
 // results screen; a finish is a results screen after racing. Mode (0x800D5D38
@@ -182,59 +198,83 @@ void award_counts(){
 //  * the race's rank: the frontend rank 0x800D80DC (0/2/4: Grunt, Lieutenant, Captain).
 // Nice Guys Finish First is decided with the result (race_results).
 bool feat_attacked;int feat_rank;
+extern "C" int psx_netplay_local_slot(void);
 void race_feats(){
     auto*r=memory_get_ram_ptr();
-    auto ok=[](uint32_t a,uint32_t n){return (a&0xffe00000)==0x80000000&&(a&0x1fffff)+n<=0x1ff000;};
-    auto w32=[&](uint32_t a){uint32_t v;std::memcpy(&v,r+(a&0x1fffff),4);return v;};
+    auto ok=[](uint32_t a,uint32_t n){return a>=0x80000000u&&a<RR_RAM_TOP&&(a&RR_RAM_MASK)+n<=RR_RAM_SIZE-0x1000u;};
+    auto w32=[&](uint32_t a){uint32_t v;std::memcpy(&v,r+(a&RR_RAM_MASK),4);return v;};
     static bool on;static uint8_t kos;static uint16_t weapons;static uint32_t hits[12];
-    const uint32_t cfg=w32(0x8005B2F8);if(!ok(cfg,0x44)){on=false;return;}
-    if(r[cfg&0x1fffff]!=1){on=false;return;}
+    const uint32_t cfg=w32(0x8005B2F8);if(!ok(cfg,0x44)||(rrpc::netplay()&&psx_netplay_local_slot()!=0)){on=false;return;}   // online the first rider is the host
+    if(r[cfg&RR_RAM_MASK]!=1){on=false;return;}
     const uint32_t p1=w32(0x8005B3A0);if(!ok(p1,0x448))return;
     const uint32_t bike=w32(p1+0x354),rec=w32(p1+0x43C),clock=w32(cfg+0x10);
     const bool wanted=rrpc::wanted_police();
-    uint16_t carried=ok(rec,0x30)?(uint16_t)(r[(rec+0x2C)&0x1fffff]|r[(rec+0x2D)&0x1fffff]<<8)&0x1FF:0;
-    if(!on){on=true;feat_attacked=false;feat_rank=r[0x0D80DC];kos=r[0x0D81F1];weapons=carried;
-        std::memcpy(hits,r+(0x800CD548&0x1fffff),sizeof hits);return;}
+    uint16_t carried=ok(rec,0x30)?(uint16_t)(r[(rec+0x2C)&RR_RAM_MASK]|r[(rec+0x2D)&RR_RAM_MASK]<<8)&0x1FF:0;
+    static uint32_t last;const bool fresh=clock<last||clock<60;last=clock;
+    if(!on){static int loads;const bool slot=loads!=rrpc::quick_loads();loads=rrpc::quick_loads();   // from quick resume: what he did before is not known, so not without an attack
+        on=true;if(slot&&clock>=60)feat_attacked=true;else if(fresh)feat_attacked=false;feat_rank=r[0x0D80DC];kos=r[0x0D81F1];weapons=carried;
+        std::memcpy(hits,r+(0x800CD548&RR_RAM_MASK),sizeof hits);return;}
     {const uint8_t ko=r[0x0D81F1],d=(uint8_t)(ko-kos);kos=ko;if(d>0&&d<8)award(RR_A_FIRST_KO);}
     if(ok(rec,0x30)){
         if(clock>=120&&!wanted&&(carried&~weapons))award(RR_A_STEAL);
         if(clock>=120&&!wanted&&carried==0x1FF)award(RR_A_COLLECTOR);
         weapons=carried;}
-    {uint32_t now_[12];std::memcpy(now_,r+(0x800CD548&0x1fffff),sizeof now_);
+    {uint32_t now_[12];std::memcpy(now_,r+(0x800CD548&RR_RAM_MASK),sizeof now_);
      for(int e=0;e<4;e++){const uint32_t*n=now_+3*e,*o=hits+3*e;
          if((n[0]!=o[0]||n[1]!=o[1]||n[2]!=o[2])&&(n[0]==p1||(bike&&n[0]==bike))){feat_attacked=true;psx_mod_counter_add("rr.achievement.attack_seen",1);}}
      std::memcpy(hits,now_,sizeof hits);}
     if(ok(bike,0x260)&&w32(bike+0x25C)==3&&clock<600)award(RR_A_FLYING_START);
 }
 void race_results(){
-    auto*r=memory_get_ram_ptr();uint32_t p;std::memcpy(&p,r+(0x8005B2F8&0x1fffff),4);if((p&0xffe00000)!=0x80000000)return;
-    static bool raced;static int mode,players,place;const int flag=r[p&0x1fffff];
-    if(flag==1){if(!raced)place=0;raced=true;mode=r[0x0D5D3C];players=r[0x0D5D68];
-        uint32_t base,rec,crossed;std::memcpy(&base,r+(0x8005B3A0&0x1fffff),4);
-        if((base&0xffe00000)==0x80000000&&(base&0x1fffff)<0x1ff000){std::memcpy(&rec,r+((base+0x43C)&0x1fffff),4);
-            if((rec&0xffe00000)==0x80000000&&(rec&0x1fffff)<0x1ff000){std::memcpy(&crossed,r+((rec+0x28)&0x1fffff),4);
-                const int pl=r[(rec+0x27)&0x1fffff];if(!crossed&&pl<248)place=pl;}}
+    auto*r=memory_get_ram_ptr();uint32_t p;std::memcpy(&p,r+(0x8005B2F8&RR_RAM_MASK),4);if((p&0xffe00000)!=0x80000000)return;
+    static bool raced;static int mode,players,place;static uint32_t mine;const int flag=r[p&RR_RAM_MASK];   // mine: his race record, Player 1's unless he joined online
+    if(flag==1){if(!raced){place=0;mine=0x800D5758;}raced=true;mode=r[0x0D5D3C];players=r[0x0D5D68];
+        uint32_t base,rec,crossed;std::memcpy(&base,r+(0x8005B3A0&RR_RAM_MASK),4);
+        if(rrpc::netplay()){const int s=psx_netplay_local_slot();if(s>0)base+=0x448u*(uint32_t)(s<2?s:2+2*(s-2));}
+        if(base>=0x80000000u&&base<RR_RAM_TOP-0x1000u){std::memcpy(&rec,r+((base+0x43C)&RR_RAM_MASK),4);
+            if(rec>=0x80000000u&&rec<RR_RAM_TOP-0x1000u){std::memcpy(&crossed,r+((rec+0x28)&RR_RAM_MASK),4);
+                const int pl=r[(rec+0x27)&RR_RAM_MASK];if(!crossed&&pl<248)place=pl;if(rrpc::netplay())mine=rec;}}
         return;}
     if(flag!=6||!raced)return;raced=false;
     // Player 1's race record (0x800D5758) +0x27: 0xFF wrecked, 0xFE busted
     // (race_end.py); those results screens are not a finish.
-    const int status=r[0x0D5758+0x27];if(status==0xFF||status==0xFE){psx_mod_counter_add("rr.achievement.out",1);return;}
+    const int status=r[(mine+0x27)&RR_RAM_MASK];if(status==0xFF||status==0xFE){psx_mod_counter_add("rr.achievement.out",1);return;}
     if(rrpc::cheats_active()||rrpc::gameplay_active())return;
     const int m=mode&~2,bit=mode&0x20?RR_MODE_JAILBREAK:m==1?RR_MODE_FIVEO:m==4?RR_MODE_TRIAL:m==8||m==24?RR_MODE_SIDECAR:m==16?RR_MODE_SKULL:m==17?RR_MODE_COPS:0;
-    finishes++;modes|=bit;dirty=true;psx_mod_counter_add("rr.achievement.finish",1);
-    if(players==1&&bit!=RR_MODE_TRIAL&&place<=2){award(RR_A_PODIUM);if(place==0){wins++;psx_mod_counter_add("rr.achievement.win",1);}}
+    finishes++;modes|=bit;dirty=true;psx_mod_counter_add("rr.achievement.finish",1);award(RR_A_FINISH1);
+    if(players==1&&bit!=RR_MODE_TRIAL&&place<=2){award(RR_A_PODIUM);if(place==0){wins++;psx_mod_counter_add("rr.achievement.win",1);award(RR_A_WIN1);}}
     if(players==1&&bit==RR_MODE_JAILBREAK&&place==0&&feat_rank>=4&&!feat_attacked)award(RR_A_NICE_GUYS);
     if(bit==RR_MODE_JAILBREAK)award(RR_A_JAILBREAK);if(bit==RR_MODE_FIVEO)award(RR_A_FIVEO);if(bit==RR_MODE_SIDECAR)award(RR_A_SIDECAR);
     if(bit==RR_MODE_TRIAL)award(RR_A_TRIAL);if(bit==RR_MODE_SKULL)award(RR_A_SKULL);if(bit==RR_MODE_COPS)award(RR_A_COPS);
     if(players==2)award(RR_A_TWO_PLAYER);
-    award_counts();flush();
+    award_counts(true);flush();
+}
+// The career being played (0x800D80D8, a saved profile's bytes from +0xDC): a rank or the ninth qualification reached now, not
+// one that came with a loaded career (whose bytes are then a card's). career_check awards it once it is saved.
+bool career_rose[RR_ACH_COUNT];
+void career_watch(){
+    static uint32_t mode;static int rank,count,loads;const uint8_t*now=memory_get_ram_ptr()+0xD80D8;
+    if(rrpc::quick_busy())return;   // looked at once it is through
+    uint32_t m;std::memcpy(&m,now,4);const int k=now[4]<6?now[4]/2:0,n=now[0x11];
+    if(loads!=rrpc::quick_loads()){loads=rrpc::quick_loads();mode=m;rank=k;count=n;std::memset(career_rose,0,sizeof career_rose);return;}   // quick resume: that race's career, nothing reached now, and what waited for its save is undone
+    if(m==mode&&k==rank&&n==count)return;
+    const bool up=m==mode&&(k>rank||(k==rank&&n>count));const int was=rank;mode=m;rank=k;count=n;
+    if(m!=32&&m!=1)return;
+    static uint8_t card[MEMCARD_SIZE];
+    for(int c=0;c<2;c++){if(!memcard_is_present(c)||memcard_export_raw(c,card)!=0)continue;
+        for(int f=1;f<16;f++)for(int p=0;p<10;p++)if(!std::memcmp(card+f*8192+0x834+p*0x1E4+0xDC,now,0x20)){rrpc::rl_save_loaded();return;}}   // loaded from a card
+    if(!up||(k==was&&(m!=32||n!=9)))return;
+    if(m==32){if(k>was)career_rose[k==1?RR_A_LIEUTENANT:RR_A_CAPTAIN]=true;if(n==9)career_rose[RR_A_ALL_QUALIFIED]=true;}
+    else if(k>was){career_rose[k==1?RR_A_METER_MAID:RR_A_PATROLMAN]=true;if(k==2)career_rose[RR_A_SERGEANT]=true;}
+    psx_mod_counter_add("rr.achievement.career_rose",1);
 }
 // Career ranks from the saves on both memory cards (the live card images):
 // BASLUS-01053ROADRASH, 10 profiles of 0x1E4 bytes from block offset 0x834
 // (PROGRESS-0.15-saves.md): +0 0 = used, +0xDC mode (32 Jail Break, 1 Five-O),
 // +0xE0 rank (0-1 / 2-3 / 4-5), +0xED qualifications, +0x1DC/+0x1E0 the
-// game's checks over bytes 0..475 (only intact profiles count).
+// game's checks over bytes 0..475 (only intact profiles count). Reached in this run: career_rose; the rest is from earlier.
 void career_check(){
+    const auto rose=[&](int id){if(career_rose[id])award(id);else award_total(id,false);};
     static uint8_t card[MEMCARD_SIZE];
     for(int c=0;c<2;c++){
         if(!memcard_is_present(c)||memcard_export_raw(c,card)!=0||card[0]!='M'||card[1]!='C')continue;
@@ -244,14 +284,15 @@ void career_check(){
                 for(uint32_t i=0;i<0x1DC;i++){s1+=s[i]+i*(uint32_t)(k+2);s2=((s[i]^s2)<<1)+i*(uint32_t)(k+1);}
                 std::memcpy(&c1,s+0x1DC,4);std::memcpy(&c2,s+0x1E0,4);if(c1!=s1||c2!=s2)continue;
                 std::memcpy(&mode,s+0xDC,4);const int rank=s[0xE0]<6?s[0xE0]/2:0;
-                if(mode==32){if(rank>=1)award(RR_A_LIEUTENANT);if(rank>=2)award(RR_A_CAPTAIN);if(s[0xED]>=9)award(RR_A_ALL_QUALIFIED);}
-                if(mode==1&&rank>=2)award(RR_A_SERGEANT);
+                if(mode==32){if(rank>=1)rose(RR_A_LIEUTENANT);if(rank>=2)rose(RR_A_CAPTAIN);if(s[0xED]>=9)rose(RR_A_ALL_QUALIFIED);}
+                if(mode==1&&rank>=2)rose(RR_A_SERGEANT);
                 // Five-O ranks: Meter Maid, Patrolman, Sergeant; a rank's beats all cleared = the next rank.
-                if(mode==1&&rank>=1)award(RR_A_METER_MAID);if(mode==1&&rank>=2)award(RR_A_PATROLMAN);
+                if(mode==1&&rank>=1)rose(RR_A_METER_MAID);if(mode==1&&rank>=2)rose(RR_A_PATROLMAN);
             }
         }
     }
 }
+void career_last(){for(int i=0;i<RR_ACH_COUNT;i++)if(career_rose[i]&&told[i]!=2){career_check();return;}}   // the game closes: a promotion saved in the last second
 // Frame rate option. 60 FPS: the game's own race loop runs every VBlank (fast CPU
 // timing during races, psx_cycles.c recipe). 120 FPS: races also get a 120 Hz
 // VBlank (race_timing.py), real frames at the original speed. Original: PS1 CPU
@@ -284,7 +325,7 @@ void apply_correction(int c){
     pgxp_set_enabled(on);pgxp_set_cpu_mode(0);gte_geometry_correction_set(on);gpu_texture_correction_set(on);
 }
 // Post effects (gpu_presentation.py post_effects): renderer state, next present.
-void apply_post(){gl_renderer_rr_post_set(options.post[0],options.post[1],options.post[2],options.post[3]);gl_renderer_rr_shadow_set(options.shadow);}
+void apply_post(){gl_renderer_rr_post_set(options.post[0],options.post[1],options.post[2],options.post[3]);gl_renderer_rr_shadow_set(options.shadow);rr_hdr_set(options.hdr);}
 // Loading speed. The emulated drive reads at the PS1's 2x speed (~300 KB/s,
 // with seek delays), so every load took as long as on the console.
 // Fast loading: during sustained non-XA disc loads the emulator runs unpaced;
@@ -345,11 +386,11 @@ uint16_t intro_skip_filter(uint16_t buttons){
     if(intro_state!=1)return buttons;
     // Off for good once the main menu is up (checked here: the pad poll runs
     // from power-on, before pc_tick does).
-    auto*r=memory_get_ram_ptr();uint32_t ctx=0,page=0;std::memcpy(&ctx,r+(0x8009c5c8&0x1fffff),4);std::memcpy(&page,r+(0x8009c5b8&0x1fffff),4);
+    auto*r=memory_get_ram_ptr();uint32_t ctx=0,page=0;std::memcpy(&ctx,r+(0x8009c5c8&RR_RAM_MASK),4);std::memcpy(&page,r+(0x8009c5b8&RR_RAM_MASK),4);
     if(ctx==0x800990B4u&&page==1){intro_state=0;psx_mod_counter_add("rr.intro.reached_menu",1);return buttons;}
     // Never in a race or on its results (race flag 1 / 6).
-    uint32_t race=0;std::memcpy(&race,r+(0x8005b2f8&0x1fffff),4);
-    if(race>=0x80010000u&&race<0x801fff00u&&(r[race&0x1fffff]==1||r[race&0x1fffff]==6)){intro_state=0;return buttons;}
+    uint32_t race=0;std::memcpy(&race,r+(0x8005b2f8&RR_RAM_MASK),4);
+    if(race>=0x80010000u&&race<0x801fff00u&&(r[race&RR_RAM_MASK]==1||r[race&RR_RAM_MASK]==6)){intro_state=0;return buttons;}
     // A movie: the MDEC decoder producing frames steadily (3+ decodes within
     // 500 ms; these movies carry no XA stream). A single still never qualifies.
     static uint32_t last_count;static uint64_t stamps[3];static int n;
@@ -366,8 +407,8 @@ namespace {
 // unrestricted turbo ran the race itself at ~2.4x.
 void gate_load_accel(bool paused){
     if(!load_accel)return;
-    auto*r=memory_get_ram_ptr();uint32_t ctx=0;std::memcpy(&ctx,r+(0x8005B2F8&0x1fffff),4);
-    int flag=ctx>=0x80010000u&&ctx<0x80200000u?r[ctx&0x1fffff]:-1;
+    auto*r=memory_get_ram_ptr();uint32_t ctx=0;std::memcpy(&ctx,r+(0x8005B2F8&RR_RAM_MASK),4);
+    int flag=ctx>=0x80010000u&&ctx<0x80200000u?r[ctx&RR_RAM_MASK]:-1;
     g_turbo_loads_enabled=flag==3&&!paused;
 }
 // Model detail ([display] model_detail). Riders, bikes and the other race
@@ -437,7 +478,7 @@ void apply_detail(){
     static int last=-1;static int32_t target[lod_words],wrote[lod_words];static bool have=false;
     int bike=0,rider=0;const bool reach=lod_far(&bike,&rider);const int p=reach?-(bike*10001+rider):lod_percent();
     if(p!=last){if(reach)lod_far_table(bike,rider,target);else lod_scaled(p,target);last=p;}
-    auto*r=memory_get_ram_ptr()+(lod_tables&0x1fffff);int32_t now[lod_words];std::memcpy(now,r,sizeof now);
+    auto*r=memory_get_ram_ptr()+(lod_tables&RR_RAM_MASK);int32_t now[lod_words];std::memcpy(now,r,sizeof now);
     if(!std::memcmp(now,target,sizeof now))return;
     // Only overwrite tables that hold stock values, a scale written here (any menu step, e.g. from a savestate
     // made with another setting) or a far table (what was written last, or its shape: levels 0-2 with one limit).
@@ -496,22 +537,23 @@ int draw_percent(){static int env=[]{const char*e=std::getenv("RR_DRAW_SCALE");i
 // actors (*0x8005B3A0, 0x448 apart); riders are 0x274 apart, Player 1's last,
 // each AI rider hanging off its bike (+0x38) while riding.
 constexpr uint32_t kActors=0x8005B3A0,kFrameCounter=0x8005AC8C+0x7E0;
-constexpr uint32_t kActorStride=0x448,kRiderStride=0x274;constexpr int kRaceRiders=16,kFrozenFrames=30;constexpr int32_t kFar=0x10000,kFrozenMin=21000;
-uint32_t ram_word(uint32_t a){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(a&0x1fffff),4);return v;}
-bool ram_ptr(uint32_t a){return a>=0x80010000u&&a<0x801FF000u&&!(a&3);}
+constexpr uint32_t kActorStride=0x448,kRiderStride=0x274;constexpr int kMostRiders=128,kFrozenFrames=30;constexpr int32_t kFar=0x10000,kFrozenMin=21000;
+uint32_t ram_word(uint32_t a){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(a&RR_RAM_MASK),4);return v;}
+bool ram_ptr(uint32_t a){return a>=0x80010000u&&a<RR_RAM_TOP-0x1000u&&!(a&3);}
+int race_riders(){const int n=rrpc::field_riders();return n>1?std::min(n-1,kMostRiders):16;}   // one more (a cop) is in the table after them
 // A model's flag half (+0x0E): type in bits 3-6, unit shift in bits 12-15. Road Rash 3D riders' models are in mod memory (0x9F000000); -1 for neither.
 int mesh_flags(uint32_t mesh){
-    if(ram_ptr(mesh)){uint16_t f;std::memcpy(&f,memory_get_ram_ptr()+((mesh+0x0E)&0x1fffff),2);return f;}
+    if(ram_ptr(mesh)){uint16_t f;std::memcpy(&f,memory_get_ram_ptr()+((mesh+0x0E)&RR_RAM_MASK),2);return f;}
     if(!(mesh&3)&&mesh>=0x9F000000u&&mesh<0x9F100000u&&debug_cpu_ptr)return (int)(debug_cpu_ptr->read_word(mesh+0x0C)>>16);
     return -1;
 }
 int object_type(uint32_t object){const int f=mesh_flags(ram_word(object));return f<0?-1:(f&0x78)>>3;}
 void hide_frozen(){
     struct Seen{uint32_t object=0;int32_t d[2]{};uint32_t since[2]{};};
-    static Seen seen[2*kRaceRiders+1];
+    static Seen seen[2*kMostRiders+1];
     const uint32_t frame=ram_word(kFrameCounter),actors=ram_word(kActors);
-    if(!ram_ptr(actors)||!ram_ptr(actors+kActorStride*(kRaceRiders+1)))return;
-    uint32_t objects[2*kRaceRiders+1]{};int n=0;
+    const int kRaceRiders=race_riders();if(!ram_ptr(actors)||!ram_ptr(actors+kActorStride*(kRaceRiders+1)))return;
+    uint32_t objects[2*kMostRiders+1]{};int n=0;
     for(int i=0;i<=kRaceRiders;i++){const uint32_t a=actors+kActorStride*i;if(object_type(a)==2)objects[n++]=a;}
     // The rider array, from an AI rider still on its bike (actor i >= 1 carries rider i-1).
     uint32_t riders=0;
@@ -543,19 +585,19 @@ void hide_frozen(){
 // draw's return block 0x80068438 or the next draw.
 constexpr int32_t kTeleport=4000;
 struct Leap{uint32_t frame=0;int32_t x=0,z=0;bool held=false;};
-Leap leaps[kRaceRiders];
+Leap leaps[kMostRiders];
 uint32_t leap_hidden,leap_words[2];
-void leap_unhide(){if(!leap_hidden)return;uint8_t*r=memory_get_ram_ptr();std::memcpy(r+((leap_hidden+0x34)&0x1fffff),&leap_words[0],4);std::memcpy(r+((leap_hidden+0xB0)&0x1fffff),&leap_words[1],4);leap_hidden=0;}
+void leap_unhide(){if(!leap_hidden)return;uint8_t*r=memory_get_ram_ptr();std::memcpy(r+((leap_hidden+0x34)&RR_RAM_MASK),&leap_words[0],4);std::memcpy(r+((leap_hidden+0xB0)&RR_RAM_MASK),&leap_words[1],4);leap_hidden=0;}
 void leap_draw(uint32_t object,uint32_t view){
     leap_unhide();
     if(view>1||draw_percent()<=100||!ram_ptr(object)||rrpc::showroom_seat()>=0||rrpc::netplay())return;   // not online: draw-time RAM writes stay off the shared game
     const int type=object_type(object);if(type!=1&&type!=2)return;
-    const uint32_t actors=ram_word(kActors),cfg=ram_word(0x8005B2F8);if(!ram_ptr(actors)||!ram_ptr(actors+kActorStride*kRaceRiders)||!ram_ptr(cfg))return;
+    const int kRaceRiders=race_riders();const uint32_t actors=ram_word(kActors),cfg=ram_word(0x8005B2F8);if(!ram_ptr(actors)||!ram_ptr(actors+kActorStride*kRaceRiders)||!ram_ptr(cfg))return;
     const uint32_t players=ram_word(cfg+0x30);if(players<1||players>2)return;
     int i=-1;   // the bike: the object itself, or the one carrying this rider
     for(int k=0;k<kRaceRiders&&i<0;k++){const uint32_t a=actors+kActorStride*k;if(a==object||(type==1&&ram_word(a+0x38)==object))i=k;}
     if(i<0)return;const uint32_t bike=actors+kActorStride*i;
-    uint16_t seat;std::memcpy(&seat,memory_get_ram_ptr()+((bike+0xAC)&0x1fffff),2);if(seat<players)return;   // the players' own
+    uint16_t seat;std::memcpy(&seat,memory_get_ram_ptr()+((bike+0xAC)&RR_RAM_MASK),2);if(seat<players)return;   // the players' own
     Leap&l=leaps[i];
     // Measured at the frame's first draw of the bike or its rider, whichever comes first.
     {const uint32_t frame=ram_word(kFrameCounter);const int32_t x=(int32_t)ram_word(bike+0x0C),z=(int32_t)ram_word(bike+0x14);
@@ -569,8 +611,8 @@ void leap_draw(uint32_t object,uint32_t view){
     const int32_t d0=(int32_t)ram_word(bike+0x2C),d1=players>1?(int32_t)ram_word(bike+0x30):far_cull;
     if(d0<near_cull||(players>1&&d1<near_cull)||(d0>=far_cull&&d1>=far_cull)){l.held=false;return;}
     if((int32_t)ram_word(object+0x2C+4*view)<near_cull)return;
-    uint8_t*r=memory_get_ram_ptr();leap_hidden=object;std::memcpy(&leap_words[0],r+((object+0x34)&0x1fffff),4);std::memcpy(&leap_words[1],r+((object+0xB0)&0x1fffff),4);
-    const uint32_t zero=0,none=0xffffffffu;std::memcpy(r+((object+0x34)&0x1fffff),&zero,4);std::memcpy(r+((object+0xB0)&0x1fffff),&none,4);
+    uint8_t*r=memory_get_ram_ptr();leap_hidden=object;std::memcpy(&leap_words[0],r+((object+0x34)&RR_RAM_MASK),4);std::memcpy(&leap_words[1],r+((object+0xB0)&RR_RAM_MASK),4);
+    const uint32_t zero=0,none=0xffffffffu;std::memcpy(r+((object+0x34)&RR_RAM_MASK),&zero,4);std::memcpy(r+((object+0xB0)&RR_RAM_MASK),&none,4);
 }
 // Steady bikes and riders (owner, 19 Dec: the bike jitters). The draw 0x80067AC4 turns an object's place
 // into a place in front of the camera (+0x50) after dropping the low 10 bits of it (0x800681A0: +0xB8, x1024)
@@ -584,12 +626,12 @@ void steady_draw(){
     const uint32_t o=steady_object,view=steady_view;steady_object=0;
     static const bool off=[]{const char*e=std::getenv("RR_NO_STEADY");return e&&e[0]=='1';}();
     if(off||!ram_ptr(o)||view>1||rrpc::netplay())return;
-    uint8_t*r=memory_get_ram_ptr();if(!(r[(o+9)&0x1fffff]&(1u<<view)))return;   // not in view: not placed this time
+    uint8_t*r=memory_get_ram_ptr();if(!(r[(o+9)&RR_RAM_MASK]&(1u<<view)))return;   // not in view: not placed this time
     const uint32_t mesh=ram_word(o),cam=ram_word(0x8005AEC0u+4*view);const int f=mesh_flags(mesh);if(f<0||!ram_ptr(cam))return;
     const int shift=f>>12;if(shift>10)return;bool wraps=false;
-    const int state=(int8_t)r[(o+0x48)&0x1fffff];int64_t p[3];   // the place, x1024 of the coarse unit
+    const int state=(int8_t)r[(o+0x48)&RR_RAM_MASK];int64_t p[3];   // the place, x1024 of the coarse unit
     if(state==1){   // carried: the rider on a bike
-        const uint32_t actors=ram_word(kActors);if(!ram_ptr(actors)||!ram_ptr(actors+kActorStride*kRaceRiders))return;
+        const int kRaceRiders=race_riders();const uint32_t actors=ram_word(kActors);if(!ram_ptr(actors)||!ram_ptr(actors+kActorStride*kRaceRiders))return;
         uint32_t bike=0;for(int k=0;k<kRaceRiders&&!bike;k++)if(ram_word(actors+kActorStride*k+0x38)==o)bike=actors+kActorStride*k;
         if(!bike)return;
         for(int i=0;i<3;i++){const int64_t cut=(int64_t)(int32_t)ram_word(bike+0xB8+4*i)-((int64_t)(int32_t)ram_word(bike+0x0C+4*i)<<10);
@@ -597,13 +639,13 @@ void steady_draw(){
             p[i]=((int64_t)(int32_t)ram_word(o+0x0C+4*i)<<(10-shift))+cut;}
     }else if(state==3)return;
     else for(int i=0;i<3;i++)p[i]=(int32_t)ram_word(o+0xB8+4*i);
-    int16_t m[9];std::memcpy(m,r+((cam+0x5C)&0x1fffff),sizeof m);int64_t d[3];for(int i=0;i<3;i++)d[i]=p[i]-(int32_t)ram_word(cam+0x10+4*i);
+    int16_t m[9];std::memcpy(m,r+((cam+0x5C)&RR_RAM_MASK),sizeof m);int64_t d[3];for(int i=0;i<3;i++)d[i]=p[i]-(int32_t)ram_word(cam+0x10+4*i);
     // A rider on a bike: the game's sum is 16 bits of the fine unit and wraps past 2,048 away, where only ours is right.
     if(state==1)for(int i=0;i<3;i++){const int64_t w=d[i]>>(10-shift);if(w>32000||w<-32000)wraps=true;}
     int32_t to[3];const int64_t limit=(int64_t)3<<shift;
     for(int i=0;i<3;i++){const int down=22-shift;const int64_t v=m[3*i]*d[0]+m[3*i+1]*d[1]+m[3*i+2]*d[2];to[i]=(int32_t)((v+((int64_t)1<<(down-1)))>>down);
         const int64_t off_by=(int64_t)to[i]-(int32_t)ram_word(o+0x50+4*i);if(!wraps&&(off_by>limit||off_by<-limit)){psx_mod_counter_add("rr.draw.steady_skipped",1);return;}}
-    std::memcpy(r+((o+0x50)&0x1fffff),to,sizeof to);psx_mod_counter_add("rr.draw.steady",1);
+    std::memcpy(r+((o+0x50)&RR_RAM_MASK),to,sizeof to);psx_mod_counter_add("rr.draw.steady",1);
 }
 // Traffic is created 180 x 64 = 11,520 ahead (its settings word 0x800D872C) and everything else by the road at
 // about 12,400: the game has no road further out. Tried 220 (19 Dec): almost no cars came at all. Leave it.
@@ -654,7 +696,7 @@ void far_tick(){
 void apply_draw(){
     far_tick();
     static int last=-1;static int32_t target[cull_words];int p=draw_percent();if(p!=last){cull_scaled(p,target);last=p;}
-    auto*r=memory_get_ram_ptr()+(cull_table&0x1fffff);int32_t now[cull_words];std::memcpy(now,r,sizeof now);
+    auto*r=memory_get_ram_ptr()+(cull_table&RR_RAM_MASK);int32_t now[cull_words];std::memcpy(now,r,sizeof now);
     if(!std::memcmp(now,target,sizeof now)){if(p>100)hide_frozen();return;}
     // Stock values or another menu step (e.g. a savestate made with another setting).
     bool ours=!std::memcmp(now,cull_stock,sizeof now);for(int s=0;s<rr_draw_steps&&!ours;s++){int32_t check[cull_words];cull_scaled(rr_draw_percent(s),check);ours=!std::memcmp(now,check,sizeof now);}
@@ -676,7 +718,7 @@ namespace {
 struct CarDraw{uint32_t object,view,mesh,parts;uint32_t list[8];uint16_t turn[9];int n;bool on;};
 CarDraw cars_out[16];int cars_out_n=0;
 struct CarHead{uint32_t at,was[13];};CarHead heads_out[16];int heads_out_n=0;   // 52 bytes; cars of a kind share it
-uint8_t ram_byte(uint32_t a){return memory_get_ram_ptr()[a&0x1fffff];}
+uint8_t ram_byte(uint32_t a){return memory_get_ram_ptr()[a&RR_RAM_MASK];}
 void car_placed(uint32_t o,uint32_t view){
     if(view>1||!ram_ptr(o)||object_type(o)!=3||!ram_byte(o+8)||!(ram_byte(o+9)>>view&1)||!more_detail())return;   // already full, or not in view
     int k=0;while(k<cars_out_n&&!(cars_out[k].object==o&&cars_out[k].view==view))k++;
@@ -700,7 +742,7 @@ void cars_full(uint32_t view){
                 psx_mod_write_word(mesh+4*i,i==4?m.was[i]:i==3?(w&0x0FFFFFFFu)|(m.was[i]&0xF0000000u):w);}}
         c.mesh=mesh;c.parts=parts;c.n=(int)n;c.on=true;
         for(uint32_t i=0;i<n;i++){c.list[i]=ram_word(parts+24*i);psx_mod_write_word(parts+24*i,ram_word(lists+4*i));}
-        std::memcpy(c.turn,memory_get_ram_ptr()+((o+0x88)&0x1fffff),sizeof c.turn);
+        std::memcpy(c.turn,memory_get_ram_ptr()+((o+0x88)&RR_RAM_MASK),sizeof c.turn);
         for(int i=0;i<9;i++)psx_mod_write_half(o+0x88+2*(uint32_t)i,(uint16_t)(((int16_t)c.turn[i]+((1<<fine)>>1))>>fine));
         psx_mod_counter_add("rr.lod.cars",1);}
 }
@@ -755,7 +797,7 @@ void far_open(uint32_t o){
         while(f.cut<f.shift&&(most>>f.cut)>28000)f.cut++;}
     const int turn=carried?f.cut-parent:f.cut;   // how much of the division its matrix still needs
     if(!f.cut&&!turn)return;
-    std::memcpy(f.turn,memory_get_ram_ptr()+((o+0x88)&0x1fffff),sizeof f.turn);for(int i=0;i<3;i++)f.at[i]=ram_word(o+0x50+4*(uint32_t)i);
+    std::memcpy(f.turn,memory_get_ram_ptr()+((o+0x88)&RR_RAM_MASK),sizeof f.turn);for(int i=0;i<3;i++)f.at[i]=ram_word(o+0x50+4*(uint32_t)i);
     if(turn)for(int i=0;i<9;i++){const int v=(int16_t)f.turn[i];psx_mod_write_half(o+0x88+2*(uint32_t)i,(uint16_t)(turn>0?(v+((1<<turn)>>1))>>turn:v*(1<<-turn)));}
     if(!joint)for(int i=0;i<3;i++)psx_mod_write_word(o+0x50+4*(uint32_t)i,(uint32_t)((int32_t)f.at[i]>>f.cut));
     if(far_depth<8)far_cuts[far_depth]=f.cut;
@@ -810,7 +852,7 @@ uint32_t steady_lean(uint32_t actor,uint32_t lean){
     static const bool off=[]{const char*e=std::getenv("RR_NO_STEADY");return e&&e[0]=='1';}();
     if(off||rrpc::netplay()||!ram_ptr(actor)||ram_word(0x8005B220))return lean;   // the demo rides already went through it
     const uint32_t cfg=ram_word(0x8005B2F8);if(!ram_ptr(cfg))return lean;
-    uint16_t seat;int16_t slow;const uint8_t*r=memory_get_ram_ptr();std::memcpy(&seat,r+((actor+0xAC)&0x1fffff),2);std::memcpy(&slow,r+((actor+0x3B0)&0x1fffff),2);
+    uint16_t seat;int16_t slow;const uint8_t*r=memory_get_ram_ptr();std::memcpy(&seat,r+((actor+0xAC)&RR_RAM_MASK),2);std::memcpy(&slow,r+((actor+0x3B0)&RR_RAM_MASK),2);
     if(seat>=ram_word(cfg+0x30))return lean;
     const int64_t keep=options.motion==2?8:options.motion==1?4:2;   // half a frame at the original rate is a quarter at 60, an eighth at 120
     const int64_t tilt=(int32_t)ram_word(actor+0x29C),was=(int32_t)ram_word(actor+0x288),now=(int32_t)lean-tilt;
@@ -825,7 +867,7 @@ void steady_size(){
     const uint32_t cfg=ram_word(0x8005B2F8),actors=ram_word(kActors);if(off||rrpc::netplay()||!ram_ptr(cfg)||!ram_ptr(actors)||ram_word(0x8005B220))return;
     const uint32_t players=ram_word(cfg+0x30);if(players<1||players>2)return;
     for(uint32_t i=0;i<players;i++){
-        uint8_t*at=memory_get_ram_ptr()+((actors+kActorStride*i+0x1B0)&0x1fffff);int16_t m[9];std::memcpy(m,at,sizeof m);bool good=true;
+        uint8_t*at=memory_get_ram_ptr()+((actors+kActorStride*i+0x1B0)&RR_RAM_MASK);int16_t m[9];std::memcpy(m,at,sizeof m);bool good=true;
         for(int k=0;k<3&&good;k++){const double l=std::sqrt((double)m[3*k]*m[3*k]+(double)m[3*k+1]*m[3*k+1]+(double)m[3*k+2]*m[3*k+2]);
             if(l<3900.0||l>4300.0)good=false;else for(int j=0;j<3;j++)m[3*k+j]=(int16_t)std::lround(m[3*k+j]*4096.0/l);}
         if(good){std::memcpy(at,m,sizeof m);psx_mod_counter_add("rr.draw.steady_size",1);}
@@ -867,6 +909,7 @@ bool change_graphics(int item,int dir){
         apply_post_aa(next);options.aa=next;
     }else if(item==7){int next=cycle(options.scanlines,rr_scanline_steps);if(!write_int(L"display",L"scanlines",next,settings))return false;apply_scanlines(next);options.scanlines=next;
     }else if(item==8){int next=cycle(options.draw,rr_draw_steps);if(!write_int(L"display",L"draw_distance",next,settings))return false;options.draw=next;   // apply_draw, next VBlank
+    }else if(item==14){int next=cycle(options.hdr,rr_hdr_steps);if(!write_int(L"display",L"hdr",next,settings))return false;options.hdr=next;rr_hdr_set(next);
     }else if(item==13){int next=cycle(options.shadow,rr_shadow_steps);if(!write_int(L"display",L"shadow",next,settings))return false;options.shadow=next;apply_post();
     }else if(item>=9&&item<9+rr_post_effects){const int e=item-9;int next=cycle(options.post[e],rr_post_steps);wchar_t key[16];std::swprintf(key,16,RR_WFMT_CHARS,rr_post_key(e));
         if(!write_int(L"display",key,next,settings))return false;options.post[e]=next;apply_post();
@@ -879,6 +922,15 @@ bool change_graphics(int item,int dir){
     }else if(item==5){int next=(options.motion+1)%3;if(!apply_motion(next))return false;if(!write_int(L"display",L"native_60fps",next,settings)){apply_motion(options.motion);return false;}options.motion=next;}else return false;
     psx_mod_counter_add("rr.graphics.changed",1);return true;
 }
+// The toolkit's watchdog ends the program when 4 seconds pass without a frame (starvation_ring.c). It is a developer's
+// tool: a PC put to sleep, or one kept busy by something else, closed the game (28 Dec). Off unless a test sets a time.
+namespace {const bool no_watchdog=[]{if(!std::getenv("PSX_STARVATION_TIMEOUT_US")){
+#ifdef _WIN32
+    _putenv_s("PSX_STARVATION_TIMEOUT_US","0");
+#else
+    setenv("PSX_STARVATION_TIMEOUT_US","0",0);
+#endif
+    }return true;}();}
 // Test-only stress hook (RR_TEST_PILEUP set): when rr_pileup.trigger appears
 // beside the runtime, copy rider 0's position/orientation onto riders 1..15 so
 // the whole pack piles into the same wall at once. Inert without the
@@ -899,9 +951,9 @@ static void test_pileup(bool racing){
     static int on=-1;static wchar_t trigger[32768];
     if(on<0){on=std::getenv("RR_TEST_PILEUP")!=nullptr;if(on){DWORD n=GetModuleFileNameW(nullptr,trigger,32768);auto*s=n?std::wcsrchr(trigger,L'\\'):nullptr;if(s)std::wcscpy(s+1,L"rr_pileup.trigger");else on=0;}}
     if(!on||!racing)return;
-    auto*r=memory_get_ram_ptr();uint32_t base=0;std::memcpy(&base,r+(0x8005B3A0&0x1fffff),4);
+    auto*r=memory_get_ram_ptr();uint32_t base=0;std::memcpy(&base,r+(0x8005B3A0&RR_RAM_MASK),4);
     if(base<0x80010000u||base+16*0x448>0x80200000u)return;
-    uint8_t*me=r+(base&0x1fffff);
+    uint8_t*me=r+(base&RR_RAM_MASK);
     // Track direction: the AI riders' mean motion (coarse x/z) per VBlank, kept
     // from the last VBlank the pack was moving. The player itself is steering
     // into a wall, so its own motion is not along the road.
@@ -991,7 +1043,7 @@ void pc_tick(bool racing,bool paused){
     test_pileup(racing&&!paused);
     test_gfx();
     if(!online){apply_detail();apply_draw();cheats_tick(racing);gameplay_tick(racing,paused);}
-    auto*r=memory_get_ram_ptr();uint32_t ctx=0,page=0;std::memcpy(&ctx,r+(0x8009c5c8&0x1fffff),4);std::memcpy(&page,r+(0x8009c5b8&0x1fffff),4);
+    auto*r=memory_get_ram_ptr();uint32_t ctx=0,page=0;std::memcpy(&ctx,r+(0x8009c5c8&RR_RAM_MASK),4);std::memcpy(&page,r+(0x8009c5b8&RR_RAM_MASK),4);
     intro_skip(ctx,page);
     // The pause menu sets the race flag to 3 (as loading does) but the race
     // frame and its HUD stay on screen behind it: keep the race HUD layout.
@@ -1012,17 +1064,22 @@ void pc_tick(bool racing,bool paused){
         if(options.fullscreen)SDL_SetWindowFullscreen(window(),true);
         if(options.discord&&app_id[0])presence_start(app_id);applied=true;
         // One line in runtime.log: the display settings this run started with (player reports, test lanes).
-        std::printf("rr-display: resolution %d, anti-aliasing %d, filter %d, precise vertices %d, draw distance %d, model detail %d, effects %d/%d/%d/%d, shadow %d, scanlines %d, frame rate %d\n",
+        std::printf("rr-display: resolution %d, anti-aliasing %d, filter %d, precise vertices %d, draw distance %d, model detail %d, effects %d/%d/%d/%d, shadow %d, scanlines %d, frame rate %d, hdr %d\n",
             options.resolution,options.aa,options.filter,options.texture_correction,options.draw,options.detail,
-            options.post[0],options.post[1],options.post[2],options.post[3],options.shadow,options.scanlines,options.motion);std::fflush(stdout);
+            options.post[0],options.post[1],options.post[2],options.post[3],options.shadow,options.scanlines,options.motion,options.hdr);std::fflush(stdout);
     }
     if(last_tick&&racing&&!paused&&!cheats_active()&&!gameplay_active()){auto delta=now-last_tick;if(delta<=250){race_ms+=delta;if(race_ms>300000)race_ms=300000;total_ms+=delta;dirty=true;}}
     last_tick=now;
-    if(racing){award(RR_A_FIRST_RIDE);if(race_ms>=300000)award(RR_A_REGULAR);if(total_ms>=3600000)award(RR_A_HOUR1);if(total_ms>=18000000)award(RR_A_HOUR5);
+    if(racing){award(RR_A_FIRST_RIDE);if(race_ms>=300000)award_total(RR_A_REGULAR,true);if(total_ms>=3600000)award_total(RR_A_HOUR1,true);if(total_ms>=18000000)award_total(RR_A_HOUR5,true);
         if(!paused&&options.motion==2)award(RR_A_FPS120);if(!paused&&options.aspect!=0)award(RR_A_WIDE);}
-    race_feats();race_results();
-    {static bool counted;if(!counted){counted=true;award_counts();}}   // earlier progress, also after an update
+    // RecompLauncher (recomp_launcher.cpp): what is unlocked already, and any cheat, the game's own cheat screen included.
+    {static bool began,casual;if(!began){began=true;rl_start();for(int i=0;i<RR_ACH_COUNT;i++)if(unlock[i])tell(i,false);}
+     if(rl_on()&&!casual){uint32_t typed;std::memcpy(&typed,r+(RC_UNLOCK_WORD&RR_RAM_MASK),4);if(typed||cheats_active()||gameplay_active()){casual=true;rl_casual("cheats");}}}
+    career_watch();race_feats();race_results();
+    {static bool counted;if(!counted){counted=true;award_counts(false);}}   // earlier progress, also after an update
     if(now-last_flush>=15000){if(!racing)career_check();flush();last_flush=now;}
+    // A promotion waits for its save: looked for every second, so one saved just before the game is closed counts as earned now.
+    else if(!racing){static uint64_t looked;bool due=false;for(int i=0;i<RR_ACH_COUNT;i++)due|=career_rose[i]&&told[i]!=2;if(due&&now-looked>=1000){looked=now;career_check();}}
     presence_context(racing?(paused?2:1):0);
 }
 // Reserve live scale capacity once, before context creation. The backend owns
@@ -1070,7 +1127,7 @@ void achievement_progress(int i,char*out,int cap){
 // file is first copied to achievements.ini.bak.
 bool reset_achievements(){
     load();if(!loaded)return false;wchar_t backup[32768];std::swprintf(backup,32768,L"%ls.bak",achievements);CopyFileW(achievements,backup,FALSE);
-    race_ms=total_ms=0;finishes=wins=modes=0;for(auto&u:unlock)u=0;dirty=true;flush();psx_mod_counter_add("rr.achievement.reset",1);return !dirty;
+    race_ms=total_ms=0;finishes=wins=modes=0;for(auto&u:unlock)u=0;for(auto&t:told)t=0;for(auto&c:career_rose)c=false;dirty=true;flush();psx_mod_counter_add("rr.achievement.reset",1);return !dirty;
 }
 unsigned racing_seconds(){load();return (unsigned)(race_ms/1000);}
 bool discord_configured(){load();return app_id[0]!=0;}
@@ -1151,7 +1208,7 @@ void match_solo_observe(uint32_t pc,CPUState*c){
     if(pc==0x80067EA0u){pending=c->gpr[23]!=3&&two_player_match()?obj:0;return;}   // type 3: the same branch in solo
     if(!pending)return;
     const bool ours=pending==obj;pending=0;if(!ours)return;
-    const auto ok=[](uint32_t p){return !(p&3)&&((p>=0x80010000u&&p<0x80200000u)||(p>=0x9F000000u&&p<0x9F100000u));};   // 0x9F: the 3D riders' models
+    const auto ok=[](uint32_t p){return !(p&3)&&((p>=0x80010000u&&p<RR_RAM_TOP)||(p>=0x9F000000u&&p<0x9F100000u));};   // 0x9F: the 3D riders' models
     const auto has=[&](uint32_t o){const uint32_t mesh=mem_word(o);return ok(mesh)&&(mesh>=0x9F000000u?c->read_word(mesh+0x2C):mem_word(mesh+0x2C))!=0;};
     uint32_t flags=mem_word(obj+0x24)&~0x80u,n=0;
     if(has(obj)){flags|=0x80u;n=1;}
@@ -1177,11 +1234,25 @@ extern "C" void __real_func_8001447C(CPUState*);
 // boxes and button pictures no longer fitted). Taken when the race makes its road pool, handed back when that is let go;
 // the stock one stays allocated. Set up as 0x8001C0F4 does: base, next free, the GPU's place, the last polygon's place.
 constexpr uint32_t kArenaPtr=0x8005B470u;
-static uint32_t ring_big=0,ring_stock=0;
+static uint32_t ring_big=0,ring_stock=0,ring_count=kRingBig;
 // The end of the ring in use (its last place at 0x8001C0F4 is one polygon, 60 bytes, before it).
 extern "C" uint32_t rr_ring_top(void){
     const uint32_t arena=mem_word(kArenaPtr);if((arena&0xFFE00000u)!=0x80000000u)return 0;
-    const uint32_t base=mem_word(arena+0xF0);return base?base+60u*(base==ring_big?kRingBig:kRingStock):0;
+    const uint32_t base=mem_word(arena+0xF0);return base?base+60u*(base==ring_big?ring_count:kRingStock):0;
+}
+// Whether the frame just built may be drawn straight from the ring (dma_fast.py rr_ref_nodes) while the game builds the next:
+// only when the ring holds three times what is still to be drawn, so the next one cannot reach it. Asked at each draw list.
+extern "C" int rr_gw_busy(void);extern "C" void rr_gw_drain(void);
+extern "C" int rr_ring_ref(uint32_t*lo,uint32_t*hi){
+    static uint32_t base0=0,end0=0,flight=0;static const bool off=[]{const char*e=std::getenv("RR_LIST_REF");return e&&*e=='0';}();
+    const uint32_t arena=mem_word(kArenaPtr);if(off||(arena&0xFFE00000u)!=0x80000000u){base0=0;return 0;}
+    const uint32_t base=mem_word(arena+0xF0)&0xFFFFFFu,size=rr_ring_top()-mem_word(arena+0xF0),end=mem_word(arena+0x10C)&0xFFFFFFu;
+    if(!base||size<60u||end<base||end>base+size){base0=0;return 0;}
+    const uint32_t used=(end+size-end0)%size;const bool same=base==base0;base0=base;end0=end;
+    if(!same||used*3u>size)return 0;
+    if(!rr_gw_busy())flight=0;
+    flight+=used;if(flight*3u>size){rr_gw_drain();flight=used;}
+    *lo=base;*hi=base+size;return 1;
 }
 static void ring_use(uint32_t base,uint32_t count){
     const uint32_t arena=mem_word(kArenaPtr),at=base&0xFFFFFFu,last=(base+count*60u-60u)&0xFFFFFFu;
@@ -1190,10 +1261,14 @@ static void ring_use(uint32_t base,uint32_t count){
     psx_mod_write_word(0x8005B4DCu,last);psx_mod_write_word(0x8005B4D0u,last);
 }
 extern "C" void __wrap_func_8001447C(CPUState*c){
-    if((!c->pc||c->pc==0x8001447Cu)&&c->gpr[31]==kPoolCallRet&&psx_ram_8mb_active()&&c->gpr[4]<=(uint32_t)kBigSlots<<14){
+    const bool fresh=!c->pc||c->pc==0x8001447Cu;
+    if(fresh&&rrpc::field_alloc(c))return;   // Thrash's big races (thrash_field.cpp)
+    if(fresh&&c->gpr[31]==kPoolCallRet&&psx_ram_8mb_active()&&c->gpr[4]<=(uint32_t)kBigSlots<<14){
         // The race's polygon buffer comes from the heap room the pool gave up.
-        if(!ring_big&&!psx_netplay_active()){const uint32_t ret=c->gpr[31];c->gpr[4]=kRingBig*60u;__real_func_8001447C(c);
-            if(c->pc==ret&&c->gpr[2]){ring_big=c->gpr[2];ring_stock=mem_word(mem_word(kArenaPtr)+0xF0);ring_use(ring_big,kRingBig);psx_mod_counter_add("rr.draw.ring_big",1);}
+        uint32_t many=0;
+        if(const uint32_t at=ring_big?0:rrpc::field_ring(&many)){ring_count=many;ring_big=at;ring_stock=mem_word(mem_word(kArenaPtr)+0xF0);ring_use(at,many);psx_mod_counter_add("rr.draw.ring_field",1);}
+        else if(!ring_big&&!psx_netplay_active()){const uint32_t ret=c->gpr[31];c->gpr[4]=kRingBig*60u;__real_func_8001447C(c);
+            if(c->pc==ret&&c->gpr[2]){ring_count=kRingBig;ring_big=c->gpr[2];ring_stock=mem_word(mem_word(kArenaPtr)+0xF0);ring_use(ring_big,kRingBig);psx_mod_counter_add("rr.draw.ring_big",1);}
             else psx_mod_counter_add("rr.draw.ring_stock",1);
             c->gpr[31]=ret;}
         c->gpr[2]=kBigPool;c->pc=c->gpr[31];psx_mod_counter_add("rr.world.pool_high",1);
@@ -1204,9 +1279,9 @@ extern "C" void __wrap_func_8001447C(CPUState*c){
 extern "C" void __real_func_800144B8(CPUState*);
 extern "C" void __wrap_func_800144B8(CPUState*c){
     if((!c->pc||c->pc==0x800144B8u)&&c->gpr[4]>=kBigPool&&c->gpr[4]<kBigPool+((uint32_t)kBigSlots<<14)){
-        if(ring_big){const uint32_t big=ring_big,ret=c->gpr[31];ring_big=0;ring_use(ring_stock,kRingStock);c->gpr[4]=big;__real_func_800144B8(c);c->gpr[31]=ret;psx_mod_counter_add("rr.draw.ring_back",1);}
+        if(ring_big){const uint32_t big=ring_big,ret=c->gpr[31];ring_big=0;ring_use(ring_stock,kRingStock);if(!rrpc::field_owns(big)){c->gpr[4]=big;__real_func_800144B8(c);c->gpr[31]=ret;}psx_mod_counter_add("rr.draw.ring_back",1);}
         c->pc=c->gpr[31];return;}
-    if((!c->pc||c->pc==0x800144B8u)&&(c->gpr[4]&0xFFF00000u)==0x9F000000u){c->pc=c->gpr[31];return;}   // mod memory (rr3d_race.h): never the game's heap
+    if((!c->pc||c->pc==0x800144B8u)&&((c->gpr[4]&0xFFF00000u)==0x9F000000u||rrpc::field_owns(c->gpr[4]))){c->pc=c->gpr[31];return;}   // mod memory (rr3d_race.h): never the game's heap
     __real_func_800144B8(c);
 }
 // ---- Roadside lists out of the PS1's memory (21 Dec) ----

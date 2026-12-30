@@ -287,7 +287,14 @@ extern int g_rr_pgxp_full;
 extern uint32_t g_psx_mod_guest_functions;
 extern int (*g_psx_bios_hle_hook)(struct CPUState *cpu, uint32_t phys);
 #include "psx_bios_image.h"         /* psx_bios_image.shell_entry_phys */
-extern int psx_game_text_native_ok(uint32_t addr);
+/* psx_game_text_native_ok, remembered while the routine's pages are as the disc has them (memory_fast.py TEXT_SETTLE). */
+typedef struct { uint32_t addr, key; } RRTextMemo;
+extern RRTextMemo g_rr_text_memo[4096]; extern uint32_t g_rr_text_epoch;
+int rr_text_ok_slow(uint32_t addr);
+static inline int rr_text_ok(uint32_t addr) {
+    const RRTextMemo *m = &g_rr_text_memo[(addr >> 2) & 4095u];
+    return __builtin_expect(m->addr == addr && m->key == g_rr_text_epoch, 1) || rr_text_ok_slow(addr);
+}
 extern void psx_check_interrupts_dispatch_entry(CPUState *cpu, uint32_t resume_pc);
 extern int psx_vsync_query_hle_try(CPUState *cpu, uint32_t dispatch_addr);
 extern void psx_rfe_escape_check(CPUState *cpu);
@@ -301,7 +308,8 @@ static uint64_t s_rr_dc_n[14];
  * (main / overlay), with the most frequent places the callee left to instead of ra. */
 static uint64_t s_rr_dc_fb[2][3];
 static struct { uint32_t pc, ra; uint64_t n; } s_rr_dc_where[1024];
-static void rr_dc_fell(int ov, int why, uint32_t pc, uint32_t ra) {
+#define RR_DC_RARE static __attribute__((noinline, cold))   /* out of the calls' way */
+RR_DC_RARE void rr_dc_fell(int ov, int why, uint32_t pc, uint32_t ra) {
     s_rr_dc_fb[ov][why]++;
     if (why != 0) return;
     uint32_t h = ((pc >> 2) * 2654435761u) >> 22;
@@ -322,7 +330,7 @@ static void rr_dc_fell_print(void) {
     }
     fprintf(stderr, "\n");
 }
-static void rr_dc_count(int k) {
+RR_DC_RARE void rr_dc_count(int k) {
     s_rr_dc_n[k]++;
     if (k != 0 && k != 2) return;
     const uint64_t t = s_rr_dc_n[0] + s_rr_dc_n[2];
@@ -353,7 +361,7 @@ static inline int rr_dc_plain(uint32_t addr) {
            s_lsf_frame_hi == 0u && fntrace_is_game_started() &&
            g_dirty_ram_insns_run - s_last_dirty_irq_pump_insns < 4096u;
 }
-static int rr_dc_reason(uint32_t target) {   /* diagnostics only */
+RR_DC_RARE int rr_dc_reason(uint32_t target) {   /* diagnostics only */
     if (g_rr_dc_depth >= RR_DC_MAX_DEPTH) return 6;
     if (g_psx_call_bail) return 7;
     if (target == g_rr_tramp_stop) return 8;
@@ -371,21 +379,22 @@ static inline void rr_dc_defer_end(void) {   /* psx_cyc_bb_defer_end (fast-inclu
  * developer rings, at every direct call and return: off unless RR_FN_TRACE=1 (19 Dec 2026). */
 static int s_rr_dc_trace = 0;
 static inline void rr_dc_note(CPUState *cpu, uint32_t target) { if (__builtin_expect(s_rr_dc_trace, 0)) fntrace_record(cpu, target); }
+RR_DC_RARE int rr_dc_start(void) {   /* the first call: settings */
+    const char *e = getenv("RR_DIRECT_CALLS"), *d = getenv("RR_DC_DIAG");
+    if (e && *e == '0') g_rr_dc_on = 0;
+    s_rr_dc_diag = d && *d == '1'; s_rr_dc_init = 1;
+    { const char *f = getenv("RR_FN_TRACE"), *l = getenv("PSX_FNTRACE_ALL"); s_rr_dc_trace = (f && *f == '1') || (l && *l && *l != '0') || getenv("PSX_FNTRACE_ARM"); }
+    return g_rr_dc_on;
+}
 int rr_dc_enter(CPUState *cpu, uint32_t target) {
-    if (__builtin_expect(!s_rr_dc_init, 0)) {
-        const char *e = getenv("RR_DIRECT_CALLS"), *d = getenv("RR_DC_DIAG");
-        if (e && *e == '0') g_rr_dc_on = 0;
-        s_rr_dc_diag = d && *d == '1'; s_rr_dc_init = 1;
-        { const char *f = getenv("RR_FN_TRACE"), *l = getenv("PSX_FNTRACE_ALL"); s_rr_dc_trace = (f && *f == '1') || (l && *l && *l != '0') || getenv("PSX_FNTRACE_ARM"); }
-        if (!g_rr_dc_on) return 0;
-    }
+    if (__builtin_expect(!s_rr_dc_init, 0) && !rr_dc_start()) return 0;
     if (g_rr_dc_depth >= RR_DC_MAX_DEPTH || g_psx_call_bail || target == g_rr_tramp_stop || !rr_dc_plain(target)) {
         if (s_rr_dc_diag) { s_rr_dc_n[rr_dc_reason(target)]++; rr_dc_count(2); }
         return 0;
     }
     rr_dc_defer_end();
     psx_rfe_escape_check(cpu);              /* may unwind to the exception entry, as there */
-    if (!psx_game_text_native_ok(target)) {  /* the dispatcher interprets the live bytes */
+    if (!rr_text_ok(target)) {              /* the dispatcher interprets the live bytes */
         g_psx_cyc_bb_defer++;               /* the caller's frame ends on the dispatcher's way */
         if (s_rr_dc_diag) rr_dc_count(3);
         return 0;
@@ -405,7 +414,7 @@ int rr_dc_leave(CPUState *cpu, uint32_t ra, int pgxp) {
     } else {
         psx_rfe_escape_check(cpu);
         if (cpu->pc == ra && ra != g_rr_tramp_stop && !g_psx_call_bail &&
-            (pgxp < 0 || pgxp == (g_rr_pgxp_full != 0)) && psx_game_text_native_ok(ra)) {
+            (pgxp < 0 || pgxp == (g_rr_pgxp_full != 0)) && rr_text_ok(ra)) {
             cpu->pc = 0u;
             rr_dc_note(cpu, ra);
             psx_check_interrupts_dispatch_entry(cpu, ra);
@@ -426,13 +435,7 @@ extern int rr_ov_take(uint32_t addr, void (*fn)(CPUState *));
 /* After a split-piece jump: the entry's frame is over; the caller's frame ends on its way out. */
 void rr_dc_jumped(void) { g_rr_dc_depth--; g_psx_cyc_bb_defer++; }
 int rr_dc_enter_ov(CPUState *cpu, uint32_t target, void (*fn)(CPUState *)) {
-    if (__builtin_expect(!s_rr_dc_init, 0)) {
-        const char *e = getenv("RR_DIRECT_CALLS"), *d = getenv("RR_DC_DIAG");
-        if (e && *e == '0') g_rr_dc_on = 0;
-        s_rr_dc_diag = d && *d == '1'; s_rr_dc_init = 1;
-        { const char *f = getenv("RR_FN_TRACE"), *l = getenv("PSX_FNTRACE_ALL"); s_rr_dc_trace = (f && *f == '1') || (l && *l && *l != '0') || getenv("PSX_FNTRACE_ARM"); }
-        if (!g_rr_dc_on) return 0;
-    }
+    if (__builtin_expect(!s_rr_dc_init, 0) && !rr_dc_start()) return 0;
     if (g_rr_dc_depth >= RR_DC_MAX_DEPTH || g_psx_call_bail || target == g_rr_tramp_stop || !rr_dc_plain(target)) {
         if (s_rr_dc_diag) { s_rr_dc_n[rr_dc_reason(target)]++; rr_dc_count(2); }
         return 0;

@@ -44,10 +44,10 @@ void rc_load(){
     rc_read();
 }
 void rc_store(uint32_t a,const void*v,uint32_t bytes){
-    if(std::memcmp(memory_get_ram_ptr()+(a&0x1fffff),v,bytes)){psx_mod_host_write_ram(a,v,bytes);psx_mod_counter_add("rr.cheat.writes",1);}
+    if(std::memcmp(memory_get_ram_ptr()+(a&RR_RAM_MASK),v,bytes)){psx_mod_host_write_ram(a,v,bytes);psx_mod_counter_add("rr.cheat.writes",1);}
 }
 bool rc_test(const RcLine&c){
-    auto*r=memory_get_ram_ptr()+(c.addr&0x1fffff);uint16_t v=c.type<0xE0?(uint16_t)(r[0]|r[1]<<8):r[0];
+    auto*r=memory_get_ram_ptr()+(c.addr&RR_RAM_MASK);uint16_t v=c.type<0xE0?(uint16_t)(r[0]|r[1]<<8):r[0];
     switch(c.type&3){case 0:return v==c.value;case 1:return v!=c.value;case 2:return v<c.value;default:return v>c.value;}
 }
 void rc_run(const RcLine*l,int n){
@@ -59,8 +59,8 @@ void rc_run(const RcLine*l,int n){
 // The layout the built-in race codes were verified on (cheat_codes.h).
 bool rc_race_layout(){
     uint32_t ctx=rc_word(0x8005B2F8),base=rc_word(0x8005B3A0);
-    if(ctx!=0x800D5D38u||memory_get_ram_ptr()[ctx&0x1fffff]!=1)return false;
-    if(base<0x80010000u||base+0x448>0x80200000u)return false;
+    if(ctx!=0x800D5D38u||memory_get_ram_ptr()[ctx&RR_RAM_MASK]!=1)return false;
+    if(base<0x80010000u||base+0x448>RR_RAM_TOP)return false;
     return rc_word(base+0x43C)==0x800D5758u&&(rc_word(base+0xAC)&0xffff)==0;
 }
 bool rc_save_int(const char*section,const char*key,int v){wchar_t s[32],k[64],t[16];MultiByteToWideChar(CP_UTF8,0,section,-1,s,32);MultiByteToWideChar(CP_UTF8,0,key,-1,k,64);std::swprintf(t,16,L"%d",v);
@@ -72,7 +72,9 @@ void cheats_tick(bool racing){
     rc_load();if(!rc.path[0])return;
     const uint64_t now=SDL_GetTicks();if(now-rc.checked>=500){rc.checked=now;if(rc_file_stamp()!=rc.stamp)rc_read();}
     bool race_on=false;for(int i=0;i<RC_RACE_CHEATS;i++)race_on|=rc.on[i];
-    if(race_on&&racing){if(rc_race_layout()){for(int i=0;i<RC_RACE_CHEATS;i++)if(rc.on[i])rc_run(rc.race[i],rc.race_n[i]);psx_mod_counter_add("rr.cheat.race_frames",1);}
+    if(race_on&&racing){if(rc_race_layout()){for(int i=0;i<RC_RACE_CHEATS;i++)if(rc.on[i])rc_run(rc.race[i],rc.race_n[i]);psx_mod_counter_add("rr.cheat.race_frames",1);
+        // The code fills the count a race starts from; the race itself uses the one with the rider (+0x350).
+        for(int i=0;i<RC_RACE_CHEATS;i++)if(rc.on[i]&&!std::strcmp(rc_cheats[i].id,"nitro")){const uint8_t ten=10;rc_store(rc_word(0x8005B3A0)+0x350,&ten,1);}}
         else psx_mod_counter_add("rr.cheat.layout_skip",1);}
     unsigned want=0;for(int i=RC_RACE_CHEATS;i<RC_CHEATS;i++)if(rc.on[i])want|=rc_cheats[i].unlock;
     if((want||rc.unlock_ours)&&rc_word(0x800540B8)==0x8005AEB0u&&!std::memcmp(memory_get_ram_ptr()+0x5AEB0,"KLFSDA",6)){

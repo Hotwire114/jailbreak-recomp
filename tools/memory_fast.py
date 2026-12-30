@@ -49,6 +49,9 @@ FAST_STORES = r'''
 extern int g_rr_fast_lean;   /* fast timing on and RR_PERF not 0 (race_timing.py) */
 /* RR_BG_STATE_PHYS and rr_fast_note_bg are declared above psx_write_word (BG_DECL). */
 /* Returns the RAM/scratchpad byte to write at, or NULL for the full path. */
+static inline __attribute__((always_inline)) uint8_t *rr_lean_store_target(uint32_t addr, uint32_t width);
+/* The rare paths are functions of their own: merged into the stores, every store saved and restored eight registers for them. */
+#define RR_RARE static __attribute__((noinline))
 static inline __attribute__((always_inline)) uint8_t *rr_fast_store_target(uint32_t addr, uint32_t width) {
     extern void (*g_overlay_flush_pending_cycles)(void);
     if (!g_rr_fast_lean || g_psx_render_pass_active || g_ls_mode != 0 || g_ds_recording ||
@@ -76,7 +79,7 @@ static inline __attribute__((always_inline)) void rr_fast_note_ram(uint8_t *p, u
         overlay_watch_note_write(phys, width);
     }
 }
-void rr_fast_write_word(uint32_t addr, uint32_t val) {
+RR_RARE void rr_rare_write_word(uint32_t addr, uint32_t val) {
     uint8_t *p = rr_fast_store_target(addr, 4u);
     if (!p) { psx_write_word(addr, val); return; }
     if ((addr & 0x1FFFFFFFu) == RR_BG_STATE_PHYS) rr_fast_note_bg(val);
@@ -84,19 +87,34 @@ void rr_fast_write_word(uint32_t addr, uint32_t val) {
     if (memcmp(p, &val, 4) != 0) g_rr_store_changes++;
     memcpy(p, &val, 4);
 }
-void rr_fast_write_half(uint32_t addr, uint16_t val) {
+void rr_fast_write_word(uint32_t addr, uint32_t val) {
+    { uint8_t *q = rr_lean_store_target(addr, 4u); uint32_t old;   /* the common store: one combined test */
+      if (__builtin_expect(q != NULL, 1)) { g_guest_store_count++; memcpy(&old, q, 4); g_rr_store_changes += old != val; memcpy(q, &val, 4); return; } }
+    rr_rare_write_word(addr, val);
+}
+RR_RARE void rr_rare_write_half(uint32_t addr, uint16_t val) {
     uint8_t *p = rr_fast_store_target(addr, 2u);
     if (!p) { psx_write_half(addr, val); return; }
     rr_fast_note_ram(p, val, 2u);
     if (memcmp(p, &val, 2) != 0) g_rr_store_changes++;
     memcpy(p, &val, 2);
 }
-void rr_fast_write_byte(uint32_t addr, uint8_t val) {
+void rr_fast_write_half(uint32_t addr, uint16_t val) {
+    { uint8_t *q = rr_lean_store_target(addr, 2u); uint16_t old;   /* the common store: one combined test */
+      if (__builtin_expect(q != NULL, 1)) { g_guest_store_count++; memcpy(&old, q, 2); g_rr_store_changes += old != val; memcpy(q, &val, 2); return; } }
+    rr_rare_write_half(addr, val);
+}
+RR_RARE void rr_rare_write_byte(uint32_t addr, uint8_t val) {
     uint8_t *p = rr_fast_store_target(addr, 1u);
     if (!p) { psx_write_byte(addr, val); return; }
     rr_fast_note_ram(p, val, 1u);
     if (*p != val) g_rr_store_changes++;
     *p = val;
+}
+void rr_fast_write_byte(uint32_t addr, uint8_t val) {
+    { uint8_t *q = rr_lean_store_target(addr, 1u); uint8_t old;   /* the common store: one combined test */
+      if (__builtin_expect(q != NULL, 1)) { g_guest_store_count++; memcpy(&old, q, 1); g_rr_store_changes += old != val; memcpy(q, &val, 1); return; } }
+    rr_rare_write_byte(addr, val);
 }
 
 /* Stores of the race-only copies (fast_timing.py make_lean): called directly, and the common
@@ -104,10 +122,11 @@ void rr_fast_write_byte(uint32_t addr, uint8_t val) {
  * combined test each. Everything else goes through the lean stores above. */
 static inline __attribute__((always_inline)) uint8_t *rr_lean_store_target(uint32_t addr, uint32_t width) {
     extern void (*g_overlay_flush_pending_cycles)(void);
-    const uint32_t phys = addr & 0x1FFFFFFFu;
-    if (__builtin_expect(!g_rr_fast_lean | (g_psx_render_pass_active != 0) | (g_ls_mode != 0) | (g_ds_recording != 0) |
-                         (g_dma_exec_depth > 0) | (g_host_store_depth > 0) | (addr >= 0xC0000000u) |
-                         ((addr & (width - 1u)) != 0u) | (g_overlay_flush_pending_cycles != 0), 0) || cpu_store_isolated())
+    const uint32_t phys = addr & 0x1FFFFFFFu, *const sr = sr_ptr;
+    /* One number, zero when nothing is unusual (g_rr_fast_lean is 0 or 1). */
+    const uint32_t odd = (uint32_t)(g_rr_fast_lean ^ 1) | (uint32_t)g_psx_render_pass_active | (uint32_t)g_ls_mode | (uint32_t)g_ds_recording |
+                         (uint32_t)g_dma_exec_depth | (uint32_t)g_host_store_depth | (addr & (width - 1u));
+    if (__builtin_expect(odd != 0u, 0) || !sr || (*sr & 0x10000u) || addr >= 0xC0000000u || g_overlay_flush_pending_cycles)
         return NULL;
     if (phys - 0x1F800000u <= 0x400u - width) return &scratchpad[phys - 0x1F800000u];
     if (phys >= 0x00800000u) return NULL;
@@ -121,21 +140,21 @@ static inline __attribute__((always_inline)) uint8_t *rr_lean_store_target(uint3
 }
 void rr_lean_write_word(uint32_t addr, uint32_t val) {
     uint8_t *p = rr_lean_store_target(addr, 4u); uint32_t old;
-    if (__builtin_expect(!p, 0)) { rr_fast_write_word(addr, val); return; }
+    if (__builtin_expect(!p, 0)) { rr_rare_write_word(addr, val); return; }
     g_guest_store_count++;
     memcpy(&old, p, 4); g_rr_store_changes += old != val;
     memcpy(p, &val, 4);
 }
 void rr_lean_write_half(uint32_t addr, uint16_t val) {
     uint8_t *p = rr_lean_store_target(addr, 2u); uint16_t old;
-    if (__builtin_expect(!p, 0)) { rr_fast_write_half(addr, val); return; }
+    if (__builtin_expect(!p, 0)) { rr_rare_write_half(addr, val); return; }
     g_guest_store_count++;
     memcpy(&old, p, 2); g_rr_store_changes += old != val;
     memcpy(p, &val, 2);
 }
 void rr_lean_write_byte(uint32_t addr, uint8_t val) {
     uint8_t *p = rr_lean_store_target(addr, 1u);
-    if (__builtin_expect(!p, 0)) { rr_fast_write_byte(addr, val); return; }
+    if (__builtin_expect(!p, 0)) { rr_rare_write_byte(addr, val); return; }
     g_guest_store_count++;
     g_rr_store_changes += *p != val;
     *p = val;
@@ -215,7 +234,66 @@ BG_NEW = (BG_DECL + BG_OLD +
 TEXT_GUARD_OLD = ("static inline void text_guard_note_write(uint32_t phys, uint32_t val, int size) {\n"
                   "    if (!text_ref_image) return;\n"
                   "    if (phys < text_ref_lo || phys + (uint32_t)size > text_ref_hi) return;\n")
-TEXT_GUARD_NEW = (TEXT_GUARD_OLD +
+# TEXT_SETTLE (29 Dec 2026): that bit never cleared again, and starting the disc's program sets it for every page of the
+# program (each is loaded over what was there before). From then on every call from one routine to another compared the whole
+# routine, 200 bytes on average, with the reference copy, thousands of times a frame, and pushed the game's own data out of the
+# processor's cache. rr_text_settle (about once a second, race_timing.py) clears the bit of a page that is the reference again, as
+# the framework itself does after a savestate; a store that changes the page sets it again. dirty_ram_text_native_ok looks 256
+# bytes on: where that reaches a flagged page it still compares, and so answers as before.
+# rr_text_ok remembers the routines whose pages are all settled, until any page is flagged or code is loaded.
+TEXT_FLAG = """static int s_rr_text_compared = 0;
+static inline void rr_text_flag(uint32_t page) {
+    text_modified_bitmap[page >> 5] |= (1u << (page & 31u));
+    g_rr_text_epoch++;
+}
+"""
+TEXT_FLAG_OLD = "        text_modified_bitmap[page >> 5] |= (1u << (page & 31u));\n"
+TEXT_ENTRY_OLD = """    if (!(text_modified_bitmap[page >> 5] & bit) && !dirty_ram_is_dirty(phys))
+        return 1;
+"""
+TEXT_ENTRY_NEW = """    if (!(text_modified_bitmap[page >> 5] & bit) && !dirty_ram_is_dirty(phys)) {
+        const uint32_t next = (phys + 255u) >> DIRTY_RAM_PAGE_SHIFT;   /* RR TEXT_SETTLE: the compare below reaches this far */
+        if (next == page || !((text_modified_bitmap[next >> 5] >> (next & 31u)) & 1u)) return 1;
+    }
+"""
+TEXT_CLEAN_OLD = "            if (clean) continue;\n        }\n"
+RESYNC_OLD = "void dirty_ram_text_guard_resync_after_restore(void) {\n"
+# Everything else dirty_ram_is_dirty goes by, where it can touch the program's pages.
+TEXT_DIRTY = [
+    ("static uint32_t dirty_ram_bitmap[DIRTY_RAM_BITMAP_WORDS];\n", "static uint32_t dirty_ram_bitmap[DIRTY_RAM_BITMAP_WORDS];\nuint32_t g_rr_text_epoch = 1u;   /* RR TEXT_SETTLE */\n"),
+    ("    if (!(dirty_ram_bitmap[page >> 5] & bit)) g_dirty_ram_code_gen++;\n",
+     "    if (!(dirty_ram_bitmap[page >> 5] & bit)) { g_dirty_ram_code_gen++; g_rr_text_epoch++; }\n"),
+    ("    uint32_t first_page = phys >> DIRTY_RAM_PAGE_SHIFT;\n    uint32_t last_page = end >> DIRTY_RAM_PAGE_SHIFT;\n    for (uint32_t page = first_page; page <= last_page; page++) {\n        dirty_ram_bitmap",
+     "    if (phys < text_ref_hi && end >= text_ref_lo) g_rr_text_epoch++;   /* RR TEXT_SETTLE */\n"
+     "    uint32_t first_page = phys >> DIRTY_RAM_PAGE_SHIFT;\n    uint32_t last_page = end >> DIRTY_RAM_PAGE_SHIFT;\n    for (uint32_t page = first_page; page <= last_page; page++) {\n        dirty_ram_bitmap"),
+    ("void dirty_ram_set_bitmap_words(const uint32_t* words, uint32_t count) {\n", "void dirty_ram_set_bitmap_words(const uint32_t* words, uint32_t count) {\n    g_rr_text_epoch++;   /* RR TEXT_SETTLE */\n"),
+    ("void dirty_ram_reset_for_boot(void) {\n", "void dirty_ram_reset_for_boot(void) {\n    g_rr_text_epoch++;   /* RR TEXT_SETTLE */\n"),
+    ("    text_ref_image = (uint8_t *)bytes;", "    g_rr_text_epoch++;   /* RR TEXT_SETTLE */\n    text_ref_image = (uint8_t *)bytes;")]
+TEXT_SETTLE = r"""
+RRTextMemo g_rr_text_memo[RR_TEXT_MEMO];
+int rr_text_ok_slow(uint32_t addr) {
+    extern int psx_game_text_native_ok(uint32_t addr);
+    s_rr_text_compared = 0;
+    if (!psx_game_text_native_ok(addr)) return 0;
+    if (!s_rr_text_compared) { RRTextMemo *m = &g_rr_text_memo[(addr >> 2) & (RR_TEXT_MEMO - 1u)]; m->addr = addr; m->key = g_rr_text_epoch; }
+    return 1;
+}
+void rr_text_settle(void) {
+    static uint8_t settled[DIRTY_RAM_PAGE_COUNT];   /* a page that keeps being written is left alone after a while */
+    if (!text_ref_image || text_ref_hi <= text_ref_lo || text_ref_hi > RAM_LIVE) return;
+    const uint32_t size = 1u << DIRTY_RAM_PAGE_SHIFT, first = (text_ref_lo + size - 1u) >> DIRTY_RAM_PAGE_SHIFT, end = text_ref_hi >> DIRTY_RAM_PAGE_SHIFT;
+    for (uint32_t p = first; p < end; p++) {
+        const uint32_t bit = 1u << (p & 31u), at = p << DIRTY_RAM_PAGE_SHIFT;
+        if (!(text_modified_bitmap[p >> 5] & bit) || settled[p] >= 8u || dirty_ram_is_dirty(at) ||
+            memcmp(ram + at, text_ref_image + (at - text_ref_lo), size) != 0) continue;
+        text_modified_bitmap[p >> 5] &= ~bit; settled[p]++;
+    }
+}
+"""
+TEXT_MEMO_DECL = """#define RR_TEXT_MEMO 4096u
+typedef struct { uint32_t addr, key; } RRTextMemo;
+"""
+TEXT_GUARD_NEW = (TEXT_MEMO_DECL + TEXT_FLAG + TEXT_GUARD_OLD +
                   "    { uint32_t rr_pg = phys >> DIRTY_RAM_PAGE_SHIFT;   /* RR: sticky bit already set */\n"
                   "      if (text_modified_bitmap[rr_pg >> 5] & (1u << (rr_pg & 31u))) return; }\n")
 
@@ -244,6 +322,19 @@ def extend(src):
         raise RuntimeError(f'memory_fast: expected one text_guard_note_write head, found {src.count(TEXT_GUARD_OLD)}')
     if src.count('text_modified_bitmap[page >> 5] |= (1u << (page & 31u));') != 1:
         raise RuntimeError('memory_fast: text_modified_bitmap is set somewhere new; review TEXT_GUARD')
+    for old in (TEXT_FLAG_OLD, TEXT_ENTRY_OLD, TEXT_CLEAN_OLD, RESYNC_OLD):
+        if src.count(old) != 1:
+            raise RuntimeError(f'memory_fast: expected one {old!r}, found {src.count(old)}; review TEXT_SETTLE')
+    src = src.replace(TEXT_FLAG_OLD, "        rr_text_flag(page);\n")
+    for old, new in TEXT_DIRTY:
+        if src.count(old) != 1:
+            raise RuntimeError(f'memory_fast: expected one {old[:70]!r}, found {src.count(old)}; review TEXT_SETTLE')
+        src = src.replace(old, new)
+    if len([l for l in src.split('\n') if 'dirty_ram_bitmap[' in l and '=' in l.split('dirty_ram_bitmap[', 1)[1].replace('==', '')]) != 4:
+        raise RuntimeError('memory_fast: dirty_ram_bitmap is set somewhere new; review TEXT_SETTLE')
+    src = src.replace(TEXT_ENTRY_OLD, TEXT_ENTRY_NEW)
+    src = src.replace(TEXT_CLEAN_OLD, "            if (clean) continue;\n        }\n        s_rr_text_compared = 1;   /* RR TEXT_SETTLE */\n")
+    src = src.replace(RESYNC_OLD, RESYNC_OLD + "    g_rr_text_epoch++;   /* RR TEXT_SETTLE */\n")
     src = src.replace(TEXT_GUARD_OLD, TEXT_GUARD_NEW)
     if src.count(RESET_OLD) != 1 or len([l for l in src.split('\n') if 'overlay_page_gen[' in l and '++' not in l and 'static' not in l and 'sum +=' not in l]):
         raise RuntimeError('memory_fast: the page generations are reset or set somewhere new; review OV_MEMO')
@@ -269,7 +360,7 @@ def extend(src):
                    'void psx_write_byte(uint32_t addr, uint8_t val)'):
         if src.count(needle) != 1:
             raise RuntimeError(f'memory_fast: expected one match for {needle!r}, found {src.count(needle)}')
-    return src.rstrip('\n') + '\n' + FAST_STORES + SPAN
+    return src.rstrip('\n') + '\n' + FAST_STORES + SPAN + TEXT_SETTLE
 
 if __name__ == '__main__':
     import pathlib, sys

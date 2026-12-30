@@ -44,7 +44,8 @@ static void open_page(int);
 typedef struct SbSave {int where;            /* 1, 2 = memory card; 0 = library */
     wchar_t file[MAX_PATH];                   /* library file name */
     char name[22];wchar_t title[64];int blocks;unsigned char*data;size_t size;unsigned long long hash;FILETIME date;} SbSave;
-typedef struct SbQuick {int used,race,players;long long saved;wchar_t course[40];} SbQuick;
+/* solo: the mode it was saved in (solo_modes.cpp): 5 Thrash, 14 and up in tens Big Game, 0 none of these, -1 not noted (older versions): the game refuses it */
+typedef struct SbQuick {int used,race,players,solo;long long saved;wchar_t course[40];} SbQuick;
 static SbSave sb_saves[SB_MAX];static int sb_count,sb_card_ok[2],sb_cur=-1;
 static SbQuick sb_quick[SB_QUICK_SLOTS];
 static DWORD sb_scan_tick;static int sb_confirm_row=-1;static DWORD sb_confirm_tick;
@@ -109,11 +110,11 @@ static void sb_add(int where,const wchar_t*file,unsigned char*m,size_t size,FILE
 static void sb_scan_quick(void){
     wchar_t dir[32768];sb_path(dir,L"openbios\\quick");
     for(int i=0;i<SB_QUICK_SLOTS;i++){SbQuick*q=sb_quick+i;memset(q,0,sizeof*q);wchar_t p[32768];swprintf(p,32768,L"%ls\\state_8004032C_slot%02d.pst",dir,i);
-        WIN32_FILE_ATTRIBUTE_DATA a;if(!GetFileAttributesExW(p,GetFileExInfoStandard,&a)||(!a.nFileSizeLow&&!a.nFileSizeHigh))continue;q->used=1;
+        WIN32_FILE_ATTRIBUTE_DATA a;if(!GetFileAttributesExW(p,GetFileExInfoStandard,&a)||(!a.nFileSizeLow&&!a.nFileSizeHigh))continue;q->used=1;q->solo=-1;
         q->saved=(long long)((((unsigned long long)a.ftLastWriteTime.dwHighDateTime<<32)|a.ftLastWriteTime.dwLowDateTime)/10000000ULL-11644473600ULL);
         swprintf(p,32768,L"%ls\\state_8004032C_slot%02d.info",dir,i);FILE*f=_wfopen(p,L"rb");char line[128];
         if(f){while(fgets(line,sizeof line,f)){char*e=strchr(line,'=');if(!e)continue;*e++=0;e[strcspn(e,"\r\n")]=0;
-            if(!strcmp(line,"race"))q->race=atoi(e);else if(!strcmp(line,"players"))q->players=atoi(e);else if(!strcmp(line,"saved"))q->saved=_atoi64(e);
+            if(!strcmp(line,"race"))q->race=atoi(e);else if(!strcmp(line,"players"))q->players=atoi(e);else if(!strcmp(line,"solo"))q->solo=atoi(e);else if(!strcmp(line,"saved"))q->saved=_atoi64(e);
             else if(!strcmp(line,"course"))MultiByteToWideChar(CP_UTF8,0,e,-1,q->course,40);}fclose(f);}
         /* Course names come from the validated disc when the runtime could not read them. */
         if(q->race&&(!q->course[0]||!wcsncmp(q->course,L"Race ",5))&&installed){char n[40];if(rr_course_name(discfile,q->race,q->players,n,sizeof n))MultiByteToWideChar(CP_UTF8,0,n,-1,q->course,40);}
@@ -225,7 +226,11 @@ static int sb_row(int item,wchar_t*label,wchar_t*value,size_t cap){
 static const wchar_t*sb_help(void){
     wchar_t when[64];
     if(page==SB_PAGE_QUICK){SbQuick*q=sb_quick+selected;if(selected<0||selected>=SB_QUICK_SLOTS)return L"";
-        if(!q->used)return L"Empty slot.\nIn a race: pause, choose OPTIONS > Quick resume > Save.";
+        if(!q->used)return L"Empty slot.\nIn a race: pause, choose OPTIONS > Quick resume > Save. Not in Time Trial.";
+        if(q->solo<0){sb_quick_value(selected,when,64);swprintf(sb_detail,400,L"%ls\nSaved in an older version, so it can't be loaded any more. Save over it from the pause menu, or Delete moves it to the backups folder.",when);return sb_detail;}
+        if(q->solo){const wchar_t*m=L"Thrash";sb_quick_value(selected,when,64);
+            if(q->solo%10==4){swprintf(sb_detail,400,L"Big Game Level %d, %ls\nLoads in a Level %d race on this course with the same bike, until you qualify there: pause, OPTIONS > Quick resume > Load. Delete moves it to the backups folder.",q->solo/10,when,q->solo/10);return sb_detail;}
+            swprintf(sb_detail,400,L"%ls, %ls\nTo load it, start %ls on the same course, pause, and choose OPTIONS > Quick resume > Load. Delete moves the slot to the backups folder.",m,when,m);return sb_detail;}
         sb_quick_value(selected,when,64);swprintf(sb_detail,400,L"%ls\n%ls",when,enhanced_mode?L"Select starts the game and resumes this race, paused, where you saved it. Delete moves the slot to the backups folder.":L"Needs Enhanced: switch the Play row to Enhanced.");return sb_detail;}
     if(page==SB_PAGE_SAVE){if(sb_cur<0||sb_cur>=sb_count)return L"";SbSave*s=sb_saves+sb_cur;sb_when(s->date,when,64);
         wchar_t where[64];if(s->where)swprintf(where,64,L"Memory card %d",s->where);else wcsncpy(where,L"Save library",64);
@@ -242,7 +247,7 @@ static const wchar_t*sb_help(void){
             sb_big.won?L"Big Game complete":L"Career in progress",sb_big.level+1,rank[sb_big.level],m,sb_big.bike>=0?L"Has a bike":L"No bike yet",sb_big.races,sb_big.wins,sb_big.busts,sb_big.wrecks);return sb_detail;}
     if(sb_big_item(selected)==2)return L"Starts Big Game again: Level 1, $5,000 and no bike.\nYour current career is copied to saves\\backups\\big-game first. Select twice to confirm.";
     int empty,i=sb_row_save(selected,&empty);
-    if(selected==0)return L"Resume a race from the pause menu's player save slots.\nIn a race: pause, choose OPTIONS > Quick resume.";
+    if(selected==0)return L"Resume a race from the pause menu's player save slots.\nIn a race: pause, choose OPTIONS > Quick resume. Not in Time Trial.";
     if(i>=0){SbSave*s=sb_saves+i;sb_when(s->date,when,64);wchar_t prof[400];if(!sb_profiles(s,prof,400,3))wcscpy(prof,L"No profiles saved yet");
         swprintf(sb_detail,800,L"%ls\n%ls %ls",prof,s->where?L"On the memory card since":L"In the library since",when);return sb_detail;}
     if(empty)return L"The game saves its progress here from Options > System > Game options > Save.";
@@ -323,6 +328,9 @@ static void sb_export(SbSave*s){
 static void sb_quick_resume(int slot){
     if(!sb_quick[slot].used)return;if(!enhanced_mode){notice(L"QUICK RESUME NEEDS ENHANCED — SWITCH THE PLAY ROW TO ENHANCED");return;}
     if(sb_game_running()){notice(L"YOUR GAME IS ALREADY RUNNING — LOAD THE SLOT FROM ITS PAUSE MENU");return;}
+    if(sb_quick[slot].solo<0){notice(L"THIS SLOT IS FROM AN OLDER VERSION AND CAN'T BE LOADED ANY MORE");return;}
+    if(sb_quick[slot].solo%10==4){wchar_t t[128];swprintf(t,128,L"START A LEVEL %d BIG GAME RACE ON THAT COURSE, THEN LOAD THE SLOT FROM ITS PAUSE MENU",sb_quick[slot].solo/10);notice(t);return;}
+    if(sb_quick[slot].solo){notice(L"START THRASH ON THAT COURSE, THEN LOAD THE SLOT FROM ITS PAUSE MENU");return;}
     resume_slot=slot+1;play_game();
 }
 static void sb_quick_delete(int slot){
@@ -398,6 +406,8 @@ static void sb_pad_poll(HWND window){
     int dir=(b&XINPUT_GAMEPAD_DPAD_UP)||ly>16000?VK_UP:(b&XINPUT_GAMEPAD_DPAD_DOWN)||ly<-16000?VK_DOWN:(b&XINPUT_GAMEPAD_DPAD_LEFT)||lx<-16000?VK_LEFT:(b&XINPUT_GAMEPAD_DPAD_RIGHT)||lx>16000?VK_RIGHT:0;
     const int sony_moved=(bp&(XINPUT_GAMEPAD_DPAD_UP|XINPUT_GAMEPAD_DPAD_DOWN|XINPUT_GAMEPAD_DPAD_LEFT|XINPUT_GAMEPAD_DPAD_RIGHT))||abs(plx)>16000||abs(ply)>16000;
     DWORD now=GetTickCount();WORD pressed=(WORD)(b&~held);held=b;
+    /* Waiting for a keyboard key: a pad can only cancel (its presses would be saved as keypad keys). */
+    if(binding>=0){dir_held=dir;repeat_at=now+380;if(pressed&(XINPUT_GAMEPAD_B|XINPUT_GAMEPAD_BACK))SendMessageW(window,WM_KEYDOWN,VK_ESCAPE,0);return;}
     if(dir&&(dir!=dir_held||now>=repeat_at)){repeat_at=now+(dir!=dir_held?380:110);if(dir!=dir_held)pad_kind_used(sony_moved);dir_held=dir;sb_pad_used=1;sb_pad_last=now;SendMessageW(window,WM_KEYDOWN,dir,0);}else if(!dir)dir_held=0;
     const struct {WORD bit;WPARAM key;} map[]={{XINPUT_GAMEPAD_A,VK_RETURN},{XINPUT_GAMEPAD_START,VK_RETURN},{XINPUT_GAMEPAD_B,VK_ESCAPE},{XINPUT_GAMEPAD_BACK,VK_ESCAPE},{XINPUT_GAMEPAD_X,VK_DELETE},{XINPUT_GAMEPAD_LEFT_SHOULDER,VK_PRIOR},{XINPUT_GAMEPAD_RIGHT_SHOULDER,VK_NEXT}};
     for(int i=0;i<7;i++)if(pressed&map[i].bit){pad_kind_used((bp&map[i].bit)!=0);sb_pad_used=1;sb_pad_last=now;SendMessageW(window,WM_KEYDOWN,map[i].key,0);}

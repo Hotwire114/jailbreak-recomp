@@ -44,6 +44,8 @@
 // wrecked; +0x28 the finish time once over the line) are kept; Player 1's place stops at the line.
 // When the results show (flag 6) the round is scored. A race left from the pause menu without
 // a results screen scores nothing, and the round is run again.
+#include "ram_range.h"
+#include "thrash_field.h"
 #include <chrono>
 #include <array>
 #include <atomic>
@@ -63,6 +65,7 @@
 #include "cpu_state.h"
 #include "rider_enhancements.h"
 #include "solo_modes.h"
+#include "demo_courses.h"
 #include "mouse_menus.h"
 extern "C" uint64_t s_frame_count;   // the framework's game frame number (Big Game's presses, bg_pad)
 #include "mod_plugins.h"
@@ -79,18 +82,18 @@ namespace {
 constexpr uint32_t PAGE_PTR=0x8009C5C8,SOLO_PAGE=0x800990C8,SOLO_STOCK=0x8008A8D4,TABLE=0x801FA800,REC=120;
 // Big Game (owner, 16 Dec 2026: Road Rash 3D's career in Jailbreak; BIG-GAME-PLAN.md): its own row under
 // Brawl on the Solo page (owner, 16 Dec: "on its own row under Brawl").
-constexpr bool kBigGameShown=false;   // a second row under Brawl; with Brawl hidden, Big Game is the one extra row (kRowMode)
+constexpr bool kBigGameShown=true;   // a second row, under Thrash (27 Dec); false: Big Game can be the one extra row (kRowMode)
 constexpr unsigned STOCK_RECS=10,RECS=kBigGameShown?12:11,ROW_MORE=10,ROW_BIG=11;
 constexpr uint32_t TT_PAGE=0x80099118,COURSE_DESC=0x80086FF8,RANK_DESC=0x80087098,OPTIONS=0x800884B0,FE=0x800D80D8;
 constexpr uint32_t CFG=0x8005B2F8,RIDERS=0x8005B3A0,STRINGS=0x8005AC8C+0x8B8;
 
 uint8_t*ram(){return memory_get_ram_ptr();}
-bool range(uint32_t a,uint32_t n){return a>=0x80000000u&&(a&0x1fffff)+n<=0x200000u&&(a>>21)==0x400u;}
-uint32_t word(uint32_t a){uint32_t v=0;if(range(a,4))std::memcpy(&v,ram()+(a&0x1fffff),4);return v;}
-uint16_t half(uint32_t a){uint16_t v=0;if(range(a,2))std::memcpy(&v,ram()+(a&0x1fffff),2);return v;}
-uint8_t byte_at(uint32_t a){return range(a,1)?ram()[a&0x1fffff]:0;}
+bool range(uint32_t a,uint32_t n){return a>=0x80000000u&&a<RR_RAM_TOP&&(a&RR_RAM_MASK)+n<=RR_RAM_SIZE;}
+uint32_t word(uint32_t a){uint32_t v=0;if(range(a,4))std::memcpy(&v,ram()+(a&RR_RAM_MASK),4);return v;}
+uint16_t half(uint32_t a){uint16_t v=0;if(range(a,2))std::memcpy(&v,ram()+(a&RR_RAM_MASK),2);return v;}
+uint8_t byte_at(uint32_t a){return range(a,1)?ram()[a&RR_RAM_MASK]:0;}
 bool frontend(){return word(0x80069D98)==0x25058C84u;}
-const char*guest_text(uint32_t a){return range(a,1)?(const char*)ram()+(a&0x1fffff):"";}
+const char*guest_text(uint32_t a){return range(a,1)?(const char*)ram()+(a&RR_RAM_MASK):"";}
 const char*game_string(int id){const uint32_t t=word(STRINGS);if(!range(t,4u*(unsigned)id+4))return "";return guest_text(word(t+4u*(unsigned)id));}
 // Tests only (RR_CODE_WATCH=file of address/word pairs): reports the first change to any game code
 // word after a race starts, with the step it happened in, to find what overwrites code (27 Nov crashes).
@@ -106,7 +109,7 @@ struct CodeWatch{std::vector<uint32_t> a,w;std::vector<uint8_t> live;bool tried=
 } code_watch;
 
 // ---- the series ----
-enum Mode{NONE=0,CHAMP=1,WANTED=2,BRAWL=3,BIGGAME=4};
+enum Mode{NONE=0,CHAMP=1,WANTED=2,BRAWL=3,BIGGAME=4,THRASH=5};
 constexpr int kRounds=6;
 struct Series{
     int mode=NONE,round=0;bool over=false;uint64_t seed=0;
@@ -120,6 +123,8 @@ struct Series{
     // Brawl: the game's own takedown count at the race's first frame (-1 before it), knock-offs this
     // race, and the last race's result for the page.
     int ko_base=-1,ko=0;bool last_brawl=false,last_fin=false;int last_ko=0,last_score=0,last_bplace=0;   // + new_best above
+    // Thrash: the last race's result for the page (last_fin, last_bplace, new_best, busted and wrecked above).
+    bool last_thrash=false;
 } S;
 int pending=NONE;uint64_t pending_at=0;   // chosen on the Solo page, starts on the Time Trial page
 int last_mode=NONE;                   // the mode last played (the sub-menu lights it)
@@ -170,23 +175,55 @@ int kBgCourses[kBgLevels][10]={{0,1,2,3,4,5,-1},{0,1,2,3,4,5,-1},{0,1,2,3,4,5,-1
 constexpr uint8_t kBgRace=2;
 constexpr int kBgMustWin=3;   // the level from which only a win qualifies
 int bg_count(int level){int n=0;while(n<10&&kBgCourses[level][n]>=0)n++;return n;}
-double bg_row_h(int n){return n>6?25:n>4?37:n>3?40:46;}   // the career page's course rows (as drawn and for the mouse)
+constexpr double kBgCourseY=356;double bg_row_h(int n){return n>6?25:n>4?31:n>3?37:46;}   // the career page's course rows (as drawn and for the mouse)
 const char*kBgLevelName[kBgLevels]={"Level 1 (Grunt)","Level 2 (Lieutenant)","Level 3 (Captain)","Level 4 (must win)"};
 // weapon: the starting weapon (0-8 by HUD icon, 9 none); owner, 16 Dec: picked at a career's start only, locked from
 // its first race ("you pick a crowbar and then that option locks"). Weapons taken in a race are the game's (steal only).
 struct Career{int cash=kBgStartCash,level=0,bike=-1,wrecks=0,busts=0,weapon=9;unsigned qual=0;bool won=false,armed=false,finale_seen=false;
-    int races=0,wins=0,podiums=0,kos=0,earned=0,fines=0,repairs=0,bikes=0,spent=0;} C;   // the career record (owner, 16 Dec: "check your stats")
+    int races=0,wins=0,podiums=0,kos=0,earned=0,fines=0,repairs=0,bikes=0,spent=0,gear=0;
+    unsigned arms=0;uint32_t charge=0;int nitros=0;} C;   // the career record (owner, 16 Dec: "check your stats")
 struct BgStat{const wchar_t*key;int Career::*field;};
 const BgStat kBgStats[]={{L"races",&Career::races},{L"wins",&Career::wins},{L"podiums",&Career::podiums},{L"knockoffs",&Career::kos},{L"earned",&Career::earned},
-    {L"fines",&Career::fines},{L"repairs",&Career::repairs},{L"bikes",&Career::bikes},{L"spent",&Career::spent}};
+    {L"fines",&Career::fines},{L"repairs",&Career::repairs},{L"bikes",&Career::bikes},{L"spent",&Career::spent},{L"spent_gear",&Career::gear}};
 const char*const kBgWeapon[10]={"Chain","Bat","Billy club","2x4","Nunchucks","Crowbar","Cattle prod","Taser","Mace","None"};
+// ---- the weapon shop's goods (owner, 29 Dec 2026: "add the ability to buy weapons, nitro's and also supercharge a randomly
+// obtained\\bought weapon ... nitros should be a one time use when purchased ... you bring one into the next race unless you
+// buy more") ----
+// Arms: the weapons this run has besides the starting one, bought or taken from a rider in a race; until one is stolen it comes to every
+// race. Charge: the super hits left on each, 4 bits a weapon as the game keeps them (race record +0x30): a hit with a super
+// weapon does triple damage and uses one, and the game's own glow and star show it. The Mace has no place there, so it
+// cannot be one. Nitros: the bought ones left, spent after the bike's own (0, 4 or 8 by its rank), as the game counts them.
+// Damage, reach and speed are the game's own attack table (0x8005AD4C): the hardest single hit (of 127), the longest reach
+// (of 15) and how soon the first hit lands (2-7 frames). A knock-off in one hit is what a super hit usually is.
+constexpr int kBgNitro=9,kBgNitroPrice=250,kBgNitroMax=8,kBgSuperPrice=400,kBgSuperHits=3,kBgSuperMax=9;
+struct BgArm{int price,stat[3];};
+const BgArm kBgArm[9]={{700,{85,67,100}},{400,{69,67,86}},{550,{85,53,86}},{550,{85,53,86}},{1500,{100,87,71}},{400,{69,67,86}},{1300,{94,100,29}},{1300,{94,100,29}},{1000,{94,67,43}}};
+const int kBgGear[10]={kBgNitro,5,1,3,2,0,8,6,7,4};   // the page's order: nitros, then the weapons by price
+unsigned bg_arms(){return C.arms|(C.weapon<9?1u<<C.weapon:0u);}
+int bg_hits(uint32_t charge,int w){return w<8?(int)(charge>>(4*w)&15):0;}
+// What the button does for one of them: buy it, or supercharge a weapon that is yours.
+struct BgDeal{int price;const char*button;bool can;};
+int bg_free_nitros(int bike){if(bike<0)return 0;const int id=kBgBikes[std::min(bike,11)].id;return 4*((id<6?id:id-9)%3);}   // the bikes' own nitros for each race, by rank (their files' +0x1BD: 0, 4, 8)
+BgDeal bg_deal(int w,unsigned arms,uint32_t charge,int nitros,int cash,int bike){
+    // Without a bike the cash is for one: a run that spent it here could never race.
+    auto pay=[&](int price,const char*word){return bike<0?BgDeal{price,"NO BIKE YET",false}:BgDeal{price,cash>=price?word:"NOT ENOUGH CASH",cash>=price};};
+    if(w==kBgNitro)return nitros+bg_free_nitros(bike)>=kBgNitroMax?BgDeal{0,nitros?"YOU HAVE 8":"YOUR BIKE HAS 8",false}:pay(kBgNitroPrice,"BUY ONE");
+    if(!(arms>>w&1))return pay(kBgArm[w].price,"PAY CASH");
+    if(w==8)return {0,"YOURS",false};
+    return bg_hits(charge,w)+kBgSuperHits>kBgSuperMax?BgDeal{0,"FULLY CHARGED",false}:pay(kBgSuperPrice,"SUPERCHARGE");}
+// The race's own count of them, read every frame while it runs; settled when it is scored. Restarted, a race gives them again.
+// had, bought, began: the super hits, bought nitros and weapons it began with. They are read from the game's memory (Player 1's
+// block +0x10, +0x14, +0x0C),
+// so a race that quick resume brings back has its own, and only what a race used is taken from the career.
+struct BgRun{bool on=false;unsigned arms=0;uint32_t charge=0;int nitros=0;uint32_t had=0;int bought=0;unsigned began=0,owned=0;} bg_run;   // owned: what a rider can steal for good
 // The page: the bike shown on the Bike row (the shop) and the course picked from the level's.
-int bg_view=0,bg_pick=0;char bg_msg[96]="";int bg_best[10];   // best place (1-15) on each course of the level, 0 none
+int bg_view=0,bg_pick=0,bg_gear=0;char bg_msg[320]="";int bg_best[10];   // best place (1-15) on each course of the level, 0 none
 uint8_t bg_mask_saved[24];uint32_t bg_mask_list=0;int bg_mask_n=0;bool bg_snap=false;
 int bg_get(const wchar_t*k,int d){const wchar_t*f=rrpc::settings_file();return f&&*f?(int)GetPrivateProfileIntW(L"biggame",k,d,f):d;}
 void bg_put(const wchar_t*k,int v){const wchar_t*f=rrpc::settings_file();if(!f||!*f)return;wchar_t t[24];std::swprintf(t,24,L"%d",v);WritePrivateProfileStringW(L"biggame",k,t,f);}
 void bg_save(){bg_put(L"started",1);bg_put(L"cash",C.cash);bg_put(L"level",C.level);bg_put(L"bike",C.bike);bg_put(L"wrecks",C.wrecks);
     bg_put(L"busts",C.busts);bg_put(L"qualified",(int)C.qual);bg_put(L"won",C.won?1:0);bg_put(L"weapon",C.weapon);bg_put(L"weapon_locked",C.armed?1:0);bg_put(L"finale_seen",C.finale_seen?1:0);
+    bg_put(L"arms",(int)C.arms);bg_put(L"super0",(int)(C.charge&0xFFFF));bg_put(L"super1",(int)(C.charge>>16));bg_put(L"nitros",C.nitros);
     for(const auto&t:kBgStats)bg_put(t.key,C.*t.field);
     for(int i=0;i<10;i++){wchar_t k[8];std::swprintf(k,8,L"best%d",i);bg_put(k,bg_best[i]);}}
 // A run's courses for levels 1-3: a bit for each course, kept with the run ([biggame] courses0-2).
@@ -200,6 +237,9 @@ void bg_draw_load(){for(int L=0;L<kBgDrawn;L++){wchar_t k[12];std::swprintf(k,12
     unsigned won=0;if(L==C.level)for(int c=0,n=0;c<9&&n<kBgRaces-1;c++)if(C.qual>>c&1){won|=1u<<c;n++;}
     bits=bg_draw(won);bg_draw_use(L,bits);
     if(L==C.level){int best[10]{};unsigned qual=0;for(int i=0;i<kBgRaces;i++){const int c=kBgCourses[L][i];best[i]=bg_best[c];if(won>>c&1)qual|=1u<<i;}std::memcpy(bg_best,best,sizeof best);C.qual=qual;bg_save();}}}
+// Over the limit with this bike's own: those are paid back.
+int bg_nitros_back(){const int over=std::clamp(C.nitros+bg_free_nitros(C.bike)-kBgNitroMax,0,C.nitros);
+    C.nitros-=over;C.cash+=over*kBgNitroPrice;C.gear=std::max(0,C.gear-over*kBgNitroPrice);return over;}
 void bg_new(){for(int L=0;L<kBgDrawn;L++)bg_draw_use(L,bg_draw(0));C=Career{};std::memset(bg_best,0,sizeof bg_best);bg_save();}
 // The welcome screen ("Welcome to" / "Big Game" lettering on black) is OFF (owner, 17 Dec: "just scrap that black screen");
 // its code is kept: set kWelcomeShown true to bring it back.
@@ -210,8 +250,10 @@ void bg_open(){
     if(!bg_get(L"started",0))bg_new();
     else{C.cash=bg_get(L"cash",kBgStartCash);C.level=std::clamp(bg_get(L"level",0),0,kBgLevels-1);C.bike=bg_get(L"bike",-1);if(C.bike<-1||C.bike>11)C.bike=-1;
         C.wrecks=std::max(0,bg_get(L"wrecks",0));C.busts=std::max(0,bg_get(L"busts",0));C.qual=(unsigned)bg_get(L"qualified",0);C.won=bg_get(L"won",0)!=0;C.weapon=std::clamp(bg_get(L"weapon",9),0,9);C.armed=bg_get(L"weapon_locked",0)!=0;C.finale_seen=bg_get(L"finale_seen",0)!=0;
+        C.arms=(unsigned)bg_get(L"arms",0)&0x1FF;C.nitros=std::clamp(bg_get(L"nitros",0),0,kBgNitroMax);C.charge=0;
+        for(int w=0;w<8;w++)C.charge|=(uint32_t)std::min(bg_get(w<4?L"super0":L"super1",0)>>(4*(w&3))&15,kBgSuperMax)<<(4*w);
         for(const auto&t:kBgStats)C.*t.field=std::max(0,bg_get(t.key,0));
-        for(int i=0;i<10;i++){wchar_t k[8];std::swprintf(k,8,L"best%d",i);bg_best[i]=std::clamp(bg_get(k,0),0,15);}bg_draw_load();}
+        for(int i=0;i<10;i++){wchar_t k[8];std::swprintf(k,8,L"best%d",i);bg_best[i]=std::clamp(bg_get(k,0),0,15);}bg_draw_load();if(bg_nitros_back())bg_save();}
     bg_view=C.bike>=0?C.bike:0;bg_snap=true;bg_pick=0;while(bg_pick<bg_count(C.level)-1&&(C.qual>>bg_pick&1))bg_pick++;bg_msg[0]=0;
 }
 int bg_trade_in(){if(C.bike<0)return 0;const int pct=std::max(0,100-kBgTradeBase-C.wrecks*kBgTradeStep);return kBgBikes[C.bike].price*pct/100;}
@@ -329,25 +371,35 @@ double bg_text_fit(Cv&cv,int f,const std::string&t,double x,double y,double cap,
     const double w=bg_text_width(f,t,cap,spacing);const double k=w>wmax&&w>0?std::max(0.7,wmax/w):1.0;
     return bg_text(cv,f,t,x,y+cap*(1-k)/2,cap*k,c,align,spacing*k);}
 // Words wrapped to a width; returns the lines' count.
-int bg_wrap(Cv&cv,int f,const std::string&t,double x,double y,double wmax,double cap,double line,uint32_t c){
-    std::string cur,word;int n=0;auto flush=[&](){if(!cur.empty()){bg_text(cv,f,cur,x,y+n*line,cap,c);n++;cur.clear();}};
+int bg_wrap(Cv&cv,int f,const std::string&t,double x,double y,double wmax,double cap,double line,uint32_t c,bool draw=true){
+    std::string cur,word;int n=0;auto flush=[&](){if(!cur.empty()){if(draw)bg_text(cv,f,cur,x,y+n*line,cap,c);n++;cur.clear();}};
     for(size_t i=0;i<=t.size();i++){if(i==t.size()||t[i]==' '){if(!word.empty()){const std::string tryl=cur.empty()?word:cur+" "+word;
                 if(!cur.empty()&&bg_text_width(f,tryl,cap,0)>wmax){flush();cur=word;}else cur=tryl;word.clear();}}else word+=t[i];}
     flush();return n;}
+// The same in a box hmax high: smaller when there are more lines than it holds.
+void bg_wrap_box(Cv&cv,int f,const std::string&t,double x,double y,double wmax,double hmax,double cap,double line,uint32_t c){
+    double k=1;while(k>0.72&&bg_wrap(cv,f,t,x,y,wmax,cap*k,line*k,c,false)*line*k-(line-cap)*k>hmax)k-=0.07;
+    bg_wrap(cv,f,t,x,y,wmax,cap*k,line*k,c);}
 
 // The screens' state: set by the game thread, drawn by the render thread from a copy.
-enum BgScreen{BG_OFF=0,BG_CAREER=1,BG_SHOP=2,BG_RECORD=3,BG_FINALE=4,BG_INTRO=5};
-struct BgView{bool gauntlet_open;int photo=0,shown_bike=-1,ask=0,races=0,wins=0,podiums=0,kos=0,earned=0,fines=0,repairs=0,bikes=0,spent=0;char name[12]={};int screen=BG_OFF,cash=0,level=0,bike=-1,wrecks=0,busts=0,pick=0,focus=0,sel=0,weapon=9;unsigned qual=0;bool won=false,armed=false;int best[10]={};char msg[96]={};
+enum BgScreen{BG_OFF=0,BG_CAREER=1,BG_SHOP=2,BG_RECORD=3,BG_FINALE=4,BG_INTRO=5,BG_GEAR=6};
+struct BgView{int hold=0,hit=0,gear=0,nitros=0,spent_gear=0;unsigned arms=0;uint32_t charge=0;bool gauntlet_open;int photo=0,shown_bike=-1,ask=0,races=0,wins=0,podiums=0,kos=0,earned=0,fines=0,repairs=0,bikes=0,spent=0;char name[12]={};int screen=BG_OFF,cash=0,level=0,bike=-1,wrecks=0,busts=0,pick=0,focus=0,sel=0,weapon=9;unsigned qual=0;bool won=false,armed=false;int best[10]={};char msg[320]={};
     bool operator==(const BgView&o)const{return std::memcmp(this,&o,sizeof o)==0;}};
 std::mutex bg_view_lock;BgView bg_shown;
 int bg_screen=BG_OFF,bg_focus=0,bg_sel=0;
 int bg_photo_ok=0;   // the game's page under ours shows the bike, not its stopwatch (owner, 21 Dec)
 int bg_ask=0;   // "Start over?" (owner, 21 Dec: "an option to reset a big game run"): 0 not asked, 1 No lit, 2 Yes lit
-constexpr int kBgRows=6,kBgRowY=88,kBgRowP=39,kBgRowH=35;constexpr double kBgYes=150,kBgNo=76,kBgAskW=66;   // the page's menu; Yes / No from its right edge
+constexpr int kBgRows=7,kBgRowY=88,kBgRowP=36,kBgRowH=32;constexpr double kBgYes=150,kBgNo=76,kBgAskW=66;   // the page's menu; Yes / No from its right edge
 // The shop's order: by price.
 std::array<int,12> bg_order(){std::array<int,12>o;for(int i=0;i<12;i++)o[i]=i;std::sort(o.begin(),o.end(),[](int a,int b){return kBgBikes[a].price<kBgBikes[b].price;});return o;}
 void bg_publish(){BgView v;std::memset(&v,0,sizeof v);v.gauntlet_open=C.level==kBgLevels-1&&bg_gauntlet_open();v.screen=bg_screen;v.ask=bg_ask;v.photo=bg_photo_ok;v.shown_bike=bg_screen==BG_SHOP?bg_order()[std::clamp(bg_sel,0,11)]:C.bike;v.cash=C.cash;v.level=C.level;v.bike=C.bike;v.wrecks=C.wrecks;v.busts=C.busts;v.pick=bg_pick;v.focus=bg_focus;v.sel=bg_sel;
     v.qual=C.qual;v.won=C.won;v.weapon=C.weapon;v.armed=C.armed;
+    v.gear=bg_gear;
+    // The game swings a cattle prod, a taser or a mace only with Up held (0x800C2468, 0x800C2414): with the second attack, the
+    // mace with the first. Their buttons are the ones of the player's own set-up (0x800526A4, 15 words each: 13, 10 and 9).
+    {const int w=kBgGear[std::clamp(bg_gear,0,9)],set=byte_at(0x800D81E0);const uint32_t t=0x800526A4u+60u*(uint32_t)(set<5?set:0);
+        if(w>=6&&w<=8&&word(t+52)<19){v.hold=0x100+(int)word(t+52);v.hit=0x100+(int)word(t+(w==8?36:40));}}
+    v.arms=bg_arms();v.charge=C.charge;v.nitros=C.nitros;v.spent_gear=C.gear;
     v.races=C.races;v.wins=C.wins;v.podiums=C.podiums;v.kos=C.kos;v.earned=C.earned;v.fines=C.fines;v.repairs=C.repairs;v.bikes=C.bikes;v.spent=C.spent;
     std::snprintf(v.name,sizeof v.name,"%s",rrpc::rider_options().name[0][0]?rrpc::rider_options().name[0]:"Player 1");for(int i=0;i<10;i++)v.best[i]=bg_best[i];std::snprintf(v.msg,sizeof v.msg,"%s",bg_msg);std::lock_guard<std::mutex>g(bg_view_lock);bg_shown=v;}
 
@@ -481,6 +533,18 @@ namespace {
 extern "C" int rr_prompt_icon(int button,uint32_t*out,int w,int h);
 extern "C" unsigned rr_prompt_serial(void);
 struct BgHint{int button;const char*word,*fallback;};
+// A line in the middle of xc: each item's button as it is in a race (0: none), then its word.
+void bg_keys(Cv&cv,double xc,double y,double cap,double wmax,uint32_t c,std::initializer_list<BgHint> items){
+    const int hp=std::max(8,(int)std::lround(cap*1.7*cv.s)),wp=hp*5;struct Part{std::vector<uint32_t> px;int iw=0;double w=0;};std::vector<Part> ps;double all=0;const double gap=5;
+    for(const BgHint&b:items){Part p;if(b.button){p.px.resize((size_t)wp*hp);p.iw=std::max(0,rr_prompt_icon(b.button,p.px.data(),wp,hp));}
+        p.w=(p.iw?p.iw/cv.s+gap:0)+(*b.word?bg_text_width(0,b.word,cap,0)+gap:0);all+=p.w;ps.push_back(std::move(p));}
+    double x=xc-(all-gap)/2;if(all>wmax)x=xc-wmax/2;size_t i=0;
+    for(const BgHint&b:items){const Part&p=ps[i++];double at=x;
+        if(p.iw){const int px0=(int)cv.X(at),py0=(int)cv.Y(y+cap/2)-hp/2;
+            for(int r=0;r<hp;r++)for(int q=0;q<p.iw;q++){const int px=px0+q,py=py0+r;if(px<0||py<0||px>=cv.w||py>=cv.h)continue;const uint32_t s2=p.px[(size_t)r*wp+q],a=s2>>24;if(!a)continue;
+                uint32_t&d=cv.px[(size_t)py*cv.w+px];uint32_t o=0xFF000000u;for(int sh=0;sh<24;sh+=8)o|=(uint32_t)std::min(255u,((s2>>sh)&255)+((d>>sh)&255)*(255-a)/255)<<sh;d=o;}
+            at+=p.iw/cv.s+gap;}
+        if(*b.word)bg_text(cv,0,b.word,at,y,cap,c);x+=p.w;}}
 void bg_hint(Cv&cv,double xr,double y,std::initializer_list<BgHint> items){
     const int hp=std::max(8,(int)std::lround(17*cv.s)),wp=hp*4;std::vector<uint32_t> icon((size_t)wp*hp);double x=xr;
     std::vector<BgHint> v(items);
@@ -537,34 +601,40 @@ void bg_draw_career(Cv&cv,const BgView&v,int ww,int wh){
     cv.rect(P+22,320,PW-44,2,K_INK);
     bg_text(cv,0,"COURSES",P+22,334,12,K_INK,0,1.5);   // plain words (owner, 16 Dec)bg_text(cv,0,must?"Only a win counts here.":"A top three finish qualifies.",P+22,354,10,K_MUTED);
     const double rh=bg_row_h(n);const bool tight=rh<30;   // four rows (level 4, with the Gauntlet) sit closer; nine closer still
-    for(int i=0;i<n;i++){const double ry=378+i*rh;const bool sel=i==v.pick,q=(v.qual>>i&1)!=0;
+    for(int i=0;i<n;i++){const double ry=kBgCourseY+i*rh,mid=ry+(rh-2)/2;const bool sel=i==v.pick,q=(v.qual>>i&1)!=0;
         if(sel)bg_lit(cv,P+12,ry,PW-22,rh-2);cv.rect(P+22,ry+rh-2,PW-44,1,K_RULE);
         const double ss=tight?9:12,qw=bg_text_width(1,"QUALIFIED",ss,1.44)+ss*2.1;   // the stamp's width (bg_stamp)
-        bg_text_fit(cv,0,bg_course_name(kBgCourses[L][i]),P+24,ry+(tight?5:15),tight?12:13,q?PW-qw-60:PW*0.54,K_INK);
+        bg_text_fit(cv,0,bg_course_name(kBgCourses[L][i]),P+24,mid-(tight?6:6.5),tight?12:13,q?PW-qw-60:PW*0.54,K_INK);
         char r[40];if(v.best[i])std::snprintf(r,sizeof r,"Best: %s",ordinal(v.best[i]));else std::snprintf(r,sizeof r,"Not raced yet");
-        if(q)bg_stamp(cv,"QUALIFIED",PR-24-qw/2,ry+(tight?12:22),ss,tight?0:i%2?3:-4);   // in place of the sightings note
-        else bg_text(cv,0,r,PR-22,ry+(tight?6:16),tight?10:11,sel?K_INK:K_MUTED,2);}
-    double note_end;if(tight){bg_text(cv,0,"Top three on every course moves you up.",PR-22,337,10,K_MUTED,2);note_end=378+n*rh;}else{const double ny=378+n*rh+16;note_end=ny+20*bg_wrap(cv,0,must?(v.gauntlet_open?"Win the Gauntlet in under 2:50.":"Win all three to face the Gauntlet."):"Qualify on all six to move up a level.",P+22,ny,PW-52,11,20,K_MUTED);}
+        if(q)bg_stamp(cv,"QUALIFIED",PR-24-qw/2,mid,ss,tight?0:i%2?3:-4);   // in place of the sightings note
+        else bg_text(cv,0,r,PR-22,mid-(tight?5:5.5),tight?10:11,sel?K_INK:K_MUTED,2);}
+    double note_end;if(tight){bg_text(cv,0,"Top three on every course moves you up.",PR-22,337,10,K_MUTED,2);note_end=kBgCourseY+n*rh;}else{const double ny=kBgCourseY+n*rh+11;note_end=ny+20*bg_wrap(cv,0,must?(v.gauntlet_open?"Win the Gauntlet in under 2:50.":"Win all three to face the Gauntlet."):"Qualify on all six to move up a level.",P+22,ny,PW-52,11,20,K_MUTED);}
     if(v.msg[0]){const double ly=std::max(586.0,note_end+24);   // under the note and the costs line
-        cv.rect(P+22,ly,PW-44,1,K_RULE);bg_text(cv,0,"LATEST",P+22,ly+12,10,K_RED,0,1.5);bg_wrap(cv,0,v.msg,P+22,ly+27,PW-52,12,18,K_INK);}
+        cv.rect(P+22,ly,PW-44,1,K_RULE);bg_text(cv,0,"LATEST",P+22,ly+12,10,K_RED,0,1.5);bg_wrap_box(cv,0,v.msg,P+22,ly+27,PW-52,682-(ly+27),12,18,K_INK);}
     // The menu, in line with the photo
-    const char*items[kBgRows]={"RACE","WEAPON","CAREER RECORD","BIKE SHOP","SAVE AND LEAVE",v.ask?"START OVER?":"START OVER"};
+    const char*items[kBgRows]={"RACE","STARTING WEAPON","CAREER RECORD","BIKE SHOP","WEAPON SHOP","SAVE AND LEAVE",v.ask?"START OVER?":"START OVER"};
     for(int i=0;i<kBgRows;i++){const double by=kBgRowY+i*kBgRowP;const bool f=i==v.focus;if(f)bg_lit(cv,RX,by,RW,kBgRowH);else bg_bar(cv,RX,by,RW,kBgRowH);
-        bg_text(cv,1,items[i],RX+20,by+9.5,16,f?K_WHITE:K_YEL,0,1);
-        if(i==5&&v.ask)for(int k=0;k<2;k++){const bool on=v.ask==(k?1:2);const double ax=RX+RW-(k?kBgNo:kBgYes);
-            if(on)cv.rect(ax,by+4,kBgAskW,kBgRowH-8,K_WHITE);bg_text(cv,1,k?"NO":"YES",ax+kBgAskW/2,by+10,14,on?0xFF0D1838u:K_WHITE,1,1);}
-        else if(i==5)bg_text(cv,0,"Wipes this run",RX+RW-18,by+12,10,f?K_WHITE:K_MUTED,2);
+        if(i==1&&RW<440)items[1]="WEAPON";   // a narrow column
+        bg_text(cv,1,items[i],RX+20,by+8,16,f?K_WHITE:K_YEL,0,1);const double room=RW-18-20-bg_text_width(1,items[i],16,1)-8;   // for the words on its right
+        if(i==6&&v.ask)for(int k=0;k<2;k++){const bool on=v.ask==(k?1:2);const double ax=RX+RW-(k?kBgNo:kBgYes);
+            if(on)cv.rect(ax,by+4,kBgAskW,kBgRowH-8,K_WHITE);bg_text(cv,1,k?"NO":"YES",ax+kBgAskW/2,by+9,14,on?0xFF0D1838u:K_WHITE,1,1);}
+        else if(i==6)bg_text(cv,0,"Wipes this run",RX+RW-18,by+11,10,f?K_WHITE:K_MUTED,2);
+        if(i==4){char t[64];const int n=__builtin_popcount(v.arms),nit=v.nitros+bg_free_nitros(v.bike);int sup=0;   // nitros: in the next race, the bike's own too
+            for(int w=0;w<8;w++)sup+=bg_hits(v.charge,w)>0;
+            if(sup)std::snprintf(t,sizeof t,"%d weapon%s (%d super), %d nitro%s",n,n==1?"":"s",sup,nit,nit==1?"":"s");
+            else std::snprintf(t,sizeof t,"%d weapon%s, %d nitro%s",n,n==1?"":"s",nit,nit==1?"":"s");
+            bg_text_fit(cv,0,t,RX+RW-18,by+3.5,12,room,f?K_WHITE:K_INK,2);if(room>=150)bg_text_fit(cv,0,"Weapons, nitros, supercharging",RX+RW-18,by+19,9.5,room,f?K_WHITE:K_MUTED,2);}
         if(i==1){char w[48];if(f&&!v.armed)std::snprintf(w,sizeof w,"< %s >",kBgWeapon[v.weapon]);else std::snprintf(w,sizeof w,"%s",kBgWeapon[v.weapon]);
-            bg_text(cv,0,w,RX+RW-18,by+4,12,f?K_WHITE:K_INK,2);
-            bg_text(cv,0,v.armed?"Locked for this career":"Locks at your first race",RX+RW-18,by+20.5,9.5,f?K_WHITE:K_MUTED,2);}
+            bg_text_fit(cv,0,w,RX+RW-18,by+3.5,12,room,f?K_WHITE:K_INK,2);
+            bg_text_fit(cv,0,v.armed?"Locked for this career":"Locks at your first race",RX+RW-18,by+19,9.5,room,f?K_WHITE:K_MUTED,2);}
         if(i==0){const int c=kBgCourses[L][std::clamp(v.pick,0,n-1)];char t[96],pay[96];std::snprintf(t,sizeof t,"%s%s%s",f?"< ":"",bg_course_name(c).c_str(),f?" >":"");
             // What a finish pays (owner, 16 Dec: "more clear on like what you get for finishing first, second, third"):
             // the top three, which qualify; from level 4 only a win counts, so only the win's pay.
             if(must)std::snprintf(pay,sizeof pay,"Win pays %s",money(kBgPlacePay[0]*kBgPay[L]));
             else{char a[16],b[16],d[16];std::snprintf(a,16,"%s",money(kBgPlacePay[0]*kBgPay[L]));std::snprintf(b,16,"%s",money(kBgPlacePay[1]*kBgPay[L]));
                 std::snprintf(d,16,"%s",money(kBgPlacePay[2]*kBgPay[L]));std::snprintf(pay,sizeof pay,"1st %s   2nd %s   3rd %s",a,b,d);}
-            bg_text_fit(cv,0,t,RX+RW-18,by+4,11,RW-200,f?K_PAPER:K_INK,2);
-            bg_text_fit(cv,0,pay,RX+RW-18,by+20,10,RW-200,f?K_PAPER:K_MUTED,2);}}
+            bg_text_fit(cv,0,t,RX+RW-18,by+3.5,11,RW-200,f?K_PAPER:K_INK,2);
+            bg_text_fit(cv,0,pay,RX+RW-18,by+18.5,10,RW-200,f?K_PAPER:K_MUTED,2);}}
     {char t[128];const int fine=kBgMult[L]*(kBgFineBase[L]+(v.busts+1)*kBgFineStep[L]),rep=v.bike>=0?kBgBikes[v.bike].price*kBgWreckPct/100:0;
         std::snprintf(t,sizeof t,"Busted: fine %s.  Wrecked: repairs %s.",money(fine),money(rep));bg_text_fit(cv,0,t,P+22,note_end+6,10.5,PW-44,K_BROWN);}
     bg_photo(cv,ww,wh,v.bike>=0?kBgBikes[v.bike].name:"No bike yet: visit the shop");
@@ -576,9 +646,9 @@ bool bg_bar_step(double dt){bool moving=false;for(int i=0;i<3;i++){if(bg_bar_wan
     if(std::fabs(d)<0.3){bg_bar_shown[i]=bg_bar_want[i];continue;}bg_bar_shown[i]+=d*std::min(1.0,dt*9.0);moving=true;}return moving;}
 // The three bars alone: while they slide only these are redrawn, not the page (owner, 20 Dec: Rash Trader lagged).
 void bg_draw_bars(Cv&cv,const BgView&v){
-    const auto ord=bg_order();const int sel=ord[std::clamp(v.sel,0,11)];const double CL=bgl.RX+22,CWL=(bgl.RW-44)*0.5;
+    const auto ord=bg_order();const bool gear=v.screen==BG_GEAR;const int sel=gear?v.bike:ord[std::clamp(v.sel,0,11)];const double CL=bgl.RX+22,CWL=(bgl.RW-44)*0.5;   // a weapon has no mark for yours
     const int yv[3]={v.bike>=0?kBgBikes[v.bike].accel:-1,v.bike>=0?kBgBikes[v.bike].durab:-1,v.bike>=0?kBgBikes[v.bike].top:-1};
-    for(int i=0;i<3;i++){
+    for(int i=0;i<3;i++){if(bg_bar_want[i]<0)continue;
         const double f=std::clamp(bg_bar_shown[i],0.0,100.0)/100.0,bx=CL,by=164+i*38+17,bw=CWL,bh=13;
         cv.rect(bx-1.5,by-1.5,bw+3,bh+3,0xFF000000u);cv.rect(bx,by,bw,bh,0xFF484C68u);cv.rect(bx,by,bw,1.5,0xFF34374Bu);
         cv.rect(bx,by,bw*f,bh,0xFF480828u);cv.rect(bx,by,bw*f,1.5,0xFF34061Du);
@@ -601,12 +671,12 @@ void bg_draw_shop(Cv&cv,const BgView&v,int ww,int wh){
         char cls[40];std::snprintf(cls,sizeof cls,"%s  %s",a.id<6?"Cruiser":"Sport",a.sim?"Simulation":"Arcade");bg_text_fit(cv,0,cls,ax+14,ay+33,9.5,CW-24,here?K_WHITE:K_MUTED);
         bg_text(cv,0,money(a.price),ax+14,ay+52,12.5,tc);
         if(own)bg_stamp(cv,"YOURS",ax+CW-14-(bg_text_width(1,"YOURS",9,1.08)+18.9)/2,ay+58,9,-8);}   // the stamp: sized from its word, inside the ad}
-    if(v.msg[0])bg_wrap(cv,0,v.msg,62,644,GW-5,12,22,K_RED);
+    if(v.msg[0])bg_wrap_box(cv,0,v.msg,62,644,GW-5,64,12,22,K_RED);
     // The bike, in one panel above the photo (owner, 16 Dec: "too much going on"): the name and its kind, a rule, then
     // two columns on the same margins: the game's own stats against yours, and the price with the button under it.
     bg_panel(cv,RX,88,RW,228);
     bg_text_fit(cv,1,b.name,RX+22,102,20,RW-44,K_YEL,0,0.8);
-    {char k[64];std::snprintf(k,sizeof k,"%s, %s handling",b.id<6?"Cruiser":"Sport bike",b.sim?"simulation":"arcade");bg_text(cv,0,k,RX+22,130,10,K_MUTED);}
+    {char k[80];const int nit=bg_free_nitros(sel);std::snprintf(k,sizeof k,nit?"%s, %s handling, %d nitros every race":"%s, %s handling, no nitros",b.id<6?"Cruiser":"Sport bike",b.sim?"simulation":"arcade",nit);bg_text_fit(cv,0,k,RX+22,130,10,RW-44,K_MUTED);}
     cv.rect(RX+22,150,RW-44,2,K_INK);
     const double CL=RX+22,CWL=(RW-44)*0.5,CR=CL+CWL+26,CWR=RX+RW-22-CR;
     const char*sl[3]={"Acceleration:","Durability:","Top Speed:"};const int sv[3]={b.accel,b.durab,b.top};
@@ -616,12 +686,105 @@ void bg_draw_shop(Cv&cv,const BgView&v,int ww,int wh){
     for(int i=0;i<3;i++)bg_text(cv,0,sl[i],CL,164+i*38,10.5,K_YEL);
     bg_draw_bars(cv,v);
     if(v.bike>=0&&sel!=v.bike){cv.rect(CL,283,2,11,K_WHITE);bg_text(cv,0,"your bike",CL+8,282,9.5,K_MUTED);}
-    const char*pl[3]={"Asking","Trade-in","Left after"};char pv[3][24];std::snprintf(pv[0],24,"%s",money(b.price));std::snprintf(pv[1],24,"%s",sel==v.bike?"-":v.bike>=0?money(trade):"none");
+    const char*pl[3]={"Asking","Trade-in","Cash left"};char pv[3][24];std::snprintf(pv[0],24,"%s",money(b.price));std::snprintf(pv[1],24,"%s",sel==v.bike?"-":v.bike>=0?money(trade):"none");
     std::snprintf(pv[2],24,"%s",money(after));
     for(int i=0;i<3;i++){bg_text(cv,0,pl[i],CR,164+i*24,11,K_MUTED);bg_text(cv,0,pv[i],CR+CWR,164+i*24,11.5,i==2&&after<0?K_RED:K_INK,2);}
     const bool own=sel==v.bike,can=!own&&after>=0;
     if(can)bg_lit(cv,CR,252,CWR,42);else bg_bar(cv,CR,252,CWR,42);bg_text_fit(cv,1,own?"YOUR BIKE":can?"PAY CASH":"NOT ENOUGH CASH",CR+CWR/2,266,13,CWR-20,own?K_YEL:can?K_WHITE:K_MUTED,1,1);
     bg_photo(cv,ww,wh,b.name);
+}
+// One of the menus' own pictures (owner_assets.h, with alpha), whole, in the middle of a box of design units; round: the soft
+// glow behind a super weapon. The menus are 512 dots wide, so a dot is 0.625 as wide as it is tall.
+bool bg_art(Cv&cv,int kind,double x,double y,double bw,double bh,double op=1,bool round=false){
+    const RrArt*a=rr_art_get(kind);if(!a||!a->pixels||!a->w||!a->h)return false;
+    const int iw=(int)a->w,ih=(int)a->h;const double aw=iw*0.625,k=std::min(bw/aw,bh/ih),W=aw*k*cv.s,H=ih*k*cv.s,x0=cv.X(x+(bw-aw*k)/2),y0=cv.Y(y+(bh-ih*k)/2);if(W<2||H<2)return false;
+    // Small: sharp (Catmull-Rom). Enlarged: a smoother curve, and the outline made crisp again, so its steps do not show.
+    const double grow=W/iw,edge=std::clamp(grow*.28,1.0,4.0);const bool big=grow>=3&&!round;
+    auto curve=[](double B,double K,double t,double*w){for(int i=0;i<4;i++){const double d=std::fabs(t+1-i);
+        w[i]=d<1?((12-9*B-6*K)*d*d*d+(-18+12*B+6*K)*d*d+(6-2*B))/6:d<2?((-B-6*K)*d*d*d+(6*B+30*K)*d*d+(-12*B-48*K)*d+(8*B+24*K))/6:0;}};
+    for(int py=std::max(0,(int)std::floor(y0));py<std::min(cv.h,(int)std::ceil(y0+H));py++){const double v=(py+.5-y0)*ih/H-.5;const int v0=(int)std::floor(v);double wv[4],sv[4];curve(big?.7:0,big?.15:.5,v-v0,wv);curve(1,0,v-v0,sv);
+        for(int qx=std::max(0,(int)std::floor(x0));qx<std::min(cv.w,(int)std::ceil(x0+W));qx++){const double u=(qx+.5-x0)*iw/W-.5;const int u0=(int)std::floor(u);double wu[4],su[4];curve(big?.7:0,big?.15:.5,u-u0,wu);if(big)curve(1,0,u-u0,su);
+            double A=0,out=0,C3[3]={0,0,0};
+            for(int j=0;j<4;j++)for(int i=0;i<4;i++){int p=u0-1+i,q=v0-1+j;if(round){p=std::clamp(p,0,iw-1);q=std::clamp(q,0,ih-1);}else if(p<0||q<0||p>=iw||q>=ih)continue;
+                const uint32_t c=a->pixels[(size_t)q*iw+p];const double w=wu[i]*wv[j]*(c>>24)/255.0;A+=w;if(big)out+=su[i]*sv[j]*(c>>24)/255.0;C3[0]+=w*(c>>16&255);C3[1]+=w*(c>>8&255);C3[2]+=w*(c&255);}
+            if(A<0.004)continue;double o=(big?std::clamp((out-.5)*edge+.5,0.0,1.0):std::min(1.0,A))*op;
+            if(round){const double r=std::hypot((qx+.5-x0)/W*2-1,(py+.5-y0)/H*2-1),f=std::clamp((1-r)/.45,0.0,1.0);o*=f*f*(3-2*f);}
+            auto ch=[&](int n){return (uint32_t)std::clamp(C3[n]/A,0.0,255.0);};
+            cv.put(qx,py,0xFF000000u|ch(0)<<16|ch(1)<<8|ch(2),o);}}
+    return true;}
+void bg_weapon_pic(Cv&cv,int w,bool super,double x,double y,double bw,double bh){
+    if(super)bg_art(cv,RR_ART_HALO,x,y,bw,bh,0.85,true);
+    if(!bg_art(cv,RR_ART_WEAPON+w,x,y,bw,bh))bg_text_fit(cv,1,kBgWeapon[w],x+bw/2,y+bh/2-7,14,bw,K_MUTED,1);}
+// The nitro: the race display's red N, and its lights under it: the ones you have, of the most you can.
+// cx, cy: the first one's middle; step: to the next (design units).
+void bg_lights(Cv&cv,double x,double y,double step,int have,int total){
+    const double R=step*.4*cv.s;
+    for(int i=0;i<total;i++){const double cx=cv.X(x+i*step),cy=cv.Y(y);
+        for(int py=(int)(cy-R-4);py<=(int)(cy+R+4);py++)for(int qx=(int)(cx-R-4);qx<=(int)(cx+R+4);qx++){const double dx=qx+.5-cx,dy=py+.5-cy,d=std::hypot(dx,dy);
+            cv.put(qx,py,0xFF050810u,std::clamp(R+2.7-d,0.0,1.0));cv.put(qx,py,i<have?0xFFAB0008u:0xFF162242u,std::clamp(R+.5-d,0.0,1.0));
+            if(i<have){cv.put(qx,py,0xFFD61028u,std::clamp((R*.8-std::hypot(dx+R*.15,dy+R*.15))/(R*.5),0.0,1.0));cv.put(qx,py,0xFFE04A5Au,std::clamp((R*.35-std::hypot(dx+R*.35,dy+R*.38))/(R*.3),0.0,1.0));}}}}
+void bg_nitro_pic(Cv&cv,double x,double y,double bw,double bh,int have,int total){
+    const double w=std::min(bw,bh*0.9),h=w/0.9;x+=(bw-w)/2;y+=(bh-h)/2;using Pt=std::pair<double,double>;
+    auto poly=[&](std::initializer_list<Pt> s,double off,uint32_t c){std::vector<Pt>q;double ax=1e9,ay=1e9,bx=-1e9,by=-1e9;
+        for(auto&p:s){q.push_back({cv.X(x+(p.first+off)*w),cv.Y(y+(p.second+off)*h)});ax=std::min(ax,q.back().first);bx=std::max(bx,q.back().first);ay=std::min(ay,q.back().second);by=std::max(by,q.back().second);}
+        for(int py=(int)ay-1;py<=(int)by+1;py++)for(int qx=(int)ax-1;qx<=(int)bx+1;qx++){double cov=1;
+            for(size_t i=0;i<q.size();i++){const Pt&a=q[i],&b=q[(i+1)%q.size()];const double ex=b.first-a.first,ey=b.second-a.second;cov=std::min(cov,std::clamp(.5-((qx+.5-a.first)*ey-(py+.5-a.second)*ex)/std::hypot(ex,ey),0.0,1.0));}
+            if(cov>0)cv.put(qx,py,c,cov);}};
+    const double l=.16,r=.84,t=.06,b=total?.70:.94,g=.19;
+    for(int k=0;k<2;k++){const double off=k?0:.018;const uint32_t c=k?0xFFBD0018u:0xFF050810u;poly({{l,t},{l+g,t},{r,b},{r-g,b}},off,c);poly({{l,t},{l+g,t},{l+g,b},{l,b}},off,c);poly({{r-g,t},{r,t},{r,b},{r-g,b}},off,c);}
+    if(!total)return;const double step=std::min(.19,.96/total);bg_lights(cv,x+w*(.5-(total-1)/2.0*step),y+h*.87,step*w,have,total);}
+// The weapon shop, laid out as the bike shop: the goods on the left, the one picked on the right with its picture under it.
+constexpr double kGearP=110,kGearH=98;
+void bg_draw_gear(Cv&cv,const BgView&v,int ww,int wh){
+    const double RX=bgl.RX,RW=bgl.RW,GW=RX-24-62,CW=(GW-12)/2;const int sel=kBgGear[std::clamp(v.gear,0,9)];
+    bg_backdrop(cv);
+    bg_hint(cv,RX+RW,22,{{-1,"Browse","Arrows:"},{7,"Buy","Cross:"},{5,"Back","Circle:"}});
+    bg_header(cv,"WEAPON SHOP:",62,24,40);
+    {char t[48];std::snprintf(t,sizeof t,"Your cash: %s",money(v.cash));bg_text(cv,0,t,RX+RW,48,14,K_YEL,2);}
+    const int free_=bg_free_nitros(v.bike),room=kBgNitroMax-free_;   // the bike's own nitros, there in every race, and how many can be bought
+    for(int k=0;k<10;k++){const int w=kBgGear[k];const double ax=62+(k%2)*(CW+12),ay=88+(k/2)*kGearP,pw=std::min(78.0,CW*0.36),tw=CW-pw-30;
+        const bool here=k==v.gear,nitro=w==kBgNitro,own=!nitro&&(v.arms>>w&1);const int hits=nitro?0:bg_hits(v.charge,w),price=nitro?kBgNitroPrice:kBgArm[w].price;const bool full=nitro&&!room,reach=own||(v.cash>=price&&!full);
+        if(here)bg_lit(cv,ax,ay,CW,kGearH);else if(reach)bg_bar(cv,ax,ay,CW,kGearH);else{bg_panel(cv,ax,ay,CW,kGearH);cv.frame(ax,ay,CW,kGearH,2,K_RULE);}
+        const uint32_t tc=here?K_WHITE:reach?K_YEL:K_MUTED,sc=here?K_WHITE:K_MUTED;char t[32];
+        if(nitro)bg_nitro_pic(cv,ax+CW-pw-10,ay+14,pw,kGearH-28,0,0);else bg_weapon_pic(cv,w,hits>0,ax+CW-pw-10,ay+10,pw,kGearH-20);
+        bg_text_fit(cv,0,nitro?"Nitro":kBgWeapon[w],ax+16,ay+17,12.5,tw,tc);
+        if(own){bg_stamp(cv,"YOURS",ax+16+(bg_text_width(1,"YOURS",9,1.08)+18.9)/2,ay+50,9,0);
+            if(hits){std::snprintf(t,sizeof t,"%d super hit%s",hits,hits==1?"":"s");bg_text_fit(cv,0,t,ax+16,ay+72,10,tw,sc);}}
+        else if(full)bg_text_fit(cv,0,"Your bike has 8",ax+16,ay+46,10.5,tw,sc);
+        else{bg_text(cv,0,money(price),ax+16,ay+44,12.5,tc);
+            if(nitro){std::snprintf(t,sizeof t,"Next race: %d of 8",v.nitros+free_);bg_text_fit(cv,0,t,ax+16,ay+72,10,tw,sc);}}}
+    if(v.msg[0])bg_wrap_box(cv,0,v.msg,62,648,GW-5,60,12,22,K_RED);
+    const bool nitro=sel==kBgNitro,own=!nitro&&(v.arms>>sel&1),start=!nitro&&sel==v.weapon;const int hits=nitro?0:bg_hits(v.charge,sel);const BgDeal d=bg_deal(sel,v.arms,v.charge,v.nitros,v.cash,v.bike);
+    bg_panel(cv,RX,88,RW,228);
+    bg_text_fit(cv,1,nitro?"Nitro":kBgWeapon[sel],RX+22,102,20,RW-44,K_YEL,0,0.8);
+    bg_text_fit(cv,0,nitro?!room?"Your bike brings all it can take to every race.":"One use each. Any you don't use come to your next race.":!own?"Comes to every race until a rider steals it.":sel==8?start?"Yours in every race. This one can't be supercharged.":"Yours until a rider steals it. This one can't be supercharged.":
+        hits?"A super weapon: each super hit does triple damage.":start?"Yours in every race. Supercharge it for triple damage.":"Yours until a rider steals it. Supercharge it for triple damage.",RX+22,130,10,RW-44,K_MUTED);
+    cv.rect(RX+22,150,RW-44,2,K_INK);
+    const double CL=RX+22,CWL=(RW-44)*0.5,CR=CL+CWL+26,CWR=RX+RW-22-CR;
+    if(nitro){for(double&w:bg_bar_want)w=-1;
+        const char*how="To use one, hold Down and tap accelerate twice. On an analog stick, flick accelerate twice. On the keyboard, press the Nitro key.";
+        char t[120];if(!room)std::snprintf(t,sizeof t,"A race takes 8 at most, and your bike brings 8 of its own every time, so you can't buy any.");
+        else if(free_)std::snprintf(t,sizeof t,"A race takes 8 at most. Your bike brings %d of its own every time, so you can buy up to %d.",free_,room);
+        else std::snprintf(t,sizeof t,"A race takes 8 at most. Lieutenant bikes bring 4 of their own every time, Captain bikes 8.");
+        double q=1;while(q>0.72&&(bg_wrap(cv,0,how,CL,164,CWL,10*q,17*q,K_INK,false)+bg_wrap(cv,0,t,CL,164,CWL,10*q,17*q,K_MUTED,false))*17*q+8>146)q-=0.07;
+        const int n=bg_wrap(cv,0,how,CL,164,CWL,10*q,17*q,K_INK);bg_wrap(cv,0,t,CL,164+n*17*q+8,CWL,10*q,17*q,K_MUTED);}
+    else{const char*sl[3]={"Damage:","Reach:","Speed:"};const int*sv=kBgArm[sel].stat;
+        for(int i=0;i<3;i++){if(bg_bar_want[i]<0)bg_bar_shown[i]=sv[i];bg_bar_want[i]=sv[i];bg_text(cv,0,sl[i],CL,164+i*38,10.5,K_YEL);}
+        bg_draw_bars(cv,v);}
+    const char*pl[5]={nitro?"Price each":own?"Supercharge":"Price",nitro?"Bought":own?"Super hits":"Your cash","Cash left","From your bike","Next race"};char pv[5][24];
+    std::snprintf(pv[0],24,"%s",(own&&!d.price)||(nitro&&!room)?"-":money(nitro?kBgNitroPrice:own?kBgSuperPrice:d.price));
+    if(nitro)std::snprintf(pv[1],24,room?"%d of %d":"-",v.nitros,room);else if(own&&d.price)std::snprintf(pv[1],24,"%d + %d",hits,kBgSuperHits);else if(own)std::snprintf(pv[1],24,sel==8?"-":"%d",hits);else std::snprintf(pv[1],24,"%s",money(v.cash));
+    std::snprintf(pv[2],24,"%s",d.price?money(v.cash-d.price):"-");
+    std::snprintf(pv[3],24,"%d",free_);std::snprintf(pv[4],24,"%d of %d",free_+v.nitros,kBgNitroMax);static const int kRows[2][5]={{0,1,2,-1,-1},{0,3,1,4,2}};
+    for(int k=0,at=0;k<5;k++)if(const int i=kRows[nitro&&v.bike>=0][k];i>=0&&(pv[i][0]!='-'||pv[i][1])){const double py=nitro?162+17.5*at++:164+24*at++;bg_text_fit(cv,0,pl[i],CR,py,11,CWR-bg_text_width(0,pv[i],11.5,0)-6,K_MUTED);bg_text(cv,0,pv[i],CR+CWR,py,11.5,i==2&&d.price>v.cash?K_RED:K_INK,2);}
+    if(d.can)bg_lit(cv,CR,252,CWR,42);else bg_bar(cv,CR,252,CWR,42);bg_text_fit(cv,1,d.button,CR+CWR/2,266,13,CWR-20,d.can?K_WHITE:d.price?K_MUTED:K_YEL,1,1);
+    // Its picture, where the other pages have the bike's.
+    int sx,sy,sw,sh;bg_slot(ww,wh,sx,sy,sw,sh);const double x=(sx-cv.ox)/cv.s,y=(sy-cv.oy)/cv.s+kPhotoDown,w=sw/cv.s,h=sh/cv.s;
+    cv.rect(x-5,y-5,w+10,h+10,K_EDGE);cv.rect(x-1,y-1,w+2,h+2,0xFF000000);cv.rect(x,y,w,h,0xFF10131C);
+    if(nitro)bg_nitro_pic(cv,x+20,y+20,w-40,h-40,v.nitros+free_,kBgNitroMax);
+    else{const double top=v.hold?46:20;bg_weapon_pic(cv,sel,hits>0,x+20,y+top,w-40,h-top-(hits?50:20));
+        if(v.hold)bg_keys(cv,x+w/2,y+18,11.5,w-16,K_INK,{{0,"To use it, hold",""},{v.hold,"and press",""},{v.hit,"",""}});
+        if(hits){char t[48];std::snprintf(t,sizeof t,"%d super hit%s left",hits,hits==1?"":"s");bg_text(cv,0,t,x+w/2,y+h-34,13,K_YEL,1);}}
 }
 void bg_draw_record(Cv&cv,const BgView&v,int ww,int wh);
 void bg_draw_record(Cv&cv,const BgView&v,int ww,int wh){
@@ -630,16 +793,16 @@ void bg_draw_record(Cv&cv,const BgView&v,int ww,int wh){
     bg_hint(cv,RX+RW,40,{{5,"Back","Circle:"}});
     bg_panel(cv,P,88,PW,602);
     bg_text(cv,1,"CAREER RECORD",P+22,110,24,K_YEL,0,1);
-    char t[16][48];const char*lab[11]={"STARTING WEAPON","RACES","WINS","PODIUMS","KNOCK-OFFS","EARNED","FINES PAID","REPAIRS PAID","BIKES BOUGHT","SPENT ON BIKES","BUSTS / WRECKS"};
+    char t[16][48];const char*lab[12]={"STARTING WEAPON","RACES","WINS","PODIUMS","KNOCK-OFFS","EARNED","FINES PAID","REPAIRS PAID","BIKES BOUGHT","SPENT ON BIKES","SPENT ON WEAPONS","BUSTS / WRECKS"};
     std::snprintf(t[0],48,"%s",kBgWeapon[v.weapon]);std::snprintf(t[1],48,"%d",v.races);std::snprintf(t[2],48,"%d",v.wins);std::snprintf(t[3],48,"%d",v.podiums);
     std::snprintf(t[4],48,"%d",v.kos);std::snprintf(t[5],48,"%s",money(v.earned));std::snprintf(t[6],48,"%s",money(v.fines));std::snprintf(t[7],48,"%s",money(v.repairs));
-    std::snprintf(t[8],48,"%d",v.bikes);std::snprintf(t[9],48,"%s",money(v.spent));std::snprintf(t[10],48,"%d / %d",v.busts,v.wrecks);
-    for(int i=0;i<11;i++){const double ry=164+i*37+(i?14:0);
+    std::snprintf(t[8],48,"%d",v.bikes);std::snprintf(t[9],48,"%s",money(v.spent));std::snprintf(t[10],48,"%s",money(v.spent_gear));std::snprintf(t[11],48,"%d / %d",v.busts,v.wrecks);
+    for(int i=0;i<12;i++){const double ry=164+i*34+(i?14:0);
         if(i==0){bg_bar(cv,P+12,ry-11,PW-24,38);bg_text(cv,0,lab[0],P+24,ry+2,10,K_YEL,0,1);bg_text(cv,0,t[0],PR-24,ry,13,K_INK,2);
             if(v.armed)bg_stamp(cv,"LOCKED",P+PW*0.6,ry+7,9,0);
             continue;}
         bg_text(cv,0,lab[i],P+22,ry+2,10,K_MUTED,0,1);bg_text(cv,0,t[i],PR-22,ry,13,K_INK,2);cv.rect(P+22,ry+24,PW-44,1,K_RULE);}
-    bg_wrap(cv,0,v.armed?"Your starting weapon is set for this career. Take more from riders in a race.":"Pick it on the Big Game page: it locks when your first race starts.",P+22,604,PW-44,10.5,19,K_MUTED);
+    bg_wrap(cv,0,v.armed?"Your starting weapon is set for this career. Buy more in the Weapon Shop, or take one from a rider and finish the race to keep it.":"Pick it on the Big Game page: it locks when your first race starts.",P+22,604,PW-44,10.5,19,K_MUTED);
     // The card on the right: who, where, riding what
     // The rider's card: the name, a rule, then the rap sheet's label / value rows on the same margins (owner, 16 Dec:
     // "the margins are correct, and it just aligns").
@@ -687,6 +850,7 @@ void bg_draw_finale(Cv&cv,const BgView&v,int ww,int wh){
 using BgReadPixels=void(APIENTRY*)(int,int,int,int,unsigned,unsigned,void*);using BgGetIntegerv=void(APIENTRY*)(unsigned,int*);
 using BgBindFramebuffer=void(APIENTRY*)(unsigned,unsigned);using BgBindBuffer=void(APIENTRY*)(unsigned,unsigned);
 using BgReadBuffer=void(APIENTRY*)(unsigned);using BgPixelStorei=void(APIENTRY*)(unsigned,int);
+extern "C" unsigned rr_window_fbo(void);   // gpu_presentation.py: the window's picture, 0 unless HDR is on
 bool bg_capture(int x,int y,int w,int h,int wh,std::vector<uint32_t>&out){
     static BgReadPixels read_pixels;static BgGetIntegerv get;static BgBindFramebuffer bind_fb;static BgBindBuffer bind_buf;static BgReadBuffer read_buffer;static BgPixelStorei store;
     if(!read_pixels){read_pixels=(BgReadPixels)SDL_GL_GetProcAddress("glReadPixels");get=(BgGetIntegerv)SDL_GL_GetProcAddress("glGetIntegerv");
@@ -695,7 +859,7 @@ bool bg_capture(int x,int y,int w,int h,int wh,std::vector<uint32_t>&out){
     if(!read_pixels||!get||!bind_fb||!bind_buf||!read_buffer||!store||w<=0||h<=0)return false;
     enum:unsigned{READ_FB=0x8CA8,READ_FB_BINDING=0x8CAA,PACK_BUFFER=0x88EB,PACK_BUFFER_BINDING=0x88ED,READ_BUF=0x0C02,BACK=0x0405,PACK_ALIGN=0x0D05,PACK_ROW=0x0D02,RGBA=0x1908,UBYTE=0x1401};
     int fb=0,buf=0,rb=0,align=4,row=0;get(READ_FB_BINDING,&fb);get(PACK_BUFFER_BINDING,&buf);get(PACK_ALIGN,&align);get(PACK_ROW,&row);
-    bind_fb(READ_FB,0);get(READ_BUF,&rb);bind_buf(PACK_BUFFER,0);store(PACK_ALIGN,4);store(PACK_ROW,0);read_buffer(BACK);
+    const unsigned win=rr_window_fbo();bind_fb(READ_FB,win);get(READ_BUF,&rb);bind_buf(PACK_BUFFER,0);store(PACK_ALIGN,4);store(PACK_ROW,0);read_buffer(win?0x8CE0u:BACK);
     out.resize((size_t)w*h);read_pixels(x,wh-y-h,w,h,RGBA,UBYTE,out.data());   // RGBA: the one format GLES (Android) must read
     for(auto&p:out)p=(p&0xFF00FF00u)|((p&0xFFu)<<16)|((p>>16)&0xFFu);   // bytes R,G,B,A -> 0xAARRGGBB
     read_buffer((unsigned)rb);store(PACK_ALIGN,align);store(PACK_ROW,row);bind_buf(PACK_BUFFER,(unsigned)buf);bind_fb(READ_FB,(unsigned)fb);
@@ -765,7 +929,7 @@ int bg_overlay(int ww,int wh,const uint32_t**pixels,int*w,int*h,int*x,int*y,int*
         *pixels=cv.px.data();*w=ww;*h=wh;*x=0;*y=0;*dw=ww;*dh=wh;return 1;}
     static unsigned icons_for=0;const unsigned icons_now=rr_prompt_serial();
     static uint64_t anim_t=0;const uint64_t tnow=GetTickCount64();const double dt=anim_t?std::min(0.1,(tnow-anim_t)/1000.0):0;anim_t=tnow;
-    bool anim=false;if(v.screen==BG_SHOP)anim=bg_bar_step(dt);else for(double&w:bg_bar_want)w=-1;
+    bool anim=false;if(v.screen==BG_SHOP||v.screen==BG_GEAR)anim=bg_bar_step(dt);else for(double&w:bg_bar_want)w=-1;
     if(!(v==last)||ww!=lw||wh!=lh||cv.px.empty()||icons_now!=icons_for){last=v;lw=ww;lh=wh;icons_for=icons_now;
         cv.w=ww;cv.h=wh;cv.px.assign((size_t)ww*wh,K_DESK);
         // 720 units tall when the window is 4:3 or wider (the design widens with it); 960 wide when it is narrower.
@@ -773,13 +937,13 @@ int bg_overlay(int ww,int wh,const uint32_t**pixels,int*w,int*h,int*x,int*y,int*
         bg_layout(cv,ww,wh);
         {std::lock_guard<std::mutex>g(bg_view_lock);bg_mouse={ww,wh,cv.s,cv.ox,cv.oy,bgl.RX,bgl.RW,bgl.P,bgl.PW};}
         bg_no_photo=v.screen!=BG_SHOP&&v.bike<0;bg_photo_wait=v.photo||v.shown_bike<0?"":kBgBikes[v.shown_bike].name;
-        if(v.screen==BG_CAREER)bg_draw_career(cv,v,ww,wh);else if(v.screen==BG_RECORD)bg_draw_record(cv,v,ww,wh);else if(v.screen==BG_FINALE)bg_draw_finale(cv,v,ww,wh);else bg_draw_shop(cv,v,ww,wh);
+        if(v.screen==BG_CAREER)bg_draw_career(cv,v,ww,wh);else if(v.screen==BG_RECORD)bg_draw_record(cv,v,ww,wh);else if(v.screen==BG_FINALE)bg_draw_finale(cv,v,ww,wh);else if(v.screen==BG_GEAR)bg_draw_gear(cv,v,ww,wh);else bg_draw_shop(cv,v,ww,wh);
         psx_mod_counter_add("rr.solo.big_drawn",1);}
     else if(anim)bg_draw_bars(cv,v);
     // The photo: this present's own picture slot (the turntable bike), rows flipped from GL's bottom-up order.
     {int sx,sy,sw,sh;bg_slot(ww,wh,sx,sy,sw,sh);sx=std::max(0,sx);sy=std::max(0,sy);sw=std::min(sw,ww-sx);sh=std::min(sh,wh-sy);static std::vector<uint32_t>grab;
         static int grab_bike=-1,grab_w=0;bool have=false;   // while the page shows something else, the last picture of the same bike stays
-        if(last.screen!=BG_FINALE&&!bg_no_photo&&sw>0&&sh>0){if(v.photo){have=bg_capture(sx,sy,sw,sh,wh,grab);if(have){grab_bike=v.shown_bike;grab_w=sw;}}
+        if(last.screen!=BG_FINALE&&last.screen!=BG_GEAR&&!bg_no_photo&&sw>0&&sh>0){if(v.photo){have=bg_capture(sx,sy,sw,sh,wh,grab);if(have){grab_bike=v.shown_bike;grab_w=sw;}}
             else have=grab_bike==v.shown_bike&&grab_w==sw&&grab.size()>=(size_t)sw*sh;}
         if(have)for(int r=0,down=(int)std::lround(kPhotoDown*cv.s);r<sh&&sy+down+r<wh;r++){uint32_t*d=&cv.px[(size_t)(sy+down+r)*ww+sx];const uint32_t*src=&grab[(size_t)(sh-1-r)*sw];for(int c=0;c<sw;c++)d[c]=src[c]|0xFF000000u;}}
     *pixels=cv.px.data();*w=ww;*h=wh;*x=0;*y=0;*dw=ww;*dh=wh;return 1;}
@@ -788,10 +952,10 @@ void start(int mode){
     S=Series{};S.mode=mode;S.seed=(GetTickCount64()|1)*0x9E3779B97F4A7C15ull;rng_state=S.seed|1;
     if(mode==CHAMP){for(int r=0;r<3;r++){int a=(int)(rng()%3),b=(a+1+(int)(rng()%2))%3;S.course[2*r]=3*r+std::min(a,b);S.course[2*r+1]=3*r+std::max(a,b);}
         rrpc::random_series(S.seed);}
-    else if(mode==BRAWL||mode==BIGGAME){rrpc::random_series(0);if(mode==BIGGAME)bg_open();}
+    else if(mode==BRAWL||mode==BIGGAME||mode==THRASH){rrpc::random_series(0);if(mode==BIGGAME)bg_open();}
     else{S.level=1;S.wanted_course=(int)(rng()%3);if(const char*e=std::getenv("RR_WANTED_COURSE"))S.wanted_course=std::clamp(std::atoi(e),0,2);rrpc::random_series(0);   // RR_WANTED_COURSE: tests
         if((word(RANK_DESC)&0xFF)==3)S.rank=std::clamp((int)byte_at(RANK_DESC+3),0,2);}   // the page's Rank row (the difficulty)
-    psx_mod_counter_add(mode==CHAMP?"rr.solo.champ_start":mode==BRAWL?"rr.solo.brawl_start":mode==BIGGAME?"rr.solo.big_start":"rr.solo.wanted_start",1);
+    psx_mod_counter_add(mode==CHAMP?"rr.solo.champ_start":mode==BRAWL?"rr.solo.brawl_start":mode==BIGGAME?"rr.solo.big_start":mode==THRASH?"rr.solo.thrash_start":"rr.solo.wanted_start",1);
 }
 void tt_restore();void tt_words_off();
 void bg_masks(bool open);
@@ -850,16 +1014,27 @@ constexpr bool kWantedShown=false;
 // more than 16 riders (BRAWL-PLAN.md: the race records end where the race config starts).
 // Brawl HIDDEN (owner, 16 Dec ~14:14: "hide Brawl for now, since big game seems to have taken priority"): its code is kept.
 constexpr bool kBrawlShown=false;
-constexpr int kRowMode=kWantedShown?WANTED:kBrawlShown?BRAWL:BIGGAME;   // the mode the Solo page's extra row starts
+// Thrash (owner, 27 Dec: "a solo thrash mode ... like time trial but allows you to have an actual race like the
+// jailbreak mode instead of being timed"): one race against the game's fifteen riders, no clock, no career. It is the
+// game's plain pack race (kBgRace, as Big Game's): the position on screen, the gang riders, results with places.
+// Rank, Bike, Course and Race Options (traffic, cops, Random riders) are the player's; Opponents is always On. Its
+// choices are its own (thrash_own) and Time Trial's go back when it is left; the best place per course is kept in
+// launcher.ini [solo] thrash_best_<race id>.
+constexpr bool kThrashShown=true;
+constexpr int kRowMode=kWantedShown?WANTED:kBrawlShown?BRAWL:kThrashShown?THRASH:BIGGAME;   // the mode the Solo page's extra row starts
+static_assert(kBigGameShown==(kRowMode!=BIGGAME),"Big Game needs exactly one row");
+bool pack_mode(){return S.mode==BIGGAME||S.mode==THRASH;}   // raced as the game's plain pack race (kBgRace)
 constexpr int kKoPoints=100,kPlaceBonus=20;         // bonus: kPoints[place] x kPlaceBonus (1st 300 ... 10th 20)
 constexpr unsigned SUB_RECS=9;
 constexpr uint32_t L_MORE=0x801FB180,H_MORE=0x801FB190,L_CHAMP=0x801FB200,H_CHAMP=0x801FB210,
     L_WANTED=0x801FB280,H_WANTED=0x801FB290,INFO=0x801FB300,INFO_END=0x801FB440;
 constexpr uint16_t LABEL_A=68,LABEL_B=70,RACE_HELP=60;   // RACE_HELP: the Time Trial page's Race row help
-// Wanted's page words (Difficulty for Rank, wanted_page): 0x801FAE00-0x801FAEF0, free in the frontend
+// Wanted's page words (Difficulty for Rank, wanted_page): 0x801FAE00-0x801FAF30, free in the frontend
 // past the Solo page's block (0x801FA800-0x801FAD38); cleared when Wanted stops.
-constexpr uint32_t D_WORDS=0x801FAE00,D_END=0x801FAEF0,D_HARD=D_WORDS,D_MEDIUM=D_WORDS+16,D_EASY=D_WORDS+32,
-    D_HARD_UP=D_WORDS+48,D_MEDIUM_UP=D_WORDS+64,D_EASY_UP=D_WORDS+80,D_LABEL=D_WORDS+96,D_INFO=D_WORDS+112,D_HELP=D_WORDS+128;
+constexpr uint32_t D_WORDS=0x801FAE00,D_END=0x801FAF30,D_HARD=D_WORDS,D_MEDIUM=D_WORDS+16,D_EASY=D_WORDS+32,
+    D_HARD_UP=D_WORDS+48,D_MEDIUM_UP=D_WORDS+64,D_EASY_UP=D_WORDS+80,D_LABEL=D_WORDS+96,D_INFO=D_WORDS+112,D_HELP=D_WORDS+128,
+    T_WEAPON=D_WORDS+240,T_WEAPON_NOW=T_WEAPON+16,T_RIDERS=T_WEAPON+32,T_RIDERS_NOW=T_WEAPON+48;   // Thrash: two more lines beside its rows (thrash_info)
+constexpr uint16_t TROPHY_LABEL=64;   // the Trophy Room row and its help (65): Riders and Weapon in Thrash
 constexpr uint16_t RANK_LABEL=35,RANK_INFO=24;   // the Time Trial page's Rank row (help: 36) and the info panel's "Rank:"
 bool ours=false,sub=false,sub_want=false,light_mode_row=false;uint8_t written[RECS*REC+16];
 const char kMarker[]="RR-SOLO-ROWS";   // after the records: our block
@@ -870,6 +1045,7 @@ const char*const kModeHelp[2]={
     "Police on your tail and no finish line. Ride anywhere, stay on the bike. The longer you last, the hotter."};
 const char kBigHelp[]="Race for cash and buy better bikes. Top three qualifies a course; qualify them all to move up.";
 const char kBrawlHelp[]="Knock riders off on the way to the line. Points for every knock-off, and a bonus for your place.";
+const char kThrashHelp[]="One race against the whole pack. No clock and no career: first over the line wins.";
 const char kMoreHelp[]="Two more ways to ride: a six-race Championship, or Wanted, an endless run from the police.";
 // Guest text: written only when it differs.
 void put_text(uint32_t at,const char*t,uint32_t cap){
@@ -879,7 +1055,7 @@ void put_text(uint32_t at,const char*t,uint32_t cap){
 // A string id pointed at our words while wanted, its own pointer back after (only if it is still ours:
 // the race loads its own table in the same place).
 struct StrOver{uint16_t sid;uint32_t orig=0,text=0;bool on=false;};
-StrOver over[9]={{LABEL_A},{(uint16_t)(LABEL_A+1)},{LABEL_B},{(uint16_t)(LABEL_B+1)},{RACE_HELP},{RANK_LABEL},{(uint16_t)(RANK_LABEL+1)},{RANK_INFO},{0}};   // [8] Big Game: the Bike row's help (its id read from the page)
+StrOver over[14]={{LABEL_A},{(uint16_t)(LABEL_A+1)},{LABEL_B},{(uint16_t)(LABEL_B+1)},{RACE_HELP},{RANK_LABEL},{(uint16_t)(RANK_LABEL+1)},{RANK_INFO},{0},{44},{46},{67},{TROPHY_LABEL},{(uint16_t)(TROPHY_LABEL+1)}};   // [8] Big Game: the Bike row's help (its id read from the page); [9] [10] Jail Break's and Five-O's help on the Solo page; [11] Thrash: the Race Options row's help; [12] [13] Thrash: its Riders and Weapon rows
 void str_over(StrOver&o,uint32_t text){   // text 0: not wanted
     if(!o.sid){o.on=false;return;}
     const uint32_t t=word(STRINGS);if(!range(t,4u*o.sid+4)){o.on=false;return;}
@@ -888,9 +1064,18 @@ void str_over(StrOver&o,uint32_t text){   // text 0: not wanted
     if(text){if((!o.on||(now!=o.text&&now!=text))&&!mine)o.orig=now;o.on=true;o.text=text;if(now!=text)psx_mod_write_word(a,text);}
     else if(o.on||mine){if(mine&&o.orig&&!((o.orig>=L_MORE&&o.orig<INFO_END)||(o.orig>=D_WORDS&&o.orig<D_END)))psx_mod_write_word(a,o.orig);o.on=false;}
 }
+// Five rows leave the help box five lines; Jail Break's help is seven and ran over the button prompts. While the
+// rows show, a help text that is too long ends at its last whole sentence that fits (the game's own words).
+void short_help(StrOver&o,uint32_t buf){
+    constexpr size_t kFit=105;const uint32_t t=word(STRINGS);if(!range(t,4u*o.sid+4))return;
+    const uint32_t src=o.on?o.orig:word(t+4u*o.sid);if(!range(src,256)||(src>=L_MORE&&src<INFO_END))return;
+    const char*s=guest_text(src);const size_t n=strnlen(s,256);if(n<=kFit||n>=256)return;
+    size_t cut=0;for(size_t i=0;i<kFit;i++)if((s[i]=='.'||s[i]=='!'||s[i]=='?')&&s[i+1]==' ')cut=i+1;
+    if(cut<20)return;char b[112];std::memcpy(b,s,cut);b[cut]=0;put_text(buf,b,sizeof b);str_over(o,buf);
+}
 bool rows_raced=false;   // a race has run since the rows were last put in (its leftovers may be in the block)
 void build(bool submenu){
-    uint8_t*t=written;const uint8_t*s=ram()+(SOLO_STOCK&0x1fffff);std::memset(t,0,sizeof written);
+    uint8_t*t=written;const uint8_t*s=ram()+(SOLO_STOCK&RR_RAM_MASK);std::memset(t,0,sizeof written);
     auto put16=[](uint8_t*r,unsigned off,int v){const int16_t x=(int16_t)v;std::memcpy(r+off,&x,2);};
     auto get16=[](const uint8_t*r,unsigned off){int16_t x;std::memcpy(&x,r+off,2);return (int)x;};
     auto row=[&](uint8_t*r,const uint8_t*place,uint16_t label){std::memcpy(r,s+4*REC,REC);
@@ -916,10 +1101,13 @@ void build(bool submenu){
 // The Solo page's picture for Big Game (owner, 17 Dec: "it uses the time trial image ... head to head one"): our
 // rows are copies of the Time Trial row, so the game shows its stopwatch for them; while the Big Game row is lit the
 // picture slot shows the disc's head-to-head still (/DATA/FE/MODEH2H.STR, owner_assets RR_ART_SKULLS) instead.
-std::atomic<bool> solo_big_pic{false};
+// Thrash shows a gang (ALIAS, RR_ART_GANG) on its row and on its own page's rows but Bike and Course, where Time Trial has the stopwatch.
+bool th_info_row(unsigned lit);
+std::atomic<int> solo_pic{0};   // 0 the game's own, 1 head to head, 2 a gang
 void solo_page(){
-    struct Pub{bool v=false;~Pub(){solo_big_pic.store(v);}}pub;
-    uint8_t*block=ram()+(TABLE&0x1fffff);
+    struct Pub{int v=0;~Pub(){solo_pic.store(v);}}pub;
+    if(S.mode==THRASH&&word(PAGE_PTR)==TT_PAGE&&th_info_row(half(TT_PAGE+4)))pub.v=2;
+    uint8_t*block=ram()+(TABLE&RR_RAM_MASK);
     if(word(PAGE_PTR)==SOLO_PAGE){
         if(S.mode&&!pending){last_mode=S.mode;stop();sub_want=kChampionship;light_mode_row=true;}   // back from a mode's page: its sub-menu (or the Wanted row lit)
         if(ours&&word(SOLO_PAGE+0x10)==SOLO_STOCK){ours=false;psx_mod_counter_add("rr.solo.page_reloaded",1);}
@@ -935,9 +1123,10 @@ void solo_page(){
             rows_raced=false;build(sub_want);
         }
         if(ours){
-            pub.v=!sub&&(kBigGameShown||kRowMode==BIGGAME)&&half(SOLO_PAGE+4)==(kBigGameShown?ROW_BIG:ROW_MORE);
+            if(!sub){const unsigned lit=half(SOLO_PAGE+4);if((kBigGameShown||kRowMode==BIGGAME)&&lit==(kBigGameShown?ROW_BIG:ROW_MORE))pub.v=1;else if(kRowMode==THRASH&&lit==ROW_MORE)pub.v=2;}
             if(kRowMode==BIGGAME&&!kChampionship){put_text(L_WANTED,"Big Game (Beta)",16);put_text(H_WANTED,kBigHelp,112);}
             else if(kRowMode==BRAWL&&!kChampionship){put_text(L_WANTED,"Brawl",16);put_text(H_WANTED,kBrawlHelp,112);}
+            else if(kRowMode==THRASH&&!kChampionship){put_text(L_WANTED,"Thrash",16);put_text(H_WANTED,kThrashHelp,112);}
             else{put_text(L_WANTED,"Wanted",16);put_text(H_WANTED,kModeHelp[1],112);}
             if(kChampionship){
                 put_text(L_MORE,"More Modes",16);put_text(H_MORE,kMoreHelp,112);
@@ -946,11 +1135,13 @@ void solo_page(){
                 str_over(over[2],sub?L_WANTED:0);str_over(over[3],sub?H_WANTED:0);
             }else{str_over(over[0],L_WANTED);str_over(over[1],H_WANTED);
                 if(kBigGameShown){put_text(L_CHAMP,"Big Game (Beta)",16);put_text(H_CHAMP,kBigHelp,112);str_over(over[2],L_CHAMP);str_over(over[3],H_CHAMP);}
-                else{str_over(over[2],0);str_over(over[3],0);}}
+                else{str_over(over[2],0);str_over(over[3],0);}
+                if(kBigGameShown){short_help(over[9],H_MORE);short_help(over[10],INFO);}}   // both free on this page (More Modes parked; INFO is the modes' page's)
         }
         return;
     }
     for(int k=0;k<4;k++)str_over(over[k],0);
+    str_over(over[9],0);str_over(over[10],0);
     if(!ours)return;ours=false;
     // The page left: the stock table back (our rows' lit state on the Time Trial row), then the
     // block cleared while it still holds what was written.
@@ -970,7 +1161,7 @@ void solo_page(){
 // Big Game holds the rank and the bike too, so both go back with the rest (19 Dec).
 struct TtSaved{bool on=false,all=false;uint8_t rank,fe_rank,course,fe_course,opt[3],fe_opt[3],bike_row,bike;} tt_saved;
 bool tt_lists(){return (word(RANK_DESC)&0xFF)==3&&(word(COURSE_DESC)&0xFF)==15;}
-constexpr uint32_t BIKE_ROW=0x800880BB,P1_BIKE=0x800D81D8+7;   // Player 1's Bike row index (0-11), the race's bike id
+constexpr uint32_t BIKE_ROW=0x80086D33,P1_BIKE=0x800D81D8+7;   // the Time Trial page's Bike row index (0-11; the page sets the bike from it as it opens), the race's bike id
 // Big Game's shop is the game's own Bike row: its list (descriptor 0x800880B8: +0 the count, +3 the index,
 // +4 the list; 12-byte entries {4, bike id, flags, rank mask, ...}, as the Course list, demo_courses.cpp) offers
 // a rank's four bikes; while Big Game's page shows, every entry's rank mask is opened (0x3F, as the demo
@@ -992,8 +1183,10 @@ void tt_save(){
     tt_saved.bike_row=byte_at(BIKE_ROW);tt_saved.bike=byte_at(P1_BIKE);
     tt_saved.on=true;
 }
+uint32_t rec_block=0;   // the Time Trial record block held during a mode's race (records_hold), 0 none
 void tt_restore(){
     if(!tt_saved.on)return;tt_saved.on=false;if(!frontend()||!tt_lists())return;
+    if(!rec_block)rrpc::demo_forget();
     if(tt_saved.all){psx_mod_write_byte(RANK_DESC+3,tt_saved.rank);psx_mod_write_byte(FE+4,tt_saved.fe_rank);psx_mod_write_byte(BIKE_ROW,tt_saved.bike_row);psx_mod_write_byte(P1_BIKE,tt_saved.bike);}
     // The course list follows the rank: the saved course if the rank is still the saved one, else the
     // rank's first course, as the game itself does when the rank changes.
@@ -1003,7 +1196,50 @@ void tt_restore(){
         psx_mod_write_byte(d+3,tt_saved.opt[i]);psx_mod_write_byte(FE+9+i,tt_saved.fe_opt[i]);}
     psx_mod_counter_add("rr.solo.tt_restored",1);
 }
+// Thrash's own choices (rank, bike, course, traffic, cops), kept while the game runs: put on its page as it opens and
+// noted while it shows, so neither mode changes the other's. The first time it opens on Time Trial's rank, bike and
+// course, with traffic and cops on.
+constexpr uint32_t OPTIONS_PAGE=0x8009912C;   // the page's Race Options list: record 2 is the Opponents row
+constexpr uint32_t HELP_PAGE=0x80099488;      // Help (Menu Controls): it draws over the page too
+bool over_page(){const uint32_t p=word(PAGE_PTR);return p==OPTIONS_PAGE||p==HELP_PAGE;}
+struct ThrashOwn{bool on=false;uint8_t rank,fe_rank,course,fe_course,bike_row,bike,opt[3],fe_opt[3];} thrash_own;
+bool option_ok(int i){return (word(OPTIONS+8*i)&0xFFFFFF)==(0x000702u|(uint32_t)(0x0B+i)<<16);}
+// How many ride (the page's Riders row; owner, 28 Dec: "an option in the menu like weapon"), kept in launcher.ini [solo]
+// thrash_riders. More than the disc's 16 need the extra memory (thrash_field.cpp).
+constexpr int kFields[]={16,24,32,48,64,100},kFieldCount=6;
+int field_at=-1;
+int field_pick(){
+    if(field_at<0){const int n=setting(L"thrash_riders",16);field_at=0;for(int i=0;i<kFieldCount;i++)if(kFields[i]==n)field_at=i;}
+    return field_at;
+}
+void field_step(int by){
+    field_at=(field_pick()+(by<0?kFieldCount-1:1))%kFieldCount;save_setting(L"thrash_riders",kFields[field_at]);rrpc::menu_move_sound();psx_mod_counter_add("rr.solo.thrash_riders_set",1);
+}
+// The starting weapon (owner, 28 Dec: "its own row"), kept in launcher.ini [solo] thrash_weapon: 0-8 by HUD icon, 9 none.
+// Until one is picked it is what the rider's gang gives: a Kaffe rider the billy club (the metal bar), a DeSade nothing.
+// The one picked takes the place of the gang's, as in Big Game (race_tick).
+int weapon_at=-2;
+int weapon_now(){
+    if(weapon_at<-1){const int n=setting(L"thrash_weapon",-1);weapon_at=n>=0&&n<=9?n:-1;}
+    if(weapon_at>=0)return weapon_at;
+    const int bike=byte_at(P1_BIKE);return bike>=9&&bike<18?2:9;
+}
+void weapon_step(int by){weapon_at=(weapon_now()+(by<0?9:1))%10;save_setting(L"thrash_weapon",weapon_at);rrpc::menu_move_sound();psx_mod_counter_add("rr.solo.thrash_weapon_set",1);}
+// The best place on a course, for each number of riders on its own (16: the key it always had).
+void best_key(wchar_t(&key)[32],int race){const int n=rrpc::thrash_riders();if(n==16)std::swprintf(key,32,L"thrash_best_%d",race);else std::swprintf(key,32,L"thrash_best_%d_of_%d",race,n);}
+void thrash_put(){
+    if(!tt_lists())return;auto put=[](uint32_t a,uint8_t v){if(byte_at(a)!=v)psx_mod_write_byte(a,v);};
+    if(thrash_own.on){const ThrashOwn&t=thrash_own;put(RANK_DESC+3,t.rank);put(FE+4,t.fe_rank);put(COURSE_DESC+3,t.course);put(FE+8,t.fe_course);put(BIKE_ROW,t.bike_row);put(P1_BIKE,t.bike);}
+    for(int i=0;i<3;i++)if(option_ok(i)){put(OPTIONS+8*i+3,thrash_own.on?thrash_own.opt[i]:0);put(FE+9+i,thrash_own.on?thrash_own.fe_opt[i]:1);}
+}
+void thrash_hold(){   // its page or Race Options: opponents on, the rest noted
+    if(!tt_lists())return;
+    if(option_ok(0)){if(byte_at(OPTIONS+3)!=0)psx_mod_write_byte(OPTIONS+3,0);if(byte_at(FE+9)!=1)psx_mod_write_byte(FE+9,1);}
+    ThrashOwn&t=thrash_own;t.on=true;t.rank=byte_at(RANK_DESC+3);t.fe_rank=byte_at(FE+4);t.course=byte_at(COURSE_DESC+3);t.fe_course=byte_at(FE+8);
+    t.bike_row=byte_at(BIKE_ROW);t.bike=byte_at(P1_BIKE);for(int i=0;i<3;i++){t.opt[i]=byte_at(OPTIONS+8*i+3);t.fe_opt[i]=byte_at(FE+9+i);}
+}
 void hold_tt_page(){
+    if(S.mode==THRASH){if(word(PAGE_PTR)==TT_PAGE||word(PAGE_PTR)==OPTIONS_PAGE)thrash_hold();return;}
     if(!S.mode||S.over||word(PAGE_PTR)!=TT_PAGE)return;
     if(!tt_lists())return;   // not the lists this was written for
     if(S.mode==WANTED){const int r=byte_at(RANK_DESC+3);if(r>=0&&r<=2&&r!=S.rank){S.rank=r;psx_mod_counter_add("rr.solo.wanted_difficulty",1);}}
@@ -1031,7 +1267,7 @@ void hold_tt_page(){
 // ---- results ----
 // Each rider's race record (actor +0x43C) holds its place in the race at +0x27 (0-based; 248 and up
 // when out: 0xFE busted, 0xFF wrecked) and its finish time at +0x28 once over the line.
-struct Seen{uint16_t seat;bool fin;uint32_t time;int place;};Seen seen[16];int nseen=0,p1_place=0;uint8_t p1_status=0;uint32_t race_clock=0;bool raced=false;
+struct Seen{uint16_t seat;bool fin;uint32_t time;int place;};Seen seen[128];int nseen=0,p1_place=0;uint8_t p1_status=0;uint32_t race_clock=0;bool raced=false;
 // ---- Wanted: the police field ----
 // Every AI rider is a police rider (dressed and named in rider_enhancements.cpp, police_apply).
 // The game's own cops bust a rider who is off the bike, but its racers can't, so the bust is ours:
@@ -1464,6 +1700,7 @@ void say(const char*t){std::snprintf(msg,sizeof msg,"%s",t);msg_until=GetTickCou
 // so everything else in the race stays Big Game's Time Trial.
 constexpr uint32_t GT_LIMIT=0x8005ACC8;uint32_t gt_cfg=0,gt_limit=0;uint8_t gt_mode=0;
 bool hud_gauntlet();
+constexpr uint32_t kGrey=0x00808080u,kRed=0x00303090u,kGold=0x002090A0u;   // the race font's colours: 0x00BBGGRR
 void gt_flip_on(){gt_cfg=0;if(!hud_gauntlet()||!race_hud_code())return;const uint32_t cfg=word(CFG);if(byte_at(cfg+4)!=kBgRace)return;
     gt_cfg=cfg;gt_mode=kBgRace;gt_limit=word(GT_LIMIT);psx_mod_write_byte(cfg+4,0x24);psx_mod_write_word(GT_LIMIT,(uint32_t)kBgGauntletSecs*300u);}
 // Out of time, the game's own way: past the limit, the race overlay ends a rider's race with status (record +0x27)
@@ -1476,6 +1713,9 @@ void gt_wreck(CPUState*c){
     psx_mod_write_byte(rec+0x27,0xFA);psx_mod_counter_add("rr.solo.big_gauntlet_time_out",1);
 }
 void gt_flip_off(){if(!gt_cfg)return;if(byte_at(gt_cfg+4)==0x24)psx_mod_write_byte(gt_cfg+4,gt_mode);psx_mod_write_word(GT_LIMIT,gt_limit);gt_cfg=0;}
+constexpr uint32_t P1_BLOCK=0x800D81D8,P1_TAKEDOWNS=0x800D81F1,KO_TABLE=0x800CD548,P1_NITROS=0x800D81EC;
+// The race's nitro lights are the game's own (0x80062368): the bike's own nitros go dark from the left, as they are back in the next
+// race; the bought ones drop off the right end.
 void hud_enter(){
     gt_flip_on();
     hud_rec=0;if(!hud_wanted()||!race_hud_code())return;
@@ -1504,7 +1744,6 @@ void hud_line(CPUState*c,uint32_t font,uint32_t ot,unsigned slot,const char*t,in
     c->gpr[29]=sp;
 }
 bool opening();bool opening_auto();
-constexpr uint32_t kGrey=0x00808080u,kRed=0x00303090u,kGold=0x002090A0u;   // the race font's colours: 0x00BBGGRR
 // Time Trial's second clock (the course record, top right: Player 1's HUD prims *0x8005ACEC, 36 bytes
 // a slot, slots 60-66, textured sprites with +8 their xy and +24 the xy they were made with) and its
 // checkpoint splits (slots 67-80, under the clocks, where the heat is) mean nothing in Wanted: moved
@@ -1614,7 +1853,6 @@ void finish_off(int flag){
 // it ends (frontend 0x8007BC20), so Player 1's weapons list and nitros (his race block 0x800D81D8
 // +0x0C..+0x10, +0x14) are kept at the run's start and written back in the frontend after it (nothing
 // reaches Jail Break or other modes; the block's race time is the game's and never touched).
-constexpr uint32_t P1_BLOCK=0x800D81D8,P1_TAKEDOWNS=0x800D81F1,KO_TABLE=0x800CD548,P1_NITROS=0x800D81EC;
 const char*const kWeapon[9]={"Chain","Bat","Billy club","2x4","Nunchucks","Crowbar","Cattle prod","Taser","Mace"};
 struct Run{bool on=false;uint8_t ko_last=0,st[16]{};int native=0,seen=0,shown_heat=0;} run;
 struct Kept{uint8_t saved[0x24]{};bool saved_on=false;uint64_t restore_until=0;} kept;   // once per Wanted session
@@ -1634,7 +1872,7 @@ void run_tick(){   // Wanted, racing, after the opening's first frame
     const uint32_t base=word(RIDERS),cfg=word(CFG);if(!range(base,16*0x448)||!range(cfg,0x44))return;
     const uint8_t ko=byte_at(P1_TAKEDOWNS);
     if(!run.on){run=Run{};run.on=true;run.ko_last=ko;
-        if(!kept.saved_on){std::memcpy(kept.saved,ram()+(P1_BLOCK&0x1fffff),sizeof kept.saved);kept.saved_on=true;kept.restore_until=0;}
+        if(!kept.saved_on){std::memcpy(kept.saved,ram()+(P1_BLOCK&RR_RAM_MASK),sizeof kept.saved);kept.saved_on=true;kept.restore_until=0;}
         for(unsigned i=1;i<16;i++){const uint32_t v=word(base+i*0x448+0x354);run.st[i]=range(v,0x260)?(uint8_t)std::min<uint32_t>(word(v+0x25C),255):0;}
         run.shown_heat=heat();}
     {const uint8_t d=(uint8_t)(ko-run.ko_last);run.ko_last=ko;if(d>0&&d<8){run.native+=d;psx_mod_counter_add("rr.solo.wanted_down_native",d);}}
@@ -1654,7 +1892,7 @@ void run_restore(){
     if(!kept.restore_until)kept.restore_until=now+3000;   // the frontend copies the race's weapons into it as it starts
     // Only what the rewards change: the weapons list (+0x0C..+0x10, from the record's +0x2C..+0x30)
     // and the nitros (+0x14). The race's time (+0) decides the Trophy Room's record: never touched.
-    static const unsigned kBytes[]={0x0C,0x0D,0x0E,0x0F,0x10,0x14};
+    static const unsigned kBytes[]={0x0C,0x0D,0x0E,0x0F,0x10,0x11,0x12,0x13,0x14};
     for(unsigned i:kBytes)if(byte_at(P1_BLOCK+i)!=kept.saved[i])psx_mod_write_byte(P1_BLOCK+i,kept.saved[i]);
     if(now>=kept.restore_until){kept.saved_on=false;kept.restore_until=0;psx_mod_counter_add("rr.solo.wanted_block_restored",1);}
 }
@@ -1718,7 +1956,7 @@ void opening_tick(int flag){
 // frame the course's block is copied; while it races and its results show, the eighth time is 1 (no
 // time beats it, so no New Record and no name), and back on the mode's page the block is put back as it was.
 constexpr uint32_t TT_RECORDS=0x80053A88,TT_BLOCK=0xB0;constexpr unsigned TT_ROWS=8;
-uint32_t rec_block=0;uint8_t rec_copy[TT_BLOCK];
+uint8_t rec_copy[TT_BLOCK];   // held while rec_block (above tt_restore) is set
 bool records_block_ok(uint32_t b){
     if(!range(b,TT_BLOCK))return false;uint32_t last=0;
     for(unsigned r=0;r<TT_ROWS;r++){const uint32_t row=b+16+20*r,t=word(row+12);const char*n=guest_text(row);
@@ -1728,7 +1966,7 @@ bool records_block_ok(uint32_t b){
 void records_hold(int race){
     if(!rec_block){if(race<56||race>70)return;const uint32_t b=TT_RECORDS+(uint32_t)(race-56)*TT_BLOCK;
         if(!records_block_ok(b)){psx_mod_counter_add("rr.solo.brawl_records_unknown",1);return;}
-        std::memcpy(rec_copy,ram()+(b&0x1fffff),TT_BLOCK);rec_block=b;psx_mod_counter_add("rr.solo.brawl_records_held",1);}
+        std::memcpy(rec_copy,ram()+(b&RR_RAM_MASK),TT_BLOCK);rec_block=b;psx_mod_counter_add("rr.solo.brawl_records_held",1);}
     const uint32_t t=rec_block+16+20*(TT_ROWS-1)+12;if(word(t)!=1)psx_mod_write_word(t,1);
 }
 // The menus ask again as they come back (the name page): kept until the mode's page is back, or 20 s.
@@ -1739,23 +1977,66 @@ void records_back(){
     for(unsigned i=0;i<TT_BLOCK;i++)if(byte_at(rec_block+i)!=rec_copy[i])psx_mod_write_byte(rec_block+i,rec_copy[i]);
     rec_block=0;psx_mod_counter_add("rr.solo.brawl_records_back",1);
 }
-int bg_ko_base=-1;uint64_t bg_gt_ms=0,bg_gt_last=0;bool bg_out_of_time=false,bg_wreck_due=false;
+// Player 1's place among the fifteen riders (the place byte counts the game's two cops too): the riders over the line
+// before him, or still ahead of his last place when he was not over it. 0 is first.
+int place_of(const Seen&me){
+    int place=0;for(int i=0;i<nseen;i++){const Seen&a=seen[i];if(a.seat==0||(a.seat>=16&&!rrpc::field_riders()))continue;
+        place+=a.fin?(!me.fin||a.time<me.time):(!me.fin&&a.place<p1_place);}
+    return place;
+}
+bool loaded_race=false;   // quick resume brought a race of this mode back
+int bg_ko_base=-1,slot_kos=0,slot_races=-1;uint64_t bg_gt_ms=0;bool bg_gt_fresh=false,bg_out_of_time=false,bg_wreck_due=false;
 void race_tick(){
     const uint32_t cfg=word(CFG);if(!range(cfg,0x44))return;const int flag=byte_at(cfg);
     {static bool given=false;static uint32_t clock=0;const uint32_t t=word(cfg+0x10);
-        if(flag!=1&&flag!=3)given=false;else if(t<clock)given=false;clock=t;   // the race clock went back: started again from the pause menu (21 Dec: no chain then)
+        static bool slot=false;   // back from quick resume: it goes on with what it had
+        if(loaded_race){loaded_race=false;given=false;slot=true;}
+        if(flag!=1&&flag!=3&&flag!=4)given=slot=false;else if(t<clock)given=false;clock=t;   // (4: the disc is late, the race goes on after it)
+         // the race clock went back: started again from the pause menu (21 Dec: no chain then)
         if(flag!=1&&flag!=3){}
-        else if(S.mode==BIGGAME&&!given&&flag==1&&!rrpc::netplay()){const uint32_t p1=rider_at(0),rec=p1?word(p1+0x43C):0;
-            if(range(rec,0x30)){given=true;bg_ko_base=byte_at(P1_TAKEDOWNS);bg_gt_ms=0;bg_gt_last=0;bg_out_of_time=false;bg_wreck_due=false;
-                // Only the weapon chosen on the career page (none: fists), in place of the one his gang gives (19 Dec).
-                {const uint16_t have=half(rec+0x2C),want=(uint16_t)((have&~0x1FFu)|(C.weapon<9?1u<<C.weapon:0u));if(want!=have)psx_mod_write_half(rec+0x2C,want);psx_mod_counter_add("rr.solo.big_weapon",1);}
+        else if(S.mode==THRASH&&!given&&flag==1&&!rrpc::netplay()){const uint32_t p1=rider_at(0),rec=p1?word(p1+0x43C):0;
+            if(range(rec,0x30)&&slot){given=true;slot=false;}   // the weapons he had then stay his
+            else if(range(rec,0x30)){given=true;const int w=weapon_now();const uint16_t have=half(rec+0x2C),want=(uint16_t)((have&~0x1FFu)|(w<9?1u<<w:0u));   // only the weapon on its row
+                if(want!=have)psx_mod_write_half(rec+0x2C,want);psx_mod_counter_add("rr.solo.thrash_weapon",1);std::printf("rr-thrash: starts with %s (carried %03X, now %03X)\n",kBgWeapon[w],have,want);std::fflush(stdout);}}
+        else if(S.mode==BIGGAME&&!given&&(flag==1||slot)&&!rrpc::netplay()){const uint32_t p1=rider_at(0),rec=p1?word(p1+0x43C):0;
+            if(range(rec,0x30)){given=true;bg_ko_base=(uint8_t)(byte_at(P1_TAKEDOWNS)-(slot?slot_kos:0));bg_gt_ms=0;bg_gt_fresh=slot;bg_out_of_time=false;bg_wreck_due=false;
+                // Only the run's own weapons (none: fists), in place of the one his gang gives (19 Dec), with their super hits;
+                // and the bought nitros over the bike's own. The race reads his nitros at +0x350, its display the block's too,
+                // which goes back as it was in the menus (run_restore), so none reach another mode.
+                if(slot){slot=false;   // quick resume, in the middle of a race: it goes on with what it had then
+                    if(!kept.saved_on){std::memcpy(kept.saved,ram()+(P1_BLOCK&RR_RAM_MASK),sizeof kept.saved);std::memset(kept.saved+0x0C,0,9);kept.saved_on=true;}kept.restore_until=0;
+                    // A weapon stolen before the save counts once: not when that race was scored since (he may have bought it again).
+                    // The All weapons cheat writes FFFF over the block's weapons: what he carries now then.
+                    const unsigned now=half(rec+0x2C)&0x1FFu,block=half(P1_BLOCK+0x0C);
+                    bg_run=BgRun{true,now,word(rec+0x30),(int8_t)byte_at(p1+0x350),word(P1_BLOCK+0x10),byte_at(P1_NITROS),block&0x1FFu,block>0x1FFu||slot_races!=C.races?now:block};
+                    std::printf("rr-big: goes on with %03X, super %08X, nitros %d\n",bg_run.arms,bg_run.charge,bg_run.nitros);std::fflush(stdout);}
+                else{const uint16_t have=half(rec+0x2C),want=(uint16_t)((have&~0x1FFu)|bg_arms());if(want!=have)psx_mod_write_half(rec+0x2C,want);psx_mod_counter_add("rr.solo.big_weapon",1);
+                    uint32_t ch=0;for(int w=0;w<8;w++)if(bg_arms()>>w&1)ch|=C.charge&15u<<(4*w);psx_mod_write_word(rec+0x30,ch);
+                    const int hand=byte_at(rec+0x2E);if(hand<9)psx_mod_write_byte(rec+0x2F,(uint8_t)bg_hits(ch,hand));
+                    if(!kept.saved_on){std::memcpy(kept.saved,ram()+(P1_BLOCK&RR_RAM_MASK),sizeof kept.saved);kept.saved_on=true;}kept.restore_until=0;
+                    const uint32_t bk=word(p1+0x22C);const int own=range(bk,0x1C0)?std::min<int>(byte_at(bk+0x1BD),16):0,nit=std::clamp(kBgNitroMax-own,0,C.nitros);   // eight at most, the bike's own first
+                    psx_mod_write_byte(P1_NITROS,(uint8_t)nit);psx_mod_write_word(P1_BLOCK+0x10,ch);psx_mod_write_half(P1_BLOCK+0x0C,(uint16_t)bg_arms());psx_mod_write_byte(p1+0x350,(uint8_t)(own+nit));
+                    bg_run=BgRun{true,bg_arms(),ch,own+nit,ch,nit,bg_arms(),bg_arms()};
+                    std::printf("rr-big: carries %03X, super %08X, nitros %d and the bike's %d\n",bg_arms(),ch,nit,own);std::fflush(stdout);}
                 if(!C.armed){C.armed=true;bg_save();}}}
+        else if(S.mode==BIGGAME&&given&&bg_run.on&&!rrpc::netplay()){const uint32_t p1=rider_at(0),rec=p1?word(p1+0x43C):0;
+            if(range(rec,0x34)&&!word(rec+0x28)&&byte_at(rec+0x27)<0xF8){   // until he is over the line or out: the game rides on for him then
+                const unsigned a=half(rec+0x2C)&0x1FF;uint32_t h=word(rec+0x30);
+                // A grab clears the weapon's four bits; for the Mace (8) the game's shift wraps to the Chain's (0x800C023C): put back.
+                if(((a^bg_run.arms)&0x100)&&(a&bg_run.arms&1)&&!(h&15)&&(bg_run.charge&15)){h|=bg_run.charge&15;psx_mod_write_word(rec+0x30,h);
+                    if(byte_at(rec+0x2E)==0)psx_mod_write_byte(rec+0x2F,(uint8_t)(h&15));psx_mod_counter_add("rr.solo.big_chain_kept",1);}
+                bg_run.arms=a;bg_run.charge=h;bg_run.nitros=(int8_t)byte_at(p1+0x350);bg_run.had=word(P1_BLOCK+0x10);bg_run.bought=byte_at(P1_NITROS);bg_run.began=half(P1_BLOCK+0x0C)&0x1FFu;}}
         if(S.mode==BIGGAME&&(flag==1||flag==3||flag==6)&&!rrpc::netplay()){records_hold(56+bg_shown_course());   // no Time Trial records from Big Game
-            const uint64_t now=GetTickCount64();if(flag==1){if(bg_gt_last)bg_gt_ms+=std::min<uint64_t>(now-bg_gt_last,100);bg_gt_last=now;}else bg_gt_last=0;
+            // The Gauntlet's time is the race clock (300 a second), as shown; until the start it can still hold the last race's.
+            if(flag==1&&given){const uint32_t clock=word(cfg+0x10);if(clock<1500)bg_gt_fresh=true;if(bg_gt_fresh)bg_gt_ms=clock*10ull/3;}
             if(bg_course()==kBgGauntlet&&byte_at(word(CFG)+0x40)==kBgGauntlet&&flag==1&&!bg_out_of_time&&bg_gt_ms>=kBgGauntletSecs*1000ull){bg_out_of_time=true;psx_mod_counter_add("rr.solo.big_gauntlet_time_up",1);
                 // Out of time: you're wrecked on the spot (owner, 16 Dec: "if you run out of time, you should just stop and it
                 // should just like wreck you"): done at the HUD's end, where the game can be called (gt_wreck).
                 bg_wreck_due=true;}}}
+    // Thrash: nothing reaches Time Trial's records (the beta courses use White Knuckle's, demo_courses.cpp) or, through
+    // the weapons he picks up, another mode (run_restore puts them back in the menus).
+    if(S.mode==THRASH&&(flag==1||flag==3||flag==6)&&byte_at(cfg+4)==kBgRace&&!rrpc::netplay()){const int id=byte_at(cfg+0x40);records_hold(id>=56&&id<65?id:56);
+        if(flag==1&&!kept.saved_on){std::memcpy(kept.saved,ram()+(P1_BLOCK&RR_RAM_MASK),sizeof kept.saved);kept.saved_on=true;kept.restore_until=0;}}
     if(flag!=1&&flag!=3&&!blocks.empty())police_restore();
     if(flag!=1&&flag!=3)race_start=0,opening_held=false,opening_skip=false,run.on=false;
     {const uint64_t now=GetTickCount64();if(flag==1){if(race_last)race_run_ms+=std::min<uint64_t>(now-race_last,100);race_last=now;}else race_last=0;}
@@ -1773,7 +2054,8 @@ void race_tick(){
     if(flag==1||flag==3){
         if(!S.mode||S.over)return;
         const uint32_t base=word(RIDERS);if(!range(base,16*0x448))return;
-        nseen=0;for(unsigned i=0;i<16;i++){const uint32_t r=base+i*0x448,rec=word(r+0x43C);if(!range(rec,0x30))continue;
+        const int field=rrpc::field_riders();
+        nseen=0;for(int i=0;i<(field?field:16);i++){const uint32_t r=base+(uint32_t)i*0x448,rec=word(r+0x43C);if((field&&(i==16||i==17))||!range(rec,0x30))continue;
             const uint8_t pl=byte_at(rec+0x27);const uint32_t t=word(rec+0x28);Seen&s=seen[nseen++];s.seat=half(r+0xAC);s.fin=t!=0;s.time=t;
             if(!s.fin)s.place=pl<248?pl:99;}
         // Player 1's place stops at the line (owner, 23 Nov: a round read "12th": the old read was
@@ -1794,11 +2076,10 @@ void race_tick(){
     if(flag==6&&rec_block)records_hold(0);
     if(flag!=6||!raced)return;raced=false;
     if(!S.mode||S.over)return;
-    if(byte_at(cfg+4)!=(S.mode==BIGGAME?kBgRace:4)){psx_mod_counter_add("rr.solo.not_our_race",1);return;}
+    if(byte_at(cfg+4)!=(pack_mode()?kBgRace:4)){psx_mod_counter_add("rr.solo.not_our_race",1);return;}
     if(S.mode==BIGGAME){
         Seen me{};bool have=false;for(int i=0;i<nseen;i++)if(seen[i].seat==0){me=seen[i];have=true;}
-        int place=0;for(int i=0;i<nseen;i++){const Seen&a=seen[i];if(a.seat==0||a.seat>=16)continue;
-            place+=a.fin?(!me.fin||a.time<me.time):(!me.fin&&a.place<p1_place);}
+        const int place=place_of(me);
         const int L=std::clamp(C.level,0,kBgLevels-1),slot=std::clamp(bg_pick,0,bg_count(L)-1);
         const bool busted=p1_status==0xFE,wrecked=p1_status==0xFF,fin=have&&me.fin&&!busted&&!wrecked;
         const int kos=bg_ko_base>=0?std::clamp((int)(uint8_t)(byte_at(P1_TAKEDOWNS)-(uint8_t)bg_ko_base),0,63):0;bg_ko_base=-1;
@@ -1815,6 +2096,25 @@ void race_tick(){
             const bool q=L>=kBgMustWin?place==0:place<3,newq=q&&!(C.qual>>slot&1);if(q)C.qual|=1u<<slot;
             std::snprintf(bg_msg,sizeof bg_msg,"%s place: you win %s.%s",ordinal(place+1),money(delta),newq?" Qualified!":q?"":" Top three to qualify.");}
         else std::snprintf(bg_msg,sizeof bg_msg,"No finish, no pay.");
+        // The weapons he took are his if he finished (or he could take one, quit for nothing and do it again), the super hits and
+        // nitros he used are gone. One that a rider took off him is gone too (owner, 30 Dec: "you should have to buy it again"),
+        // finished or not; only the starting weapon is back for the next race, without its super hits. The game clears a carried
+        // weapon in one place only, the grab of the one in his hand (0x800C00E0), so one missing here was stolen.
+        if(bg_run.on){bg_run.on=false;char t[80]="";const unsigned had=bg_arms(),got=fin?bg_run.arms&~had&~bg_run.began:0,
+                stolen=bg_run.owned&~bg_run.arms&C.arms&~(C.weapon<9?1u<<C.weapon:0u);C.arms&=~stolen;
+            auto add=[&](){std::strncat(bg_msg,t,sizeof bg_msg-std::strlen(bg_msg)-1);};
+            if(got){if(got&(got-1))std::snprintf(t,sizeof t," You keep the %d weapons you took.",__builtin_popcount(got));else std::snprintf(t,sizeof t," You keep the %s you took.",kBgWeapon[__builtin_ctz(got)]);add();C.arms|=got;psx_mod_counter_add("rr.solo.big_took",1);}
+            if(stolen){const int a=__builtin_ctz(stolen);const unsigned rest=stolen&(stolen-1);
+                if(!rest)std::snprintf(t,sizeof t," Your %s %s stolen.",kBgWeapon[a],a==4?"were":"was");
+                else if(!(rest&(rest-1)))std::snprintf(t,sizeof t," Your %s and %s were stolen.",kBgWeapon[a],kBgWeapon[__builtin_ctz(rest)]);
+                else std::snprintf(t,sizeof t," %d of your weapons were stolen.",__builtin_popcount(stolen));
+                add();psx_mod_counter_add("rr.solo.big_stolen",1);}
+            uint32_t left=0;int lost=-1;for(int w=0;w<8;w++){if(!(((had|got)&~stolen)>>w&1))continue;const bool is=bg_run.arms>>w&1;const int mine=bg_hits(C.charge,w),began=bg_hits(bg_run.had,w);
+                left|=(uint32_t)std::clamp(mine-began+(is?bg_hits(bg_run.charge,w):0),0,kBgSuperMax)<<(4*w);if(began&&mine&&!is)lost=w;}   // (only the starting weapon can be)
+            if(lost>=0){std::snprintf(t,sizeof t," You get your starting weapon back, but not its super hits.");add();}
+            C.charge=left;const int n=C.nitros-std::clamp(bg_run.bought-std::max(0,bg_run.nitros),0,C.nitros);
+            if(n!=C.nitros){std::snprintf(t,sizeof t,n==1?" 1 bought nitro left.":n?" %d bought nitros left.":" No bought nitros left.",n);add();}C.nitros=n;
+            std::printf("rr-big: after it: carries %03X, super %08X, nitros %d\n",bg_arms(),C.charge,C.nitros);std::fflush(stdout);}
         C.cash+=delta;
         C.races++;C.kos+=kos;if(delta>0)C.earned+=delta;if(busted)C.fines-=delta;else if(delta<0)C.repairs-=delta;if(fin&&place==0)C.wins++;if(fin&&place<3)C.podiums++;
         if(fin&&(!bg_best[slot]||place+1<bg_best[slot]))bg_best[slot]=place+1;
@@ -1828,12 +2128,20 @@ void race_tick(){
         std::printf("rr-big: level %d course %d: %s place %d, %+d -> cash %d, level %d, qualified 0x%X\n",L+1,bg_course(),fin?"finished":busted?"busted":wrecked?"wrecked":"out",place+1,delta,C.cash,C.level+1,C.qual);std::fflush(stdout);
         psx_mod_counter_add("rr.solo.big_scored",1);
         return;}
+    if(S.mode==THRASH){
+        Seen me{};bool have=false;for(int i=0;i<nseen;i++)if(seen[i].seat==0){me=seen[i];have=true;}
+        const int place=place_of(me)+1;
+        S.busted=p1_status==0xFE;S.wrecked=p1_status==0xFF;S.last_fin=have&&me.fin&&p1_status<248;S.last_bplace=place;S.last_thrash=true;S.new_best=false;
+        wchar_t key[32];best_key(key,(int)byte_at(cfg+0x40));
+        if(S.last_fin){const int b=setting(key,0);if(!b||place<b){save_setting(key,place);S.new_best=true;}}
+        std::printf("rr-thrash: race %d over: %s, place %d%s\n",(int)byte_at(cfg+0x40),S.last_fin?"finished":S.busted?"busted":S.wrecked?"wrecked":"out",place,S.new_best?" (new best)":"");std::fflush(stdout);
+        psx_mod_counter_add("rr.solo.thrash_scored",1);
+        return;}
     if(S.mode==BRAWL){
         // His place among the fifteen riders (the place byte counts the game's two cops too), as
         // Championship works it out: riders over the line before him, or ahead of his last place.
         Seen me{};bool have=false;for(int i=0;i<nseen;i++)if(seen[i].seat==0){me=seen[i];have=true;}
-        int place=0;for(int i=0;i<nseen;i++){const Seen&a=seen[i];if(a.seat==0||a.seat>=16)continue;
-            place+=a.fin?(!me.fin||a.time<me.time):(!me.fin&&a.place<p1_place);}
+        const int place=place_of(me);
         const bool fin=have&&me.fin&&p1_status<248;
         const int bonus=fin&&place<10?kPoints[place]*kPlaceBonus:0;
         S.last_ko=S.ko;S.last_score=S.ko*kKoPoints+bonus;S.last_bplace=place+1;S.last_fin=fin;S.last_brawl=true;S.new_best=false;
@@ -1882,6 +2190,14 @@ void series_info(char*out,size_t cap){
         int q=0;for(int k=0;k<bg_count(C.level);k++)q+=(C.qual>>k&1);
         if(C.bike<0){std::snprintf(out,cap,"%s Cash %s. Buy a bike first: pick one on the Bike row and press X.",bg_msg,money(C.cash));return;}
         std::snprintf(out,cap,"%s %s: %d of %d qualified. Cash %s. Riding the %s.",bg_msg,kBgLevelName[C.level],q,bg_count(C.level),money(C.cash),kBgBikes[C.bike].name);
+        return;}
+    if(S.mode==THRASH){
+        const int shown=byte_at(COURSE_DESC+3);wchar_t key[32];best_key(key,shown<9?56+shown:23+shown);const int b=setting(key,0);
+        char best[32]="";if(b)std::snprintf(best,sizeof best," Best here: %s.",ordinal(b));
+        if(!S.last_thrash)std::snprintf(out,cap,"First over the line wins.%s",best);
+        else if(S.last_fin&&S.new_best)std::snprintf(out,cap,"Last race: %s. Your best yet on that course!",ordinal(S.last_bplace));
+        else if(S.last_fin){char l[8];std::snprintf(l,sizeof l,"%s",ordinal(S.last_bplace));std::snprintf(out,cap,"Last race: %s.%s",l,best);}
+        else std::snprintf(out,cap,"Last race: %s.%s",S.busted?"busted":S.wrecked?"wrecked":"not finished",best);
         return;}
     if(S.mode==BRAWL){
         wchar_t key[32];std::swprintf(key,32,L"brawl_best_%d",(int)byte_at(FE+8));const int b=setting(key,0);
@@ -1932,16 +2248,16 @@ bool tt_course_cut=false;uint8_t tt_course[REC],tt_pic2[REC],tt_trophy[REC],tt_t
 bool tt_course_row(uint32_t co,uint32_t tr){return half(co+38)==110&&half(tr+38)==130;}
 unsigned tt_count(){return TT_RECS-1-(tt_course_cut?1:0);}
 void put_rec(uint32_t at,const uint8_t*b){for(unsigned i=0;i<REC;i++)if(byte_at(at+i)!=b[i])psx_mod_write_byte(at+i,b[i]);}
-bool rec_is(uint32_t at,const uint8_t*b){return !std::memcmp(ram()+(at&0x1fffff),b,REC);}
+bool rec_is(uint32_t at,const uint8_t*b){return !std::memcmp(ram()+(at&RR_RAM_MASK),b,REC);}
 void tt_rows(bool want,bool course=true){
     const uint32_t ro=TT_TABLE+TT_RO*REC,last=TT_TABLE+TT_LAST*REC;
     const uint32_t co=TT_TABLE+TT_COURSE*REC,tr=TT_TABLE+TT_TROPHY*REC,pic=TT_TABLE+TT_PIC*REC;
     const bool here=word(PAGE_PTR)==TT_PAGE&&word(TT_PAGE+0x10)==TT_TABLE;
     if(want&&!tt_cut&&here&&half(TT_PAGE+8)==TT_RECS&&tt_ro_row(ro)){
-        std::memcpy(tt_ro,ram()+(ro&0x1fffff),REC);std::memcpy(tt_pic,ram()+(last&0x1fffff),REC);
+        std::memcpy(tt_ro,ram()+(ro&RR_RAM_MASK),REC);std::memcpy(tt_pic,ram()+(last&RR_RAM_MASK),REC);
         tt_swap(tt_pic,tt_ro);tt_cut=true;
         if(course&&tt_course_row(co,tr)){
-            std::memcpy(tt_course,ram()+(co&0x1fffff),REC);std::memcpy(tt_pic2,ram()+(pic&0x1fffff),REC);std::memcpy(tt_trophy,ram()+(tr&0x1fffff),REC);
+            std::memcpy(tt_course,ram()+(co&RR_RAM_MASK),REC);std::memcpy(tt_pic2,ram()+(pic&RR_RAM_MASK),REC);std::memcpy(tt_trophy,ram()+(tr&RR_RAM_MASK),REC);
             std::memcpy(tt_trophy_new,tt_trophy,REC);std::memcpy(tt_trophy_new+38,tt_course+38,2);std::memcpy(tt_trophy_new+50,tt_course+50,2);
             put_rec(co,tt_pic2);put_rec(pic,tt_course);put_rec(tr,tt_trophy_new);tt_course_cut=true;psx_mod_counter_add("rr.solo.wanted_no_course",1);}
         psx_mod_write_half(TT_PAGE+8,(uint16_t)tt_count());
@@ -1957,14 +2273,47 @@ void tt_rows(bool want,bool course=true){
         if(frontend()&&still){tt_swap(tt_ro,tt_pic);if(word(TT_PAGE+0x10)==TT_TABLE&&half(TT_PAGE+8)==cut)psx_mod_write_half(TT_PAGE+8,TT_RECS);
             psx_mod_counter_add("rr.solo.wanted_options_back",1);}}
 }
+// Thrash's page has two rows of its own, Riders and Weapon (owner, 28 Dec), between Course and Race Options, and no Trophy Room
+// (those are Time Trial's times, and Thrash has no clock): seven rows, 18 apart instead of 20 (closer, a bar's shadow covers the next one's top edge) and 3 higher. Records 6 and 7 become copies of
+// the Rank row (3: arrows, and Rank, Course and Bike beside it) with the Trophy Room's two string ids, which say Riders and
+// Weapon here (over[12], over[13]); Race Options moves to record 21, a line of text Thrash has no use for. It stays so under
+// Race Options and Help, which draw over this page. The lit states (+40) are the game's own: kept both ways.
+constexpr unsigned TH_FIRST=2,TH_RANK=3,TH_RIDERS=6,TH_WEAPON=7,TH_OPTIONS=21,TH_STEP=18,TH_UP=3;
+bool th_info_row(unsigned lit){return lit==TH_FIRST||lit==TH_RANK||lit==TH_RIDERS||lit==TH_WEAPON||lit==TH_OPTIONS;}   // Rank, Course and Bike beside them, and the gang's picture
+bool th_row=false;uint8_t th_was[6*REC],th_was_text[REC];   // records 2-7 and 21, as the game has them
+void thrash_rows(bool want){
+    const auto rec=[](unsigned i){return TT_TABLE+i*REC;};const auto lit_is=[](unsigned i,bool on){std::memcpy(ram()+((TT_TABLE+i*REC+40)&RR_RAM_MASK),on?"BTNH":"BTNN",4);};
+    const bool here=frontend()&&word(TT_PAGE+0x10)==TT_TABLE,still=here&&half(rec(TH_RIDERS)+8)==13&&half(rec(TH_RIDERS)+20)==TROPHY_LABEL;
+    const unsigned lit=half(TT_PAGE+4);
+    if(want&&!still){th_row=false;if(!here||half(TT_PAGE+8)!=TT_RECS)return;
+        for(unsigned i=0;i<6;i++)if(half(rec(TH_FIRST+i)+38)!=(int)(50+20*i)||half(rec(TH_FIRST+i)+8)!=(i>=1&&i<=3?13:12))return;   // not the page this was written for
+        if(half(rec(TH_RIDERS)+20)!=TROPHY_LABEL||!tt_ro_row(rec(TT_RO))||half(rec(TH_OPTIONS)+8)!=16||half(rec(TH_OPTIONS)+24)!=60)return;
+        std::memcpy(th_was,ram()+(rec(TH_FIRST)&RR_RAM_MASK),sizeof th_was);std::memcpy(th_was_text,ram()+(rec(TH_OPTIONS)&RR_RAM_MASK),REC);
+        for(unsigned i=0;i<7;i++){
+            const unsigned from=i<4?i:i<6?TH_RANK-TH_FIRST:TT_RO-TH_FIRST,to=i<6?TH_FIRST+i:TH_OPTIONS;uint8_t w[REC];std::memcpy(w,th_was+from*REC,REC);
+            const int by=(int)(TH_STEP*i)-(int)TH_UP-20*(int)from;for(unsigned off:{38u,50u,62u,86u}){if(off>50&&(i==0||i==6))break;   // label and bar; both arrows
+                int16_t v;std::memcpy(&v,w+off,2);v=(int16_t)(v+by);std::memcpy(w+off,&v,2);}
+            if(i==4||i==5){const uint16_t id=(uint16_t)(TROPHY_LABEL+i-4);std::memcpy(w+20,&id,2);}
+            put_rec(rec(to),w);}
+        const unsigned now=lit==TT_RO?TH_OPTIONS:lit;if(now!=lit)psx_mod_write_half(TT_PAGE+4,(uint16_t)now);
+        for(unsigned i:{2u,3u,4u,5u,6u,7u,TH_OPTIONS})lit_is(i,i==now);
+        th_row=true;psx_mod_counter_add("rr.solo.thrash_rows",1);return;}
+    if(want||!th_row)return;
+    th_row=false;if(!still)return;
+    put_rec(rec(TH_OPTIONS),th_was_text);for(unsigned i=0;i<6;i++)put_rec(rec(TH_FIRST+i),th_was+i*REC);
+    const unsigned now=lit==TH_OPTIONS?TT_RO:lit;if(now!=lit)psx_mod_write_half(TT_PAGE+4,(uint16_t)now);
+    for(unsigned i=2;i<8;i++)lit_is(i,i==now);
+    psx_mod_counter_add("rr.solo.thrash_rows_back",1);
+}
 const char kDiffHelp[]="Easy: Captain bikes, calmer police. Medium: Lieutenant bikes. Hard: Grunt bikes, fierce police.";
 void tt_words_off(){
     for(int k=5;k<9;k++)str_over(over[k],0);
+    for(int k=11;k<14;k++)str_over(over[k],0);
     if(frontend())for(uint32_t a=D_WORDS;a<D_END;a++)if(byte_at(a))psx_mod_write_byte(a,0);
 }
 void tt_page_text(){
     const bool want=frontend()&&word(PAGE_PTR)==TT_PAGE&&S.mode;
-    if(want){char t[INFO_END-INFO];series_info(t,sizeof t);put_text(INFO,t,INFO_END-INFO);}
+    if(want){char t[INFO_END-INFO];series_info(t,sizeof t);if(S.mode==BIGGAME&&bg_screen!=BG_OFF)std::strcpy(t," ");put_text(INFO,t,INFO_END-INFO);}
     str_over(over[4],want?INFO:0);
     const bool wanted=want&&S.mode==WANTED&&!rrpc::netplay();
     if(wanted){put_text(D_HARD,"Hard",16);put_text(D_MEDIUM,"Medium",16);put_text(D_EASY,"Easy",16);
@@ -1978,26 +2327,45 @@ void tt_page_text(){
         if(bg_view==C.bike)std::snprintf(t,sizeof t,"Your bike: the %s. Trade-in %s. Cash %s.",b.name,money(bg_trade_in()),money(C.cash));
         else std::snprintf(t,sizeof t,"%s: %s. Cash + trade-in %s. Press X to buy.%s",b.name,money(b.price),money(C.cash+bg_trade_in()),
             C.cash+bg_trade_in()<b.price?" Not enough cash!":"");
+        if(bg_screen!=BG_OFF)std::strcpy(t," ");
         put_text(D_WORDS,t,D_END-D_WORDS);
         const uint16_t sid=(uint16_t)(1006+3*b.id);if(over[8].sid!=sid){str_over(over[8],0);over[8].sid=sid;}}
     if(frontend())str_over(over[8],shop?D_WORDS:0);
     tt_rows(wanted||brawl,wanted);
+    const bool thrash=want&&S.mode==THRASH&&!rrpc::netplay();
+    if(thrash){put_text(D_HELP,"Set traffic, cops and random riders.",112);put_text(D_LABEL,"Riders",16);put_text(D_INFO,"Weapon",16);}
+    if(frontend()){str_over(over[11],thrash?D_HELP:0);   // the game's says "or go it alone"
+        const bool under=S.mode==THRASH&&!rrpc::netplay()&&over_page();   // the page stays in the picture under Race Options and Help
+        str_over(over[12],thrash||under?D_LABEL:0);str_over(over[13],thrash||under?D_INFO:0);
+        if(thrash||under){char n[16];std::snprintf(n,sizeof n,"%d",rrpc::thrash_riders());
+            put_text(T_WEAPON,"Weapon:",16);put_text(T_WEAPON_NOW,kBgWeapon[weapon_now()],16);put_text(T_RIDERS,"Riders:",16);put_text(T_RIDERS_NOW,n,16);}}
+    thrash_rows(S.mode==THRASH&&!rrpc::netplay()&&frontend()&&(word(PAGE_PTR)==TT_PAGE||over_page()));
 }
 }
 namespace rrpc {
 // Once per host frame (rider_menu.cpp, with look_tick).
 void bg_hide();
+bool bg_starting();
 int own_bike(int rank,int kind,int sheet);
+// The race config's own copy of the bike (+0x48), made as the menus end: the race loader takes the rider's kind and models from it
+// (0x80065FEC), and a race holds only its rank's, so it is the level's bike of the owned one's kind; the bike's own numbers (speed,
+// weight, nitros: /DATA/CRUISEB3.PH and so on) are read from the owned one's file (solo_observe, 0x8006611C) and it is drawn as
+// itself (own_bike). Before (30 Dec) a race ran on a stock bike of the level's rank, at times of the other kind.
+void bg_race_bike(uint32_t cfg,bool loading){
+    const int id=kBgBikes[C.bike].id;const uint32_t like=(uint32_t)(id-(id%3)+bg_rank());
+    if(!loading||!range(cfg,0x4C)||word(cfg+0x48)>=18||word(cfg+0x48)==like)return;
+    psx_mod_write_word(cfg+0x48,like);psx_mod_counter_add("rr.solo.big_race_bike",1);}
 void solo_tick(){
     if(rrpc::netplay())return;
-    if(frontend()){if(kWantedShown||kBrawlShown||kRowMode==BIGGAME)solo_page();
+    if(frontend()){if(kWantedShown||kBrawlShown||kThrashShown||kRowMode==BIGGAME)solo_page();
         const uint32_t page=word(PAGE_PTR);
-        if(page==TT_PAGE&&pending){tt_save();tt_saved.all=pending==BIGGAME;start(pending);pending=NONE;}
+        if(page==TT_PAGE&&pending){tt_save();rrpc::demo_forget();   // a beta course raced in Time Trial before this: its records out of the slot, and not picked here
+            tt_saved.all=pending==BIGGAME||pending==THRASH;start(pending);if(pending==THRASH)thrash_put();pending=NONE;}
         else if(page!=SOLO_PAGE&&page!=TT_PAGE&&pending)pending=NONE;
         else if(pending&&page==SOLO_PAGE&&(!on_ours()||half(SOLO_PAGE+4)<ROW_MORE||GetTickCount64()-pending_at>1500))pending=NONE;   // the press came to nothing
         hold_tt_page();
         if(page!=TT_PAGE)bg_masks(false);}
-    else{rows_raced=true;for(auto&o:over)o.on=false;bg_hide();}   // a race: its own string table (the block may hold its leftovers)
+    else{rows_raced=true;for(auto&o:over)o.on=false;bg_hide();solo_pic.store(0);}   // a race: its own string table (the block may hold its leftovers)
     static bool bg_ran=false;if(frontend())bg_ran=false;
     // Big Game: the bike you own is the one raced (the game sets the rank's own again while the race loads).
     if(S.mode==BIGGAME&&C.bike>=0&&!frontend()){const uint32_t cfg=word(CFG);const int f=range(cfg,4)?byte_at(cfg):0;
@@ -2007,14 +2375,17 @@ void solo_tick(){
         // Drawn as itself too: a race holds only its rank's bikes (rider_enhancements.cpp).
         const int id=kBgBikes[C.bike].id,kind=id>=9?1:0,in_kind=id-9*kind;
         if((f==1||f==3)&&word(cfg+0x30)==1&&in_kind%3!=bg_rank())own_bike(in_kind%3,kind,in_kind/3);
-        if(f!=1&&f!=6&&(f!=3||!bg_ran)&&byte_at(P1_BIKE)!=kBgBikes[C.bike].id){psx_mod_write_byte(P1_BIKE,(uint8_t)kBgBikes[C.bike].id);psx_mod_counter_add("rr.solo.big_bike_held",1);}}
+        if(f!=1&&f!=6&&(f!=3||!bg_ran)&&byte_at(P1_BIKE)!=kBgBikes[C.bike].id){psx_mod_write_byte(P1_BIKE,(uint8_t)kBgBikes[C.bike].id);psx_mod_counter_add("rr.solo.big_bike_held",1);}
+        bg_race_bike(cfg,f!=1&&f!=6&&(f!=3||!bg_ran));}
+    else if(S.mode==BIGGAME&&C.bike>=0)bg_race_bike(word(CFG),bg_starting());
     // Big Game is a race of its own kind (owner, 19 Dec: "this is its own mode so can't take from time trial"):
     // the game's plain pack race, kBgRace, set while the race loads in place of the Time Trial bit the page sends.
-    if(S.mode==BIGGAME&&!frontend()){const uint32_t cfg=word(CFG);const int f=range(cfg,0x44)?byte_at(cfg):-1;
+    // Thrash is the same kind of race (27 Dec).
+    if(pack_mode()&&!frontend()){const uint32_t cfg=word(CFG);const int f=range(cfg,0x44)?byte_at(cfg):-1;
         if(f>=0&&f!=1&&f!=6&&byte_at(cfg+4)==4&&word(cfg+0x30)==1){psx_mod_write_byte(cfg+4,kBgRace);psx_mod_counter_add("rr.solo.big_race_kind",1);}}
     // Back in the menus it reads Time Trial again, as the page sent it, with Time Trial's "no time" (99999999) as
     // Player 1's time: a Big Game race is never a course record (its 0 for a wreck opened the Trophy Room).
-    else if(S.mode==BIGGAME&&frontend()){const uint32_t cfg=word(CFG);if(range(cfg,0x44)&&byte_at(cfg+4)==kBgRace){psx_mod_write_byte(cfg+4,4);psx_mod_write_word(0x800D81D8,99999999u);psx_mod_counter_add("rr.solo.big_race_kind_back",1);}}
+    else if(pack_mode()&&frontend()){const uint32_t cfg=word(CFG);if(range(cfg,0x44)&&byte_at(cfg+4)==kBgRace){psx_mod_write_byte(cfg+4,4);psx_mod_write_word(0x800D81D8,99999999u);psx_mod_counter_add("rr.solo.big_race_kind_back",1);}}
     // The Gauntlet: its id replaces the shown course's once the frontend has copied that into the race config
     // (polled every frame, frontend or not, as demo_courses.cpp does).
     if(S.mode==BIGGAME&&C.bike>=0&&bg_course()==kBgGauntlet){const uint32_t cfg=word(CFG);
@@ -2027,7 +2398,7 @@ void solo_tick(){
 const char*solo_title(){
     if(!frontend())return nullptr;const uint32_t page=word(PAGE_PTR);
     if(page==SOLO_PAGE&&ours&&sub)return "MORE MODES:";
-    if(page==TT_PAGE&&S.mode)return S.mode==CHAMP?"CHAMPIONSHIP:":S.mode==BRAWL?"BRAWL:":S.mode==BIGGAME?"BIG GAME:":"WANTED:";
+    if(page==TT_PAGE&&S.mode)return S.mode==CHAMP?"CHAMPIONSHIP:":S.mode==BRAWL?"BRAWL:":S.mode==BIGGAME?"BIG GAME:":S.mode==THRASH?"THRASH:":"WANTED:";
     return nullptr;
 }
 // Player 1's pad. Solo page: Cross on More Modes opens the sub-menu (the game does not see it);
@@ -2054,6 +2425,22 @@ struct BgDrive{int photo_wait=20,hold=0,wait=0,tries=0,race=0,last_want=-2,was=0
 void bg_hide(){if(!bg_screen)return;bg_screen=BG_OFF;bgd=BgDrive{};bg_msg[0]=0;bg_publish();psx_mod_counter_add("rr.solo.big_page_gone",1);}
 int bg_rank_of(int id){return id<6?id%3:(id-9)%3;}
 bool bg_starting(){return bgd.race==2&&GetTickCount64()-bgd.race_at<15000;}
+void bg_gear_buy(int w){
+    static uint64_t bought_at=0;const uint64_t now=GetTickCount64();const bool nitro=w==kBgNitro,own=!nitro&&(bg_arms()>>w&1);
+    if(own&&now-bought_at<700)return;   // a second tap on Buy does not supercharge it too
+    const BgDeal d=bg_deal(w,bg_arms(),C.charge,C.nitros,C.cash,C.bike);
+    if(!d.can){
+        if(d.price&&C.bike<0)std::snprintf(bg_msg,sizeof bg_msg,"Buy a bike first: the Bike Shop has twelve.");
+        else if(d.price)std::snprintf(bg_msg,sizeof bg_msg,"Not enough cash for %s%s.",nitro?"a nitro":own?"a supercharge":"the ",nitro||own?"":kBgWeapon[w]);
+        else std::snprintf(bg_msg,sizeof bg_msg,nitro?C.nitros?"That's 8 for your next race, the most it takes.":"Your bike brings 8 to every race already, the most it takes.":w==8?"The Mace can't be supercharged.":"That's fully charged. Use some of its super hits first.");
+        psx_mod_counter_add("rr.solo.big_gear_no",1);return;}
+    C.cash-=d.price;C.gear+=d.price;
+    if(nitro){C.nitros++;const int own_=bg_free_nitros(C.bike);if(own_)std::snprintf(bg_msg,sizeof bg_msg,"Sold! %d in your next race: %d bought and your bike's %d.",C.nitros+own_,C.nitros,own_);
+        else std::snprintf(bg_msg,sizeof bg_msg,"Sold! You have %d nitro%s for your next race.",C.nitros,C.nitros==1?"":"s");}
+    else if(!own){C.arms|=1u<<w;bought_at=now;std::snprintf(bg_msg,sizeof bg_msg,"Sold! You carry the %s now.",kBgWeapon[w]);}
+    else{C.charge+=(uint32_t)kBgSuperHits<<(4*w);if(w==C.weapon)C.armed=true;   // the starting weapon stays the one it is on
+        std::snprintf(bg_msg,sizeof bg_msg,"Supercharged! The next %d hits with the %s do triple damage.",bg_hits(C.charge,w),kBgWeapon[w]);}
+    bg_save();psx_mod_counter_add("rr.solo.big_gear_bought",1);}
 uint16_t bg_pad(uint16_t buttons,uint16_t pressed){
     constexpr uint16_t CROSS=1<<14,START=1<<3,CIRCLE=1<<13,TRIANGLE=1<<12,LEFT=1<<7,RIGHT=1<<5,UP=1<<4,DOWN=1<<6;
     if(bg_fonts_state.load()==0)bg_load_fonts();
@@ -2064,14 +2451,14 @@ uint16_t bg_pad(uint16_t buttons,uint16_t pressed){
     const bool tick=bgd.frame!=s_frame_count;bgd.frame=s_frame_count;   // once a game frame
     if(bgd.gone){uint16_t out=0xFFFF;if(bgd.hold>0){out&=(uint16_t)~bgd.btn;if(tick)bgd.hold--;}else if(bgd.wait>0){if(tick)bgd.wait--;}else{bgd.btn=TRIANGLE;bgd.hold=kBgHold;bgd.wait=kBgGap;psx_mod_counter_add("rr.solo.big_leave_again",1);}return out;}
     const auto ord=bg_order();
-    const int was_focus=bg_focus,was_pick=bg_pick,was_sel=bg_sel,was_weapon=C.weapon,was_screen=bg_screen;
+    const int was_focus=bg_focus,was_pick=bg_pick,was_sel=bg_sel,was_gear=bg_gear,was_weapon=C.weapon,was_screen=bg_screen;
     if(!bgd.race&&!bgd.leave){
         if(bg_screen==BG_CAREER&&bg_ask){   // Start over? No is lit first, and anything but Yes keeps the run
             if(pressed&(LEFT|RIGHT)){bg_ask=3-bg_ask;rrpc::menu_move_sound();}
             else if((pressed&(CROSS|START))&&bg_ask==2){bg_new();bg_ask=0;bg_focus=0;bg_pick=0;bg_view=0;bgd.tries=0;std::snprintf(bg_msg,sizeof bg_msg,"New run. You have %s: the Bike Shop is the place to start.",money(C.cash));psx_mod_counter_add("rr.solo.big_reset",1);}
             else if(pressed&(CROSS|START|CIRCLE|TRIANGLE|UP|DOWN)){bg_ask=0;std::snprintf(bg_msg,sizeof bg_msg,"Nothing changed. Your run is still here.");}}
         else if(bg_screen==BG_CAREER){const int n=bg_count(C.level);
-            if(pressed&UP)bg_focus=(bg_focus+kBgRows-1)%kBgRows;if(pressed&DOWN)bg_focus=(bg_focus+1)%kBgRows;   // race, weapon, record, shop, leave, start over
+            if(pressed&UP)bg_focus=(bg_focus+kBgRows-1)%kBgRows;if(pressed&DOWN)bg_focus=(bg_focus+1)%kBgRows;   // race, weapon, record, bike shop, weapon shop, leave, start over
             if(bg_focus==0&&(pressed&RIGHT))bg_pick=(bg_pick+1)%n;if(bg_focus==0&&(pressed&LEFT))bg_pick=(bg_pick+n-1)%n;
             if(bg_focus==1&&(pressed&(LEFT|RIGHT|CROSS))){if(!C.armed){C.weapon=(C.weapon+((pressed&LEFT)?9:1))%10;bg_save();psx_mod_counter_add("rr.solo.big_weapon_pick",1);}}
             if(pressed&(CROSS|START)){
@@ -2081,8 +2468,9 @@ uint16_t bg_pad(uint16_t buttons,uint16_t pressed){
                 else if(bg_focus==0){if(C.bike<0)std::snprintf(bg_msg,sizeof bg_msg,"Buy a bike first: the Bike Shop has twelve.");else{bgd.race=1;psx_mod_counter_add("rr.solo.big_race",1);}}
                 else if(bg_focus==1){}
                 else if(bg_focus==2){bg_screen=BG_RECORD;psx_mod_counter_add("rr.solo.big_record",1);}
-                else if(bg_focus==3){bg_screen=BG_SHOP;bg_sel=0;for(int k=0;k<12;k++)if(ord[k]==C.bike)bg_sel=k;}
-                else if(bg_focus==5){bg_ask=1;std::snprintf(bg_msg,sizeof bg_msg,"Start over? This wipes your cash, bike and wins.");}
+                else if(bg_focus==3){bg_screen=BG_SHOP;bg_msg[0]=0;bg_sel=0;for(int k=0;k<12;k++)if(ord[k]==C.bike)bg_sel=k;}
+                else if(bg_focus==4){bg_screen=BG_GEAR;bg_msg[0]=0;bg_gear=0;psx_mod_counter_add("rr.solo.big_gear",1);}
+                else if(bg_focus==6){bg_ask=1;std::snprintf(bg_msg,sizeof bg_msg,"Start over? This wipes your cash, bike, weapons and wins.");}
                 else bgd.leave=true;}
             else if(pressed&(CIRCLE|TRIANGLE))bgd.leave=true;}
         else if(bg_screen==BG_INTRO){   // the welcome: two titles on black, then the Big Game page; any button skips it
@@ -2094,16 +2482,22 @@ uint16_t bg_pad(uint16_t buttons,uint16_t pressed){
                 C.finale_seen=true;bg_fin_t0=now-600000;bg_save();bgd.leave=true;bg_to_main=true;psx_mod_counter_add("rr.solo.big_finale_done",1);}}
         else if(bg_screen==BG_RECORD){
             if(pressed&(CROSS|START|CIRCLE|TRIANGLE))bg_screen=BG_CAREER;}
+        else if(bg_screen==BG_GEAR){
+            if(pressed&UP)bg_gear=(bg_gear+8)%10;if(pressed&DOWN)bg_gear=(bg_gear+2)%10;
+            if((pressed&LEFT)&&bg_gear%2)bg_gear--;if((pressed&RIGHT)&&!(bg_gear%2))bg_gear++;
+            if(pressed&(CROSS|START))bg_gear_buy(kBgGear[bg_gear]);
+            else if(pressed&(CIRCLE|TRIANGLE))bg_screen=BG_CAREER;}
         else{
             if(pressed&UP)bg_sel=(bg_sel+10)%12;if(pressed&DOWN)bg_sel=(bg_sel+2)%12;
             if((pressed&LEFT)&&bg_sel%2)bg_sel--;if((pressed&RIGHT)&&!(bg_sel%2))bg_sel++;
             if(pressed&(CROSS|START)){const int i=ord[bg_sel];
                 if(i==C.bike)std::snprintf(bg_msg,sizeof bg_msg,"That's already your bike.");
                 else{const int cost=kBgBikes[i].price-bg_trade_in();
-                    if(C.cash>=cost){C.cash-=cost;C.bike=i;C.wrecks=0;C.bikes++;C.spent+=std::max(0,cost);bg_save();std::snprintf(bg_msg,sizeof bg_msg,"Sold! The %s is yours.",kBgBikes[i].name);psx_mod_counter_add("rr.solo.big_bought",1);}
+                    if(C.cash>=cost){C.cash-=cost;C.bike=i;C.wrecks=0;C.bikes++;C.spent+=std::max(0,cost);bg_save();const int over=bg_nitros_back();std::snprintf(bg_msg,sizeof bg_msg,"Sold! The %s is yours.",kBgBikes[i].name);psx_mod_counter_add("rr.solo.big_bought",1);
+                        if(over){char t[120];std::snprintf(t,sizeof t," It brings %d nitros of its own, so %d of yours %s sold back for %s.",bg_free_nitros(i),over,over==1?"is":"are",money(over*kBgNitroPrice));std::strncat(bg_msg,t,sizeof bg_msg-std::strlen(bg_msg)-1);bg_save();}}
                     else{std::snprintf(bg_msg,sizeof bg_msg,"Not enough cash for the %s.",kBgBikes[i].name);psx_mod_counter_add("rr.solo.big_short",1);}}}
             else if(pressed&(CIRCLE|TRIANGLE))bg_screen=BG_CAREER;}}
-    if(was_screen==bg_screen&&bg_screen!=BG_INTRO&&(bg_focus!=was_focus||bg_pick!=was_pick||bg_sel!=was_sel||C.weapon!=was_weapon))rrpc::menu_move_sound();
+    if(was_screen==bg_screen&&bg_screen!=BG_INTRO&&(bg_focus!=was_focus||bg_pick!=was_pick||bg_sel!=was_sel||bg_gear!=was_gear||C.weapon!=was_weapon))rrpc::menu_move_sound();
     // What the game's page should show: the bike in the photo (its rank first), or for the race the level's rank.
     const int lit=half(TT_PAGE+4),rank=byte_at(RANK_DESC+3),cur=byte_at(P1_BIKE);
     int want_bike=bg_screen==BG_SHOP?kBgBikes[ord[bg_sel]].id:C.bike>=0?kBgBikes[C.bike].id:-1;
@@ -2140,9 +2534,11 @@ bool solo_mouse_rows(MouseRows&m){
     if(bg_screen==BG_OFF||bgd.race||bgd.leave||bgd.gone){m.current=-2;return true;}   // a second click is dropped: it would open Big Game again, or start the race
     if(!b.ww)return true;
     auto add=[&](double x,double y,double w,double h,int id){if(m.count<16)m.row[m.count++]={(int)(b.ox+x*b.s),(int)(b.oy+y*b.s),(int)(w*b.s),(int)(h*b.s),id};};
-    if(bg_screen==BG_CAREER){m.current=bg_focus;for(int i=0;i<(bg_ask?5:kBgRows);i++)add(b.RX,kBgRowY+i*kBgRowP,b.RW,kBgRowH,i);   // as bg_draw_career
-        if(bg_ask){m.count=0;m.current=bg_ask==2?40:41;const double y=kBgRowY+5*kBgRowP;add(b.RX+b.RW-kBgYes,y,kBgAskW,kBgRowH,40);add(b.RX+b.RW-kBgNo,y,kBgAskW,kBgRowH,41);return true;}
-        const int n=bg_count(C.level);const double rh=bg_row_h(n);for(int i=0;i<n;i++)add(b.P+12,378+i*rh,b.PW-22,rh-2,20+i);}
+    if(bg_screen==BG_CAREER){m.current=bg_focus;for(int i=0;i<(bg_ask?6:kBgRows);i++)add(b.RX,kBgRowY+i*kBgRowP,b.RW,kBgRowH,i);   // as bg_draw_career
+        if(bg_ask){m.count=0;m.current=bg_ask==2?40:41;const double y=kBgRowY+6*kBgRowP;add(b.RX+b.RW-kBgYes,y,kBgAskW,kBgRowH,40);add(b.RX+b.RW-kBgNo,y,kBgAskW,kBgRowH,41);return true;}
+        const int n=bg_count(C.level);const double rh=bg_row_h(n);for(int i=0;i<n;i++)add(b.P+12,kBgCourseY+i*rh,b.PW-22,rh-2,20+i);}
+    else if(bg_screen==BG_GEAR){m.current=bg_gear;const double CW=(b.RX-24-62-12)/2,CR=b.RX+22+(b.RW-44)*0.5+26;   // as bg_draw_gear
+        for(int k=0;k<10;k++)add(62+(k%2)*(CW+12),88+(k/2)*kGearP,CW,kGearH,k);add(CR,252,b.RX+b.RW-22-CR,42,12);}
     else if(bg_screen==BG_SHOP){m.current=bg_sel;const double CW=(b.RX-24-62-12)/2,CWL=(b.RW-44)*0.5,CR=b.RX+22+CWL+26;   // as bg_draw_shop
         for(int k=0;k<12;k++)add(62+(k%2)*(CW+12),88+(k/2)*92,CW,80,k);add(CR,252,b.RX+b.RW-22-CR,42,12);}
     return true;
@@ -2153,7 +2549,7 @@ bool solo_mouse(int id,bool click){
         if(id>=20&&!click)return false;
         if(f!=bg_focus||(id>=20&&id-20!=bg_pick)){bg_focus=f;if(id>=20)bg_pick=id-20;rrpc::menu_move_sound();bg_publish();}
         return click&&id<20;}
-    if(bg_screen==BG_SHOP&&click){if(id==12)return true;if(id!=bg_sel){bg_sel=id;rrpc::menu_move_sound();bg_publish();}}   // a bike is shown; only the button buys
+    if((bg_screen==BG_SHOP||bg_screen==BG_GEAR)&&click){int&at=bg_screen==BG_GEAR?bg_gear:bg_sel;if(id==12)return true;if(id!=at){at=id;rrpc::menu_move_sound();bg_publish();}}   // a bike is shown; only the button buys
     return false;
 }
 uint16_t solo_pad(uint16_t buttons){
@@ -2182,13 +2578,28 @@ uint16_t solo_pad(uint16_t buttons){
         // A button held on a Big Game page stays from the game until it is released: Save and Leave's Cross was still down
         // when the Solo page came up (a few frames later) and went straight back in, to a dead Time Trial page (owner, 16 Dec).
         if(S.mode==BIGGAME&&!rrpc::netplay()&&bg_fonts_state.load()!=2){mask|=(uint16_t)(~buttons&(CROSS|START|CIRCLE|TRIANGLE));return bg_pad(buttons,pressed);}
-        if((lit==3&&S.mode==CHAMP)||(lit==5&&S.mode!=BRAWL))lock=LEFT|RIGHT;   // Rank (Championship), Course: the series' own; Wanted's Rank is its difficulty
+        if((lit==3&&S.mode==CHAMP)||(lit==5&&S.mode!=BRAWL&&S.mode!=THRASH))lock=LEFT|RIGHT;   // Rank (Championship), Course: the series' own; Wanted's Rank is its difficulty
+        if(S.mode==THRASH&&(lit==TH_RIDERS||lit==TH_WEAPON)&&!rrpc::netplay()&&th_row){lock=LEFT|RIGHT|CROSS;   // ours (copies of the Rank row)
+            if(pressed&(LEFT|RIGHT|CROSS))(lit==TH_RIDERS?field_step:weapon_step)(pressed&LEFT?-1:1);}
         if(S.over&&lit==2&&(pressed&(CROSS|START))){const int m=S.mode;start(m);}}
     return (uint16_t)(buttons|mask|lock);   // buttons are active low: set bits read as released
+}
+// Thrash's page says its weapon and its riders under Rank, Course and Bike, in the same words' place and look: the game's
+// three lines sit a little closer, and the two of ours are drawn by the same call (0x8002CDC8) as the last one comes.
+void thrash_info(CPUState*c){
+    static bool inside=false;if(inside||S.mode!=THRASH||rrpc::netplay()||!frontend()||(word(PAGE_PTR)!=TT_PAGE&&!over_page()))return;
+    if(!th_info_row(half(TT_PAGE+4)))return;   // the rows with those lines beside them
+    const int x=(int16_t)c->gpr[6],y=(int16_t)c->gpr[7];if((x!=235&&x!=330)||(y!=46&&y!=60&&y!=74)||!byte_at(T_WEAPON))return;
+    constexpr int kTop=42,kLine=13;c->gpr[7]=(uint32_t)(kTop+(y-46)/14*kLine);
+    if(x!=330||y!=74)return;
+    inside=true;const uint32_t text[2][2]={{T_WEAPON,T_WEAPON_NOW},{T_RIDERS,T_RIDERS_NOW}};
+    for(int i=0;i<2;i++)for(int k=0;k<2;k++)psx_mod_call_guest_uncharged(c,0x8002CDC8u,c->gpr[31],c->gpr[4],text[i][k],k?330:235,(uint32_t)(kTop+(3+i)*kLine),0,nullptr);
+    inside=false;
 }
 // The text draw (__wrap_func_8002CDC8): the Time Trial page's course name, kept for the series.
 bool same_word(const char*a,const char*b){for(;*a&&*b;a++,b++)if(((*a|0x20)&0xFF)!=(*b|0x20))return false;return !*a&&!*b;}
 void solo_text(CPUState*c){
+    if(c)thrash_info(c);
     // Wanted's page: the rank names as the difficulty (tt_page_text).
     if(c&&S.mode==WANTED&&frontend()&&word(PAGE_PTR)==TT_PAGE&&!rrpc::netplay()){const char*t=guest_text(c->gpr[5]);
         static const char*const kRank[3]={"grunt","lieutenant","captain"};static const uint32_t kTo[3]={D_HARD,D_MEDIUM,D_EASY},kToUp[3]={D_HARD_UP,D_MEDIUM_UP,D_EASY_UP};
@@ -2196,11 +2607,25 @@ void solo_text(CPUState*c){
 }
 // Wanted is running: the AI riders ride as police (rider_enhancements.cpp police_apply / names).
 bool wanted_police(){return S.mode==WANTED&&!S.over;}
+// A Thrash race: Race Options' Random riders works in it as in Time Trial (rider_enhancements.cpp).
+bool thrash_race(){return S.mode==THRASH;}
+// Quick resume (quick_resume.cpp): not in Time Trial, and a slot is only for the mode it was saved in (Big Game: the level too),
+// so nothing one mode gives or counts reaches another.
+bool time_trial(){const uint32_t cfg=word(CFG);return !S.mode&&range(cfg,0x44)&&byte_at(cfg+4)==4;}
+int solo_mode(){return S.mode==BIGGAME?S.mode+10*(1+C.level):S.mode;}
+void solo_loaded(int kos,int races){slot_kos=kos;slot_races=races;loaded_race=true;}
+int solo_races(){return S.mode==BIGGAME?C.races:0;}
+int solo_bike(){return S.mode==BIGGAME?C.bike:-1;}
+int solo_kos(){return S.mode==BIGGAME&&bg_ko_base>=0?(uint8_t)(byte_at(P1_TAKEDOWNS)-bg_ko_base):0;}
+// The riders of Thrash's next race (thrash_field.cpp).
+int thrash_riders(){static const int test=[]{const char*e=std::getenv("RR_RIDERS");return e?std::atoi(e):0;}();return test?test:kFields[field_pick()];}
 // Watched PC 0x800B9574 (rider_enhancements.cpp): Wanted has no finish line. v0 is Player 1's
 // "done" bit as the race overlay is about to OR it in; a0 the race record. Done while not out
 // (status +0x27 under 248) means the line was crossed: cleared, so the run goes on.
 void solo_observe(uint32_t pc,CPUState*c){
     if(pc==0x8005E848u){hud_enter();return;}
+    // The race loader is about to name the file with a bike's numbers (a1: the bike's id, s6 bit 0: Player 1): Big Game's owned bike.
+    if(pc==0x8006611Cu){if(c&&S.mode==BIGGAME&&C.bike>=0&&!rrpc::netplay()&&(c->gpr[22]&1)&&c->gpr[5]<18){c->gpr[5]=(uint32_t)kBgBikes[C.bike].id;psx_mod_counter_add("rr.solo.big_own_numbers",1);}return;}
     if(pc!=0x800B9574u||!c||!hud_wanted()||c->gpr[2]==0)return;
     const uint32_t rec=c->gpr[4];if(!range(rec,0x30)||rec!=word(word(RIDERS)+0x43C))return;   // Player 1's record only
     if(byte_at(rec+0x27)>=248)return;
@@ -2209,10 +2634,10 @@ void solo_observe(uint32_t pc,CPUState*c){
 // The render thread (native_ui.cpp rr_ui_preview): nothing of ours is drawn over the game now.
 int solo_overlay(int ww,int wh,const uint32_t**pixels,int*w,int*h,int*x,int*y,int*dw,int*dh){
     if(bg_overlay(ww,wh,pixels,w,h,x,y,dw,dh))return 1;
-    if(!solo_big_pic.load()||rr_ui_in_race()||ww<=0||wh<=0)return 0;
-    // The head-to-head still, filling the slot at twice its size, centred (as native_ui.cpp load_art fills it).
-    static std::vector<uint32_t>pic;
-    if(pic.empty()){const RrArt*a=rr_art_get(RR_ART_SKULLS);if(!a||!a->pixels||a->w<16||a->h<16)return 0;pic.resize(512*224);
+    const int which=solo_pic.load();if(!which||rr_ui_in_race()||ww<=0||wh<=0)return 0;
+    // The still, filling the slot at twice its size, centred (as native_ui.cpp load_art fills it).
+    static std::vector<uint32_t>pics[2];std::vector<uint32_t>&pic=pics[which==2];
+    if(pic.empty()){const RrArt*a=rr_art_get(which==2?RR_ART_GANG:RR_ART_SKULLS);if(!a||!a->pixels||a->w<16||a->h<16)return 0;pic.resize(512*224);
         const double sc=std::max(512.0/a->w,224.0/a->h),ox=(a->w-512/sc)/2,oy=(a->h-224/sc)/2;
         for(int yy=0;yy<224;yy++)for(int xx=0;xx<512;xx++){const unsigned sx=std::min(a->w-1,(unsigned)(ox+(xx+0.5)/sc)),sy=std::min(a->h-1,(unsigned)(oy+(yy+0.5)/sc));
             pic[(size_t)yy*512+xx]=0xFF000000u|a->pixels[(size_t)sy*a->w+sx];}}

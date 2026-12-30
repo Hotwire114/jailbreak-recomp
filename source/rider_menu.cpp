@@ -23,6 +23,7 @@
 #include "online_screen.h"
 #include "jailbreak_you.h"
 #include "owner_assets.h"
+#include "ram_range.h"
 #include <SDL3/SDL.h>
 #include <cstdint>
 #include <cstring>
@@ -77,26 +78,26 @@ bool main_rows,quit_row,online_row,profile_row,main_hold,quit_yes;uint16_t main_
 const unsigned quit_help=label_offset+8*32,online_help=quit_help+4*32,profile_help=online_help+4*32;   // the Quit / Online / Profile rows' description lines (4 x 32, in the borrowed span)
 uint64_t pending_text_tick;
 const char alphabet[]=" ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'-_.";
-bool ram(uint32_t p,uint32_t n){uint32_t o=p&0x1fffffff;return (p<0x200000u||(p>=0x80000000u&&p<0x80200000u)||(p>=0xa0000000u&&p<0xa0200000u))&&o<=0x200000u&&n<=0x200000u-o;}
+bool ram(uint32_t p,uint32_t n){uint32_t o=p&0x1fffffff;return (p<RR_RAM_SIZE||(p>=0x80000000u&&p<RR_RAM_TOP)||(p>=0xa0000000u&&p<0xa0000000u+RR_RAM_SIZE))&&o<=RR_RAM_SIZE&&n<=RR_RAM_SIZE-o;}
 bool paused(){return last_pause&&SDL_GetTicks()-last_pause<250;}
 bool main_context();
 uint32_t word(uint32_t);
-bool main_menu(){uint32_t cfg=word(0x8005B2F8);bool racing=cfg>=0x80010000&&ram(cfg,0x40)&&memory_get_ram_ptr()[cfg&0x1fffff]==1;return last_main&&main_context()&&!racing;}
+bool main_menu(){uint32_t cfg=word(0x8005B2F8);bool racing=cfg>=0x80010000&&ram(cfg,0x40)&&memory_get_ram_ptr()[cfg&RR_RAM_MASK]==1;return last_main&&main_context()&&!racing;}
 // Online the PC menu stays closed: it writes menu tables, borrowed text and
 // pad 1 / 2 states from this PC's keys and clock (netplay_session.cpp).
 bool available(){
     if(rrpc::netplay())return false;
-    if(borrowed_active&&std::memcmp(memory_get_ram_ptr()+(borrowed&0x1fffff),borrowed_current,256))return false;
+    if(borrowed_active&&std::memcmp(memory_get_ram_ptr()+(borrowed&RR_RAM_MASK),borrowed_current,256))return false;
     if(expanded_active&&(word(0x800990C4)!=expanded||(word(0x800990BC)&0xffff)!=expanded_count))return false;
     return page_kind==2?paused():main_menu();
 }
-bool racing(){uint32_t cfg=word(0x8005B2F8);return cfg>=0x80010000&&ram(cfg,0x40)&&memory_get_ram_ptr()[cfg&0x1fffff]==1;}
+bool racing(){uint32_t cfg=word(0x8005B2F8);return cfg>=0x80010000&&ram(cfg,0x40)&&memory_get_ram_ptr()[cfg&RR_RAM_MASK]==1;}
 bool jukebox_context(){return word(0x8009C5C8)==0x80099244&&word(0x8009C5B8)==1&&word(0x8009C5BC)==3&&word(0x80099254)==0x800972DC&&(word(0x8009924C)&0xffff)==8;}
-uint32_t word(uint32_t p){auto*r=memory_get_ram_ptr()+(p&0x1fffff);return r[0]|(uint32_t)r[1]<<8|(uint32_t)r[2]<<16|(uint32_t)r[3]<<24;}
+uint32_t word(uint32_t p){auto*r=memory_get_ram_ptr()+(p&RR_RAM_MASK);return r[0]|(uint32_t)r[1]<<8|(uint32_t)r[2]<<16|(uint32_t)r[3]<<24;}
 uint16_t main_selection(){return (uint16_t)word(0x800990B8);}
 bool main_context(){return word(0x8009C5C8)==0x800990B4&&word(0x8009C5B8)==1&&word(0x8009C5BC)==3;}
 bool layout(bool flat){
-    if(!flat){if(expanded_active&&main_context()&&word(0x800990C4)==expanded&&(word(0x800990BC)&0xffff)==expanded_count){std::memcpy(memory_get_ram_ptr()+(expanded&0x1fffff),expanded_original,sizeof expanded_original);psx_mod_write_word(0x800990C4,original_table);psx_mod_write_word(0x800990BC,original_count);psx_mod_write_half(0x800990BA,original_last);}expanded_active=false;return true;}
+    if(!flat){if(expanded_active&&main_context()&&word(0x800990C4)==expanded&&(word(0x800990BC)&0xffff)==expanded_count){std::memcpy(memory_get_ram_ptr()+(expanded&RR_RAM_MASK),expanded_original,sizeof expanded_original);psx_mod_write_word(0x800990C4,original_table);psx_mod_write_word(0x800990BC,original_count);psx_mod_write_half(0x800990BA,original_last);}expanded_active=false;return true;}
     if(expanded_active&&word(0x800990C4)==expanded)return true;
     if(!main_context()||word(0x8009C5BC)!=3)return false;
     original_table=word(0x800990C4);original_count=word(0x800990BC);original_last=(uint16_t)(word(0x800990B8)>>16);
@@ -104,7 +105,7 @@ bool layout(bool flat){
     // Borrow the root table and the following hidden menu table only while
     // PC pages consume input. Back up the complete span, including text.
     // This avoids changing snapshot memory layout or allocating guest memory.
-    expanded=original_table;std::memcpy(expanded_original,memory_get_ram_ptr()+(expanded&0x1fffff),sizeof expanded_original);
+    expanded=original_table;std::memcpy(expanded_original,memory_get_ram_ptr()+(expanded&RR_RAM_MASK),sizeof expanded_original);
     for(unsigned i=0;i<expanded_count;i++){
         // Rows 0-2 keep the game's own Solo / Multiplayer / Options records (the
         // main menu's Quit row needs them as they are); the extra rows copy Solo.
@@ -135,13 +136,19 @@ bool layout(bool flat){
 int ach_index,ach_top;bool ach_confirm;
 // Display (7) groups the launcher's way: Screen (17), Picture (15), the draw
 // distance (Detail) and Effects (16).
-int page_count(){return page_kind==13?6:page_kind==0||page_kind==7||page_kind==17?4:page_kind==5||page_kind==14?8:page_kind==11?3:page_kind==15?6:page_kind==16?5:3;}
+#ifdef _WIN32
+enum{SCREEN_ROWS=5};   // Screen: HDR last
+#else
+enum{SCREEN_ROWS=4};
+#endif
+int page_count(){return page_kind==17?SCREEN_ROWS:page_kind==13?6:page_kind==0||page_kind==7?4:page_kind==5||page_kind==14?8:page_kind==11?3:page_kind==15?6:page_kind==16?5:3;}
+extern "C" int rr_hdr_screen(void);   // hdr_output.cpp: hdr_screen.h's states
 int parent_kind(int k){return k==1||k==10||k==14?18:k==2?2:k==15||k==16||k==17?7:0;}
 int row_in_parent(int k){return k==10||k==15||k==5?1:k==14||k==6?2:k==11||k==16?3:0;}
 // change_graphics items (pc_services.h) of the Display rows; -1: HD UI / HUD labels
 // (rider options), -2: opens a page.
 static int display_item(int kind,int r){
-    if(kind==17){const int s[]={0,2,4,5};return s[r&3];}
+    if(kind==17){const int s[]={0,2,4,5,14};return s[r>=0&&r<SCREEN_ROWS?r:0];}
     if(kind==15){const int p[]={1,3,6,7,-1,-1};return r<6?p[r]:-1;}
     if(kind==16)return r<4?9+r:13;
     return r==2?8:-2;
@@ -203,17 +210,17 @@ void main_records(){
 // menu, or is about to on this press).
 void main_drop(){
     if(expanded_active&&word(0x800990C4)==expanded&&(word(0x800990BC)&0xffff)==expanded_count){
-        std::memcpy(memory_get_ram_ptr()+(expanded&0x1fffff),expanded_original,sizeof expanded_original);
+        std::memcpy(memory_get_ram_ptr()+(expanded&RR_RAM_MASK),expanded_original,sizeof expanded_original);
         psx_mod_write_word(0x800990C4,original_table);psx_mod_write_word(0x800990BC,original_count);psx_mod_write_half(0x800990BA,original_last);
         psx_mod_counter_add("rr.menu.main_rows_dropped",1);
     }
     expanded_active=false;main_rows=false;quit_row=online_row=profile_row=false;
 }
 void sync_selection(){if(menu_open&&page_kind!=2&&main_context())psx_mod_write_half(0x800990B8,(uint16_t)(row?4:2));}
-void release_text(){if(borrowed_active){auto*r=memory_get_ram_ptr()+(borrowed&0x1fffff);if(!std::memcmp(r,borrowed_current,256))std::memcpy(r,borrowed_original,256);borrowed_active=false;}}
+void release_text(){if(borrowed_active){auto*r=memory_get_ram_ptr()+(borrowed&RR_RAM_MASK);if(!std::memcmp(r,borrowed_current,256))std::memcpy(r,borrowed_original,256);borrowed_active=false;}}
 bool borrow_text(uint32_t address){
     if(borrowed_active)return true;if(!ram(address,256))return false;
-    auto*r=memory_get_ram_ptr()+(address&0x1fffff);
+    auto*r=memory_get_ram_ptr()+(address&RR_RAM_MASK);
     // Borrow only a verified, currently hidden text-resource span. Never code,
     // pointers or game state. Return it before the original menus can use it.
     for(unsigned i=0;i<256;i++)if(r[i]&&!(r[i]>=32&&r[i]<127))return false;
@@ -223,11 +230,11 @@ bool valid(char c){return c&&std::strchr(alphabet,c);}
 SDL_Window* text_window(){SDL_Window*w=SDL_GetKeyboardFocus();if(w)return w;int count=0;SDL_Window**windows=SDL_GetWindows(&count);w=count==1?windows[0]:nullptr;SDL_free(windows);return w;}
 // keep_main: back on the main menu, which keeps the borrowed layout for its
 // four rows (main_rows) instead of restoring it for a frame.
-void close(bool keep_main=false){bool owned=borrowed_active&&!std::memcmp(memory_get_ram_ptr()+(borrowed&0x1fffff),borrowed_current,256)&&(!expanded_active||(word(0x800990BC)&0xffff)==expanded_count);if(owned&&menu_open&&page_kind!=2&&main_context()&&saved_selection>=2&&saved_selection<=4)psx_mod_write_half(0x800990B8,(uint16_t)saved_selection);uint32_t lent=borrowed;bool back_to_pause=menu_open&&page_kind==2;
+void close(bool keep_main=false){bool owned=borrowed_active&&!std::memcmp(memory_get_ram_ptr()+(borrowed&RR_RAM_MASK),borrowed_current,256)&&(!expanded_active||(word(0x800990BC)&0xffff)==expanded_count);if(owned&&menu_open&&page_kind!=2&&main_context()&&saved_selection>=2&&saved_selection<=4)psx_mod_write_half(0x800990B8,(uint16_t)saved_selection);uint32_t lent=borrowed;bool back_to_pause=menu_open&&page_kind==2;
     keep_main=keep_main&&menu_open&&page_kind!=2&&expanded_active&&main_context()&&word(0x800990C4)==expanded&&(word(0x800990BC)&0xffff)==expanded_count;
     if(keep_main){main_rows=true;main_records();}else{layout(false);main_rows=false;quit_row=online_row=profile_row=false;}release_text();rrpc::native_ui_menu({});menu_open=editing=false;pause_sub=0;pause_loan=false;
     // Back on the game's pause menu: OPTIONS stays drawn (and selected) without a gap.
-    if(back_to_pause&&paused()&&!rrpc::quick_busy()&&borrow_text(lent)){std::memcpy(memory_get_ram_ptr()+(lent&0x1fffff)+248,"OPTIONS",8);std::memcpy(borrowed_current+248,"OPTIONS",8);pause_loan=true;}release_guard=true;rrpc::music_preview(false);SDL_StopTextInput(text_window());}
+    if(back_to_pause&&paused()&&!rrpc::quick_busy()&&borrow_text(lent)){std::memcpy(memory_get_ram_ptr()+(lent&RR_RAM_MASK)+248,"OPTIONS",8);std::memcpy(borrowed_current+248,"OPTIONS",8);pause_loan=true;}release_guard=true;rrpc::music_preview(false);SDL_StopTextInput(text_window());}
 void start(bool pause){if(rrpc::netplay()||!rrpc::rider_options().menu||!(pause?paused():main_menu()))return;
     // Frontend control-help strings are hidden while the root menu is active.
     // In a race, the frontend-only result-message block is hidden during pause.
@@ -249,7 +256,7 @@ void quit_game(){close();main_hold=true;SDL_Event e{};e.type=SDL_EVENT_QUIT;SDL_
 void pause_lend(CPUState*c){
     if(pause_loan||borrowed_active||!rrpc::rider_options().menu||rrpc::quick_busy())return;
     uint32_t table=word(c->gpr[28]+0x8b8);if(!ram(table,4*130)||!borrow_text(word(table+128*4)))return;
-    std::memcpy(memory_get_ram_ptr()+(borrowed&0x1fffff)+248,"OPTIONS",8);std::memcpy(borrowed_current+248,"OPTIONS",8);pause_loan=true;
+    std::memcpy(memory_get_ram_ptr()+(borrowed&RR_RAM_MASK)+248,"OPTIONS",8);std::memcpy(borrowed_current+248,"OPTIONS",8);pause_loan=true;
 }
 bool row4_ready(){return rrpc::rider_options().menu&&paused()&&borrowed_active&&(menu_open?page_kind==2:pause_loan);}
 uint16_t pause_cursor(){return (uint16_t)(word(0x800540D8)>>16);}
@@ -349,8 +356,10 @@ void page(){
         auto&o=rrpc::graphics_options();const char*res[]={"Native","720p","1080p","1440p","4K"},*aspects[]={"4:3","16:9","21:9"},*rates[]={"Original","60 FPS","120 FPS"};
         std::snprintf(labels[0],32,"Render: %s",res[o.resolution]);std::strcpy(labels[1],o.fullscreen?"Fullscreen":"Windowed");
         std::snprintf(labels[2],32,"Aspect ratio: %s",aspects[o.aspect]);std::snprintf(labels[3],32,"Frame rate: %s",rates[o.motion]);
-        const char*l1[]={"Internal render target.","Fullscreen or windowed.","Menu and gameplay aspect.",o.motion==2?"120 FPS needs a 120 Hz":"Real game frames at the"};
-        const char*l2[]={"Whole pixel multiples.","Uses your chosen aspect.","Wider view; original HUD.",o.motion==2?"display and a fast PC.":"original game speed."};
+        const int screen=row==4?rr_hdr_screen():0;if(SCREEN_ROWS>4)std::snprintf(labels[4],32,"HDR: %s",rr_hdr_name(o.hdr));
+        const char*h1[]={"This screen has no HDR.","Turn on HDR in Windows'","Brighter lights and sky","Your graphics card can't","Lower SDR brightness in"},*h2[]={"It needs an HDR screen.","display settings first.","in races, on this screen.","show HDR in this game.","Windows' HDR settings."};
+        const char*l1[]={"Internal render target.","Fullscreen or windowed.","Menu and gameplay aspect.",o.motion==2?"120 FPS needs a 120 Hz":"Real game frames at the",h1[screen]};
+        const char*l2[]={"Whole pixel multiples.","Uses your chosen aspect.","Wider view; original HUD.",o.motion==2?"display and a fast PC.":"original game speed.",h2[screen]};
         std::strcpy(description[0],l1[row]);std::strcpy(description[1],l2[row]);std::strcpy(description[2],"Left/Right: change.");
     }else if(page_kind==15){
         // Picture: texture filter and correction, anti-aliasing, scanlines (gfx_options.h),
@@ -437,7 +446,7 @@ void page(){
         for(int i=0;i<4;i++)rrpc::menu_text(description[i],32,where);
     }
     if(!borrowed_active)return;
-    auto*r=memory_get_ram_ptr()+(borrowed&0x1fffff);std::memcpy(r,labels,96);std::memcpy(r+96,description,128);std::memcpy(r+224,select_prompt,12);std::memcpy(r+236,back_prompt,12);std::memcpy(borrowed_current,r,256);
+    auto*r=memory_get_ram_ptr()+(borrowed&RR_RAM_MASK);std::memcpy(r,labels,96);std::memcpy(r+96,description,128);std::memcpy(r+224,select_prompt,12);std::memcpy(r+236,back_prompt,12);std::memcpy(borrowed_current,r,256);
     if(page_kind!=2&&expanded_active){
         for(unsigned i=0;i<8;i++){for(unsigned j=0;j<32;j++)psx_mod_write_byte(expanded+label_offset+i*32+j,i<(unsigned)page_count()?labels[i][j]:0);
             psx_mod_write_half(expanded+(i+2)*120+18,i==(unsigned)row?i+2:0xfffe);psx_mod_write_half(expanded+(i+2)*120+48,i<(unsigned)page_count()?20:0xfe00);}
@@ -467,7 +476,7 @@ bool rider_menu_font(CPUState*c){
     // Online: no Quit row, pause OPTIONS row or jukebox library text (guest RAM).
     if(netplay()||!rider_options().menu||!ram(c->gpr[5],32))return false;
     if(menu_open&&!available())close();
-    const char*t=(const char*)memory_get_ram_ptr()+(c->gpr[5]&0x1fffff);
+    const char*t=(const char*)memory_get_ram_ptr()+(c->gpr[5]&RR_RAM_MASK);
     if(jukebox_loan&&!jukebox_context()){release_text();jukebox_loan=false;rrpc::music_preview(false);}
     if(!menu_open&&jukebox_context()){
         if(!borrowed_active&&!borrow_text(0x800A3C00))return false;
@@ -482,7 +491,7 @@ bool rider_menu_font(CPUState*c){
         else std::snprintf(text[5],32,"%s: %s",rrpc::controls_button_name(13),custom?"Original":"Custom");
         if(custom)std::snprintf(text[6],32,"Custom library %d/%d",jukebox_page+1,pages?pages:1);else std::strcpy(text[6],"Original soundtrack");
         std::snprintf(text[7],32,"%s: Play   Left/Right: Page",rrpc::controls_button_name(4));
-        auto*r=memory_get_ram_ptr()+(borrowed&0x1fffff);std::memcpy(r,text,sizeof text);std::memcpy(borrowed_current,r,256);
+        auto*r=memory_get_ram_ptr()+(borrowed&RR_RAM_MASK);std::memcpy(r,text,sizeof text);std::memcpy(borrowed_current,r,256);
         if(c->gpr[31]==0x8002CC20&&c->gpr[7]==46){if(c->gpr[6]>100&&c->gpr[6]<300){c->gpr[5]=borrowed+192;c->gpr[6]=92;}else if(c->gpr[6]>300&&custom)c->gpr[5]=borrowed+31;}
         if(c->gpr[31]==0x8002CC20&&c->gpr[7]>=66&&c->gpr[7]<=122&&(c->gpr[7]-66)%14==0&&custom){
             unsigned i=(c->gpr[7]-66)/14;
@@ -515,7 +524,7 @@ bool rider_menu_font(CPUState*c){
             std::strcpy(stock.title,"MAIN MENU");std::strcpy(stock.labels[0],"Solo");std::strcpy(stock.labels[1],"Multiplayer");std::strcpy(stock.labels[2],"Options");std::strcpy(stock.labels[3],"Profile");std::strcpy(stock.labels[4],"Online");std::strcpy(stock.labels[5],"Quit");
             stock.art=stock.selected==0?4:stock.selected==1?2:stock.selected==2?5:stock.selected==3?2:stock.selected==4?2:7;   // Profile: the game's gang photo (owner, 16 Dec)
             if(stock.selected>=3)stock.page=12;}   // Profile / Online / Quit: our picture over the game's (only PC pages, page >= 0, get one)
-        if(help_line>=0){std::strncpy(stock.help[help_line],main_rows&&extra_row?(const char*)memory_get_ram_ptr()+((expanded+extra_help+32*help_line)&0x1fffff):t,31);stock.help[help_line][31]=0;}
+        if(help_line>=0){std::strncpy(stock.help[help_line],main_rows&&extra_row?(const char*)memory_get_ram_ptr()+((expanded+extra_help+32*help_line)&RR_RAM_MASK):t,31);stock.help[help_line][31]=0;}
         rrpc::native_ui_menu(stock);
     }
     // The main menu's rows: the game's own Solo / Multiplayer / Options labels;

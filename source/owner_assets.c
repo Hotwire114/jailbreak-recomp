@@ -281,11 +281,17 @@ int rr_colour_custom(int v){return v>0&&v<rr_look_count(RR_LOOK_COLOUR)&&colour_
  * BBLEVEL1-3), a 128x60 sheet for the Kaffe Boys body with its own 128 colours
  * at LECT +0x2C (not a PBNK palette). Read from the owner's disc only. */
 static unsigned char spaz_tex[128*60];static uint16_t spaz_pal[128];static int spaz_ok;
+static uint16_t alias_pal[6][128];static int alias_ok;   /* Jail Break's six characters (rr_alias_colours) */
 static uint16_t builtin_pal[128];static int builtin_ok;   /* rider textures' own colours (rr_builtin_colours) */
 static void load_builtin(const unsigned char*b,unsigned size){if(builtin_ok)return;for(unsigned p=0x3014;p+568+128*60<=size;p++)if(!memcmp(b+p,"LECT",4)&&le32(b+p+4)==0x2038&&b[p+12]==1&&b[p+16]==1){for(int i=0;i<128;i++)builtin_pal[i]=(uint16_t)le16(b+p+0x2C+2*i);builtin_ok=1;break;}}
 static void load_spaz(Disc*d,Entry root){Entry e;if(spaz_ok||!find_file(d,root,"/DATA/BBLEVJBD.TEX",&e)||e.size<0x3014||e.size>512*1024)return;unsigned char*b=read_entry(d,e);if(!b)return;
  for(unsigned p=0x3014;p+568+128*60<=e.size;p++)if(!memcmp(b+p,"LECT",4)&&le32(b+p+4)==0x2038&&b[p+16]==RR_SPAZ_TEXTURE&&le16(b+p+18)==128&&le16(b+p+20)==60){
   memcpy(spaz_tex,b+p+568,sizeof spaz_tex);for(int i=0;i<128;i++)spaz_pal[i]=(uint16_t)le16(b+p+0x2C+2*i);spaz_ok=1;for(int i=0;i<128*60;i++)if(spaz_tex[i]>127)spaz_ok=0;break;}
+ /* The players' own colours: TSLP, after the palette bank and the same in every BBLEVEL*.TEX: 21 palettes in threes (bike,
+  * rider, spare), DeSades and Kaffe Boys by turns for each alias, then the police (the race's 0x8005DBB8 picks them so). */
+ if(e.size>=0x3014+5396&&!memcmp(b+0x3014,"TSLP",4)&&le32(b+0x3018)==5396){
+  for(int a=0;a<6;a++)for(int i=0;i<128;i++)alias_pal[a][i]=(uint16_t)le16(b+0x3014+20+256*(6*(a%3)+(a>=3?3:0)+1)+2*i);
+  alias_ok=1;}
  load_builtin(b,e.size);free(b);}
 int rr_spaz_look(const wchar_t*path,const unsigned char**tex,const uint16_t**pal){
  static int tried;if(!spaz_ok&&!tried&&path){tried=1;Disc d={0};Entry root,e;unsigned char*b=NULL;char hash[65];int valid=0;
@@ -312,6 +318,7 @@ int rr_showroom_bike(const wchar_t*path,int rank,int kind,int sheet,const unsign
    *geo=b+q;*geo_size=at-q;break;}
   const unsigned z=le32(b+p+4);if(z<8||z>n-p)break;p+=z;}
  return *tex&&*geo;}
+int rr_alias_colours(const wchar_t*path,int who,const uint16_t**pal){if(!alias_ok)rr_spaz_look(path,NULL,NULL);if(!alias_ok||who<0||who>5)return 0;if(pal)*pal=alias_pal[who];return 1;}
 int rr_builtin_colours(const wchar_t*path,const uint16_t**pal){if(!builtin_ok)rr_spaz_look(path,NULL,NULL);if(!builtin_ok)return 0;if(pal)*pal=builtin_pal;return 1;}
 static void load_look_textures(Disc*d,Entry root){Entry e;load_spaz(d,root);if(!find_file(d,root,"/DATA/BBLEVEL1.TEX",&e)||e.size<0x3014||e.size>512*1024)return;free(look_tex);look_tex=read_entry(d,e);look_size=look_tex?e.size:0;
  if(look_tex&&(memcmp(look_tex,"KNBP",4)||le32(look_tex+4)!=0x3014)){free(look_tex);look_tex=NULL;look_size=0;}}
@@ -386,6 +393,11 @@ int rr_original_text(HDC dc,const wchar_t*text,int x,int y,int w,int h,int size,
 /* Linux: the GDI drawing above is the Windows launcher's; the Linux launcher draws text itself. */
 int rr_original_text(HDC dc,const wchar_t*text,int x,int y,int w,int h,int size,int title,COLORREF color){(void)dc;(void)text;(void)x;(void)y;(void)w;(void)h;(void)size;(void)title;(void)color;return 0;}
 #endif
-static void load_bars(Disc*d,Entry root){Entry e;if(!find_file(d,root,"/DATA/FE/FEMISC.PSH",&e))return;unsigned char*b=read_entry(d,e);if(!b)return;if(e.size>=16&&!memcmp(b,"SHPP",4)){unsigned n=le32(b+8);if(n<=256&&16+n*8<=e.size)for(unsigned i=0;i<n;i++){unsigned char*r=b+16+i*8;int index=!memcmp(r,"BTNN",4)?9:!memcmp(r,"BTNH",4)?10:-1;if(index<0)continue;unsigned o=le32(r+4);if(o>e.size-16||b[o]!=0x42)continue;unsigned w=le16(b+o+4),h=le16(b+o+6);if(!w||!h||w>1024||h>1024||(size_t)w*h*2>e.size-o-16)continue;Image*a=images+index;a->w=w;a->h=h;a->pixels=malloc((size_t)w*h*4);if(!a->pixels)continue;for(unsigned j=0;j<w*h;j++){unsigned c=le16(b+o+16+j*2);a->pixels[j]=((c&31)*255/31<<16)|(((c>>5)&31)*255/31<<8)|((c>>10)&31)*255/31;}}}free(b);}
+static void load_bars(Disc*d,Entry root){Entry e;if(!find_file(d,root,"/DATA/FE/FEMISC.PSH",&e))return;unsigned char*b=read_entry(d,e);if(!b)return;if(e.size>=16&&!memcmp(b,"SHPP",4)){unsigned n=le32(b+8);if(n<=256&&16+n*8<=e.size)for(unsigned i=0;i<n;i++){unsigned char*r=b+16+i*8;
+ static const struct{const char*name;int kind;}want[]={{"BTNN",RR_ART_BAR},{"BTNH",RR_ART_BAR_LIT},{"CHAN",RR_ART_WEAPON},{"CLUB",RR_ART_WEAPON+1},{"PIPE",RR_ART_WEAPON+2},{"WOOD",RR_ART_WEAPON+3},{"NCHK",RR_ART_WEAPON+4},{"CBAR",RR_ART_WEAPON+5},{"PROD",RR_ART_WEAPON+6},{"STUN",RR_ART_WEAPON+7},{"SPRY",RR_ART_WEAPON+8},{"HALO",RR_ART_HALO}};
+ int index=-1;for(unsigned q=0;q<sizeof want/sizeof*want;q++)if(!memcmp(r,want[q].name,4))index=want[q].kind;if(index<0||images[index].pixels)continue;unsigned o=le32(r+4);if(o>e.size-16||b[o]!=0x42)continue;unsigned w=le16(b+o+4),h=le16(b+o+6);if(!w||!h||w>1024||h>1024||(size_t)w*h*2>e.size-o-16)continue;Image*a=images+index;a->w=w;a->h=h;a->pixels=malloc((size_t)w*h*4);if(!a->pixels)continue;for(unsigned j=0;j<w*h;j++){unsigned c=le16(b+o+16+j*2);unsigned R=(c&31)*255/31,G=(c>>5&31)*255/31,B=(c>>10&31)*255/31,A=0;
+  /* The weapons' edges are smoothed against black: dark is see-through. */
+  if(index==RR_ART_HALO)A=255;else if(index>=RR_ART_WEAPON&&index<=RR_ART_WEAPON_LAST){unsigned m=R>G?R:G;if(B>m)m=B;A=!c?0:m>=70?255:m*255/70;if(!A)R=G=B=0;else if(A<255){R=R*255/A;G=G*255/A;B=B*255/A;if(R>255)R=255;if(G>255)G=255;if(B>255)B=255;}}
+  a->pixels[j]=A<<24|R<<16|G<<8|B;}}}free(b);}
 
 static void load_fonts(Disc*d,Entry root){load_font(d,root,"/DATA/FE/BTN_FONT.PFN",fonts);load_font(d,root,"/DATA/FE/HDR_FONT.PFN",fonts+1);}

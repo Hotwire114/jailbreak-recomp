@@ -264,7 +264,7 @@ default_enabled=true
     run([sys.executable,package/'tools/prepare_native_guard.py','--framework',framework,'--output',stage/'guard'],env=env)
     source=store/'runtime-project';source.mkdir(exist_ok=True)
     shutil.copy2(package/'source/runtime-CMakeLists.txt',source/'CMakeLists.txt')
-    for name in ['native_guard.c','native_kernel.c','rider_enhancements.cpp','rider_enhancements.h','rider_menu.cpp','pc_services.cpp','pc_services.h','discord_presence.cpp','discord_presence.h','custom_music.cpp','custom_music.h','native_ui.cpp','native_ui.h','taunt_voices.cpp','taunt_voices.h','mod_assets.cpp','mod_assets.h','quick_resume.cpp','quick_resume.h','menu_titles.cpp','controls_screen.cpp','controls_screen.h','netplay_session.cpp','netplay_session.h','game_editor.cpp','game_editor.h','hud_editor.cpp','gameplay_editor.cpp','demo_courses.cpp','demo_courses.h','jailbreak_you.cpp','jailbreak_you.h','editor_page.h','course_names.h','owner_assets.c','owner_assets.h','rider_model.h','showroom.cpp','stall_hunter.cpp','solo_modes.cpp','solo_modes.h','big_game_titles.h','hd_draw.h','route_test.cpp','route_test.h','showroom.h','rider_takeover.cpp','mouse_menus.cpp','mouse_menus.h','online_screen.cpp','online_screen.h','online_link.h','menu_canvas.h','disc_reader.h','rr3d_riders.h','rr3d_race.h','mesh_fast.h','mdec_image.h','mpeg_tables.h','hd_font_data.h','model_detail.h','achievements.h','gfx_options.h','cheat_codes.h','cheats_runtime.h','game_icon.h']:shutil.copy2(package/'source'/name,source/name)
+    for name in ['native_guard.c','native_kernel.c','rider_enhancements.cpp','rider_enhancements.h','rider_menu.cpp','pc_services.cpp','pc_services.h','recomp_launcher.cpp','recomp_launcher.h','discord_presence.cpp','discord_presence.h','custom_music.cpp','custom_music.h','native_ui.cpp','native_ui.h','hdr_output.cpp','hdr_screen.h','taunt_voices.cpp','taunt_voices.h','mod_assets.cpp','mod_assets.h','quick_resume.cpp','quick_resume.h','menu_titles.cpp','controls_screen.cpp','controls_screen.h','netplay_session.cpp','netplay_session.h','game_editor.cpp','game_editor.h','hud_editor.cpp','gameplay_editor.cpp','demo_courses.cpp','demo_courses.h','jailbreak_you.cpp','jailbreak_you.h','editor_page.h','course_names.h','owner_assets.c','owner_assets.h','rider_model.h','showroom.cpp','stall_hunter.cpp','solo_modes.cpp','solo_modes.h','thrash_field.cpp','thrash_field.h','ram_range.h','big_game_titles.h','hd_draw.h','route_test.cpp','route_test.h','showroom.h','rider_takeover.cpp','mouse_menus.cpp','mouse_menus.h','online_screen.cpp','online_screen.h','online_link.h','menu_canvas.h','disc_reader.h','rr3d_riders.h','rr3d_race.h','mesh_fast.h','poly_fast.h','mdec_image.h','mpeg_tables.h','hd_font_data.h','model_detail.h','achievements.h','gfx_options.h','cheat_codes.h','cheats_runtime.h','game_icon.h']:shutil.copy2(package/'source'/name,source/name)
     # Linux builds: the small Windows-call layer (runtime-CMakeLists.txt uses it only off Windows).
     if os.name!='nt':
      (source/'linux-compat').mkdir(exist_ok=True)
@@ -278,6 +278,7 @@ default_enabled=true
     shutil.copy2(package/'tools/netplay_prep.py',source/'netplay_prep.py')
     (source/'netplay-shim').mkdir(exist_ok=True);shutil.copy2(package/'source/netplay-shim/recomp_netplay_account.h',source/'netplay-shim/recomp_netplay_account.h')
     shutil.copy2(package/'tools/fast_timing.py',source/'fast_timing.py')
+    shutil.copy2(package/'tools/wide_riders.py',source/'wide_riders.py')   # fast_timing.py imports it
     shutil.copy2(package/'tools/direct_calls.py',source/'direct_calls.py')   # fast_timing.py and the CMake file use it
     shutil.copy2(package/'tools/interrupt_edges.py',source/'interrupt_edges.py')
     shutil.copy2(package/'tools/memory_fast.py',source/'memory_fast.py')
@@ -290,6 +291,7 @@ default_enabled=true
     shutil.copy2(package/'tools/cdrom_fast.py',source/'cdrom_fast.py')
     shutil.copy2(package/'tools/audio_drc.py',source/'audio_drc.py')
     shutil.copy2(package/'tools/render_fast.py',source/'render_fast.py')
+    shutil.copy2(package/'tools/host_fast.py',source/'host_fast.py')
     shutil.copy2(package/'tools/bios_dispatch_fast.py',source/'bios_dispatch_fast.py')
     # Ninja reruns CMake for ever ('build.ninja still dirty after 100 tries') when an input is dated
     # in the future: the release zip keeps the packaging PC's local times, so a player in an earlier

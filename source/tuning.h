@@ -108,7 +108,8 @@ static const TnPage tn_pages[]={
  {"controls",1,"CONTROLS","Controls"},{"mods",3,"MODS","Mods"},{"installation",4,"INSTALLATION","Game installation"},
  {"cheats",19,"CHEATS","Cheats"},{"setup",16,"CHOOSE YOUR SETUP","First-run setup"},
  {"multiplayer",17,"MULTIPLAYER","Multiplayer"},{"online",18,"ONLINE","Online"},{"original",23,"ORIGINAL GAME","Original game"},
- {"display_screen",24,"SCREEN","Display: Screen"},{"display_picture",25,"PICTURE","Display: Picture"},{"display_detail",26,"DETAIL","Display: Detail"},{"display_effects",27,"EFFECTS","Display: Effects"}};
+ {"display_screen",24,"SCREEN","Display: Screen"},{"display_picture",25,"PICTURE","Display: Picture"},{"display_detail",26,"DETAIL","Display: Detail"},{"display_effects",27,"EFFECTS","Display: Effects"},
+ {"edit_keys",42,"EDIT KEYS","Controls: Edit keys"}};
 #define TN_PAGES ((int)(sizeof tn_pages/sizeof tn_pages[0]))
 /* TN_FIRST: an item a tuning.ini written before it existed does not list goes
  * to the top of its page, not the bottom. */
@@ -128,7 +129,10 @@ static const TnItem tn_items[]={
  {"player2",1,1,-1,0,"Player 2","Player 2 uses your controller (analog) while you keep the keyboard. In game, Game options > Controller > 2 sets it up. Applies on your next launch."},
  {"player3",1,2,-1,0,"Player 3","A controller on the game's multitap, for Side Car (Versus) with up to 4 players; all controllers then play digital. Pads go to players in the order they were plugged in, Player 1 first. Next launch."},
  {"player4",1,3,-1,0,"Player 4","A controller on the game's multitap, for Side Car (Versus) with up to 4 players; all controllers then play digital. Pads go to players in the order they were plugged in, Player 1 first. Next launch."},
+ {"key_layout",1,23,-1,0,"Keyboard preset","Sets every key at once. Left / Right changes the preset; keys of your own are kept as Custom. Applies next time you play."},
  {"bindings_for",1,4,-1,0,"Edit bindings for","Choose whether to edit keyboard keys or controller buttons.\nIn game, Game options > Controller shows every action with your keys."},
+ {"edit_keyboard",1,24,42,0,"Edit keyboard keys","Every action and its key on one page. Pick one to change its key."},
+ {"edit_controller",1,25,42,0,"Edit controller buttons","Every action and its controller button on one page. Pick one to change its button."},
  {"key_accelerate",1,5,-1,0,"Accelerate","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
  {"key_brake",1,6,-1,0,"Brake","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
  {"key_left",1,7,-1,0,"Steer left","Select it, then press the new key. If another action already used that key, it moves here. In the game, Game options > Controller lists every key. Applies next time you play."},
@@ -148,7 +152,7 @@ static const TnItem tn_items[]={
  {"key_pc_menu",1,21,-1,0,"PC menu","Opens or closes the PC menu, on the game's main menu or while paused. Select, then press the new key.\nA key another action had moves to that action. Next launch."},
  {"key_music",1,22,-1,0,"Import music (Jukebox)","Imports a music file while the game's Jukebox is open. Select, then press the new key.\nA key another action had moves to that action. Next launch."},
  {"preset",2,15,-1,TN_FIRST,"Preset","Recommended, Classic look or High end set the picture and performance options together.\nChanging any one of them shows Custom."},
- {"display_screen",2,21,24,0,"Screen","Render resolution, window, aspect ratio, frame rate, VSync and input delay."},
+ {"display_screen",2,21,24,0,"Screen","Render resolution, window, aspect ratio, frame rate, VSync, input delay and HDR."},
  {"display_picture",2,22,25,0,"Picture","Texture filter, steady textures, HD UI, HUD labels, movies, anti-aliasing and scanlines."},
  {"display_detail",2,23,26,0,"Detail","Level of detail and draw distance: how far away riders, bikes and traffic stay detailed and visible."},
  {"display_effects",2,24,27,0,"Effects","Bloom, sharpening, colour, vignette and shadow smoothing on the race picture."},
@@ -165,6 +169,7 @@ static const TnItem tn_items[]={
  {"anti_aliasing",2,10,-1,0,"Anti-aliasing","Smooths jagged edges. FXAA is light on your graphics card; Supersample looks cleanest but is heavy."},
  {"vsync",2,11,-1,0,"VSync","On: no tearing on a 60 Hz display (120 Hz at 120 FPS). Off: least delay, may tear. Game speed is unchanged."},
  {"low_latency",2,12,-1,0,"Low-latency input","On: controls are read again just before each frame, for about one frame less delay. Off: standard timing."},
+ {"hdr",2,25,-1,0,"HDR","For HDR screens: brighter lights, flames and sky in races. The HUD and menus keep their normal brightness.\nTurn on HDR in Windows first. Also in game: Display > Screen."},
  {"scanlines",2,13,-1,0,"Scanlines","Dark gaps between the PS1's picture lines, like an old CRT TV: Light, Medium or Strong.\nOff: the clean picture."},
  {"draw_distance",2,14,-1,0,"Draw distance","How far away riders, bikes and traffic are drawn. Original: the PS1's, where they pop in."},
  {"bloom",2,16,-1,0,"Bloom","Bloom: a soft glow around bright areas such as lights and the sky.\nRaces only; HUD and menus untouched. Also in game: Display > Effects."},
@@ -257,9 +262,11 @@ static const TnItem tn_items[]={
 /* Items shown by default on another page than their native one: the Display
  * settings in their groups (Screen 24, Picture 25, Detail 26, Effects 27). */
 static const struct {const char*id;int page;} tn_homes[]={
- {"render_resolution",24},{"window",24},{"aspect_ratio",24},{"frame_rate",24},{"vsync",24},{"low_latency",24},
+ {"render_resolution",24},{"window",24},{"aspect_ratio",24},{"frame_rate",24},{"vsync",24},{"low_latency",24},{"hdr",24},
  {"texture_filter",25},{"texture_correction",25},{"hd_ui",25},{"hud_labels",25},{"movies",25},{"anti_aliasing",25},{"scanlines",25},
  {"level_of_detail",26},{"draw_distance",26},
+ {"key_accelerate",42},{"key_brake",42},{"key_left",42},{"key_right",42},{"key_attack",42},{"key_attack2",42},{"key_kick",42},{"key_pause",42},{"key_camera",42},
+ {"key_up",42},{"key_down",42},{"key_lookback",42},{"key_weapon",42},{"key_taunt",42},{"key_l3",42},{"key_r3",42},{"key_pc_menu",42},{"key_music",42},
  {"bloom",27},{"sharpening",27},{"colour",27},{"vignette",27},{"shadow_smoothing",27}};
 /* The page number an item is shown on by default. */
 static int tn_home(int item){for(size_t k=0;k<sizeof tn_homes/sizeof tn_homes[0];k++)if(!strcmp(tn_homes[k].id,tn_items[item].id))return tn_homes[k].page;return tn_items[item].page;}
@@ -473,7 +480,9 @@ TN_FN void tn_resolve(RrTuning*t,TniFile*f,TniLog*log){
         /* A file written before the Display groups lists every Display setting on
            "display": while it lists no group page, those settings move to their
            group (in the built-in order); anything the player moved elsewhere stays. */
-        const int display=tn_page_id("display");
+        const int display=tn_page_id("display"),controls=tn_page_id("controls");
+        /* The same for the keys: before 1.4.0 they were all listed on "controls". */
+        if(!tni_find(f,"launcher menu","edit_keys"))for(int i=0;i<TN_ITEMS;i++)if(tn_home(i)==42){int g=tn_page_of_num(42),p=tn_where(t,i,NULL);if(p==controls||p==g)tn_move(t,i,g,-1);}
         for(int i=0;i<TN_ITEMS;i++){int home=tn_home(i);if(home<24||home>27)continue;int g=tn_page_of_num(home);
             if(g<0||tni_find(f,"launcher menu",tn_pages[g].id)||tn_where(t,i,NULL)!=display)continue;tn_move(t,i,g,-1);}
     }
@@ -486,7 +495,10 @@ TN_FN void tn_resolve(RrTuning*t,TniFile*f,TniLog*log){
     for(int i=0;i<TN_ITEMS;i++){tn_text(t->label[i],TN_LABEL,0,f,"launcher labels",tn_items[i].id,log);tn_text(t->help[i],TN_HELP,1,f,"launcher help",tn_items[i].id,log);
         /* 1.2 renamed "Prepare local game build": a file holding the old built-in text gets the new. */
         if(!strcmp(tn_items[i].id,"prepare_build")){if(!strcmp(t->label[i],"Prepare local game build"))tn_copy(t->label[i],TN_LABEL,tn_items[i].label);
-            if(!strncmp(t->help[i],"Rebuild the local native game from your installed data.",56))tn_copy(t->help[i],TN_HELP,tn_items[i].help);}}
+            if(!strncmp(t->help[i],"Rebuild the local native game from your installed data.",56))tn_copy(t->help[i],TN_HELP,tn_items[i].help);}
+        /* 1.2.5 to 1.2.9 had other names for these two; a name of the player's own stays. */
+        if(!strcmp(tn_items[i].id,"key_up")&&(!strcmp(t->label[i],"Up (nitro, menus)")||!strcmp(t->label[i],"Up (menus)")))tn_copy(t->label[i],TN_LABEL,tn_items[i].label);
+        if(!strcmp(tn_items[i].id,"key_down")&&(!strcmp(t->label[i],"Down (menus)")||!strcmp(t->label[i],"Down (nitro, menus)")))tn_copy(t->label[i],TN_LABEL,tn_items[i].label);}
     /* Level of detail. */
     TniEntry*e=tni_find(f,"level of detail","steps");
     if(e){int v[TN_LOD_MAX],n=tn_ints(e->val,v,TN_LOD_MAX),ok=n>=2;const char*why="it needs 2 to 12 numbers separated by commas";

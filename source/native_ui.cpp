@@ -1,6 +1,7 @@
 /* Preserve the owner's original UI font, bars, colours and draw timing.
  * Edge-directed magnification runs in the native GPU texture shader. No host
  * text replacement or time-expiring font overlay. LGPL-2.1-or-later. */
+#include "ram_range.h"
 #include "route_test.h"
 #include "solo_modes.h"
 #include "native_ui.h"
@@ -9,6 +10,7 @@
 #include "online_screen.h"
 #include "rider_enhancements.h"
 #include "netplay_session.h"
+#include "recomp_launcher.h"
 #include "game_editor.h"
 #include "demo_courses.h"
 #include "jailbreak_you.h"
@@ -90,10 +92,10 @@ static const std::vector<uint32_t>*slot_picture(){
 }
 struct LabelSpan{uint32_t sp,start,arena;int x,y;bool fit,panel;uint32_t str;};static LabelSpan labels[32];
 static void learn_glyphs(const LabelSpan&span,uint32_t end);   // HD font, below
-static bool ram(uint32_t p,unsigned n){uint32_t o=p&0x1fffffffu;return (p<0x200000u||(p>=0x80000000u&&p<0x80200000u)||(p>=0xa0000000u&&p<0xa0200000u))&&o<=0x200000u&&n<=0x200000u-o;}
-static uint32_t word(uint32_t p){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&0x1fffff),4);return v;}
-static int half(uint32_t p){int16_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&0x1fffff),2);return v;}
-static void put(uint32_t p,int v){int16_t h=(int16_t)v;std::memcpy(memory_get_ram_ptr()+(p&0x1fffff),&h,2);}
+static bool ram(uint32_t p,unsigned n){uint32_t o=p&0x1fffffffu;return (p<RR_RAM_SIZE||(p>=0x80000000u&&p<RR_RAM_TOP)||(p>=0xa0000000u&&p<0xa0000000u+RR_RAM_SIZE))&&o<=RR_RAM_SIZE&&n<=RR_RAM_SIZE-o;}
+static uint32_t word(uint32_t p){uint32_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&RR_RAM_MASK),4);return v;}
+static int half(uint32_t p){int16_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&RR_RAM_MASK),2);return v;}
+static void put(uint32_t p,int v){int16_t h=(int16_t)v;std::memcpy(memory_get_ram_ptr()+(p&RR_RAM_MASK),&h,2);}
 static void picture_pace(CPUState*c,uint32_t pc);   // 60 Hz frontend, below
 static bool sky_observe(uint32_t pc);   // widescreen horizon, below
 extern "C" const char*rr_menu_title_text(uint64_t hash);   // menu_titles.cpp
@@ -128,10 +130,10 @@ static void finish(LabelSpan span,uint32_t end){
  // written from the ring base (arena+0xF0) while the arena pointer we sampled
  // still advances past the end. Every few seconds one label was left untouched
  // (unfitted, stretched in widescreen) for that build.
- auto glyphs=[](uint32_t s,uint32_t n){if(!ram(s,n))return false;for(uint32_t p=s;p<s+n;p+=40)if((memory_get_ram_ptr()[(p+7)&0x1fffff]&0xfc)!=0x2c)return false;return true;};
- if(!glyphs(span.start,end-span.start)){uint32_t base=word(span.arena+0xf0)&0x1fffff,n=end-span.start;if(!glyphs(base,n))return;span.start=base;end=base+n;psx_mod_counter_add("rr.ui.wrapped_labels",1);}
+ auto glyphs=[](uint32_t s,uint32_t n){if(!ram(s,n))return false;for(uint32_t p=s;p<s+n;p+=40)if((memory_get_ram_ptr()[(p+7)&RR_RAM_MASK]&0xfc)!=0x2c)return false;return true;};
+ if(!glyphs(span.start,end-span.start)){uint32_t base=word(span.arena+0xf0)&RR_RAM_MASK,n=end-span.start;if(!glyphs(base,n))return;span.start=base;end=base+n;psx_mod_counter_add("rr.ui.wrapped_labels",1);}
  int left=32767,right=-32768,top=32767,bottom=-32768;
- for(uint32_t p=span.start;p<end;p+=40){if((memory_get_ram_ptr()[(p+7)&0x1fffff]&0xfc)!=0x2c)return;for(unsigned i=0;i<4;i++){int x=half(p+8+i*8),y=half(p+10+i*8);left=std::min(left,x);right=std::max(right,x);top=std::min(top,y);bottom=std::max(bottom,y);}}
+ for(uint32_t p=span.start;p<end;p+=40){if((memory_get_ram_ptr()[(p+7)&RR_RAM_MASK]&0xfc)!=0x2c)return;for(unsigned i=0;i<4;i++){int x=half(p+8+i*8),y=half(p+10+i*8);left=std::min(left,x);right=std::max(right,x);top=std::min(top,y);bottom=std::max(bottom,y);}}
  learn_glyphs(span,end);
  // 6-pixel right inset inside the original 164x18 bar. Uniform scaling keeps
  // the owner's lettering proportions; a long value can never cross a frame.
@@ -158,7 +160,7 @@ static void finish(LabelSpan span,uint32_t end){
  double anchor=std::min<double>(std::max(span.x,left),right);
  // The race results (state 6) are laid out about the middle of the screen: narrowed from the left of each line,
  // titles and columns slid to the left of their panel (owner, 22 Dec). All of it narrows about the middle instead.
- if(const uint32_t state=word(0x8005B2F8);ram(state,4)&&memory_get_ram_ptr()[state&0x1fffff]==6)anchor=gpu_ws_display_width()/2.0;
+ if(const uint32_t state=word(0x8005B2F8);ram(state,4)&&memory_get_ram_ptr()[state&RR_RAM_MASK]==6)anchor=gpu_ws_display_width()/2.0;
  for(uint32_t p=span.start;p<end;p+=40)rr_ws_tag_text(p,1,anchor);
  psx_mod_counter_add("rr.ui.frontend_labels",1);
 }
@@ -381,14 +383,14 @@ static void note_page_kind(int px,int py,int cx,int cy,bool outlined){
 static void learn_glyphs(const LabelSpan&span,uint32_t end){
  if(hd_font_mode()!=1||!span.str||end<=span.start)return;
  char chars[64];unsigned n=0;
- for(uint32_t p=span.str;ram(p,1);p++){const unsigned char c=memory_get_ram_ptr()[p&0x1fffff];if(!c)break;if(c>' '){if(n==64)return;chars[n++]=(char)c;}if(p-span.str>256)return;}
+ for(uint32_t p=span.str;ram(p,1);p++){const unsigned char c=memory_get_ram_ptr()[p&RR_RAM_MASK];if(!c)break;if(c>' '){if(n==64)return;chars[n++]=(char)c;}if(p-span.str>256)return;}
  const uint32_t count=(end-span.start)/40;
  if(n!=count){psx_mod_counter_add("rr.text.hd_unpaired_labels",1);return;}
  auto*r=memory_get_ram_ptr();
  ensure_seed();
  std::lock_guard<std::mutex> lock(hd_mu);
  for(uint32_t i=0;i<count;i++){
-  const uint32_t p=(span.start+i*40)&0x1fffff;
+  const uint32_t p=(span.start+i*40)&RR_RAM_MASK;
   int u0=255,v0=255,u1=0,v1=0;
   for(unsigned k=0;k<4;k++){const int u=r[p+12+k*8],v=r[p+13+k*8];u0=std::min(u0,u);v0=std::min(v0,v);u1=std::max(u1,u);v1=std::max(v1,v);}
   const uint16_t clut=(uint16_t)(r[p+14]|r[p+15]<<8),tp=(uint16_t)(r[p+22]|r[p+23]<<8);
@@ -912,14 +914,14 @@ static void menu_uncap(){
  // The menu loop zeroes the counter after each swap: one shown menu frame.
  if(b==0)psx_mod_counter_add("rr.menu.frames",1);
  if(!menu60())return;
- if(b<3){b=3;std::memcpy(memory_get_ram_ptr()+(0x80088C44&0x1fffff),&b,4);}
+ if(b<3){b=3;std::memcpy(memory_get_ram_ptr()+(0x80088C44&RR_RAM_MASK),&b,4);}
 }
 // Fast CPU timing for the menu loop (race_timing.py rr_fast_gate_vblank): the
 // frontend overlay's steady menu state (state 2; loading is 3, racing 1).
 extern "C" int rr_menu_fast_ok(void){
  if(!menu60()||!frontend_overlay())return 0;
  const uint32_t ctx=word(0x8005B2F8);
- return ram(ctx,4)&&memory_get_ram_ptr()[ctx&0x1fffff]==2;
+ return ram(ctx,4)&&memory_get_ram_ptr()[ctx&RR_RAM_MASK]==2;
 }
 // Every animated menu picture (movie panels, the stopwatch, bikes) is one
 // chunked MDEC stream stepped by the player 0x800627BC: one frame per track per
@@ -935,7 +937,7 @@ extern "C" int rr_menu_fast_ok(void){
 // picture. A held pass therefore copies the last frame from the other buffer
 // (the one on screen, which holds it) with a GP0 VRAM copy: the GPU is idle
 // here (the pass's DrawSync is done) and the copy is what MoveImage sends.
-static uint16_t half16(uint32_t p){uint16_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&0x1fffff),2);return v;}
+static uint16_t half16(uint32_t p){uint16_t v;std::memcpy(&v,memory_get_ram_ptr()+(p&RR_RAM_MASK),2);return v;}
 // Menu pictures keep their proportions in widescreen. The player writes the
 // frame's VRAM rectangle (work block *0x800810E8: +0 x, +2 y, +4 width, +6
 // height, draw-buffer offset included) before it decodes the strips; at
@@ -981,7 +983,7 @@ static void picture_pace(CPUState*c,uint32_t pc){
   // up before MDEC finished: full-screen FMVs lost their last 4 of 20 strips.
   // A longer bound only matters if MDEC stalls.
   const uint32_t at=c->gpr[29]+24;
-  if(word(0x80062824)==0x0000B821u&&menu60()&&ram(at,4)&&word(at)==0x30D40u){uint32_t v=0x30D40u*16;std::memcpy(memory_get_ram_ptr()+(at&0x1fffff),&v,4);}
+  if(word(0x80062824)==0x0000B821u&&menu60()&&ram(at,4)&&word(at)==0x30D40u){uint32_t v=0x30D40u*16;std::memcpy(memory_get_ram_ptr()+(at&RR_RAM_MASK),&v,4);}
   return;
  }
  if(!menu60()){if((int)c->gpr[5]>0)psx_mod_counter_add("rr.menu.picture_steps",1);return;}   // stock: count only
@@ -1002,7 +1004,7 @@ static void picture_pace(CPUState*c,uint32_t pc){
  // (*0x800810E8: +4 width, +6 height), valid for the player stepped last.
  const uint32_t disp=word(0x8005B470),work=word(0x800810E8);
  if(tracks!=1||stepped_key!=key||!ram(disp,0x100)||!ram(work,8)||!ram(key,36))return;
- const uint8_t cur=memory_get_ram_ptr()[(disp+5)&0x1fffff];if(cur>1)return;
+ const uint8_t cur=memory_get_ram_ptr()[(disp+5)&RR_RAM_MASK];if(cur>1)return;
  const int dx=(int16_t)half16(disp+16+cur*0x70+8),dy=(int16_t)half16(disp+16+cur*0x70+10);
  const int sx=(int16_t)half16(disp+16+(1-cur)*0x70+8),sy=(int16_t)half16(disp+16+(1-cur)*0x70+10);
  const int x=(int)word(key+28),y=(int)word(key+32),w=half16(work+4),h=half16(work+6);
@@ -1236,7 +1238,7 @@ static bool dir_picture_256x112(uint32_t name){
 static std::atomic<int> under_list{0};
 static int page_slot_xy(int&x,int&y,bool*list){
  const uint32_t ctx=word(0x8005B2F8),m=word(0x8009C5C8);
- if(!ram(ctx,4)||memory_get_ram_ptr()[ctx&0x1fffff]!=2||!ram(m,0x14))return -1;
+ if(!ram(ctx,4)||memory_get_ram_ptr()[ctx&RR_RAM_MASK]!=2||!ram(m,0x14))return -1;
  const uint32_t table=word(m+0x10);const int count=(uint16_t)half(m+8);
  if(count<=0||count>40||!ram(table,(unsigned)count*120))return -1;
  for(int i=0;i<count;i++){const uint32_t r=table+i*120;
@@ -1354,4 +1356,4 @@ extern "C" int rr_ui_panel(int y0,int y1,uint32_t src,int*rx0,int*ry0,int*rx1,in
 // emulated VBlank is the same guest moment on both PCs.
 namespace rrpc{void big_world_tick();}   // pc_services.cpp: more road loaded ahead
 extern "C" void rr_path_trace(void);
-extern "C" void __wrap_gpu_vblank_tick(){menu_uncap();__real_gpu_vblank_tick();rr_path_trace();rrpc::net_guest_tick();rrpc::demo_tick();rrpc::jail_tick();rrpc::unblink_players();rrpc::grid_tick();rrpc::big_world_tick();}
+extern "C" void __wrap_gpu_vblank_tick(){menu_uncap();__real_gpu_vblank_tick();rrpc::rl_frame();rr_path_trace();rrpc::net_guest_tick();rrpc::demo_tick();rrpc::jail_tick();rrpc::unblink_players();rrpc::grid_tick();rrpc::big_world_tick();}

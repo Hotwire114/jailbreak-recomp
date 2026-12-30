@@ -21,7 +21,7 @@ def files(package):
     out = [package / 'source' / n for n in names] + [package / 'source/runtime-CMakeLists.txt']
     out += sorted((package / 'source/netplay-shim').rglob('*'))
     out += sorted((package / 'tools').glob('*.py')) + sorted((package / 'recipe').rglob('*'))
-    return [p for p in out if p.is_file() and '__pycache__' not in p.parts]
+    return [p for p in out if p.is_file() and '__pycache__' not in p.parts and p.suffix not in ('.old-update', '.new-update')]   # (not what an update just replaced)
 
 def build_id(package):
     package = pathlib.Path(package).resolve(); h = hashlib.sha256()

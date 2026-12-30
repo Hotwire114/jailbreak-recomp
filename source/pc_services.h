@@ -6,6 +6,7 @@ struct GraphicsOptions { int resolution=1, filter=0, fullscreen=0,aspect=0,detai
     int aa=0, scanlines=0, draw=0;   // steps of gfx_options.h: anti-aliasing, scanlines, draw distance
     int post[4]={0,0,0,0};           // post effects (gfx_options.h rr_post_*): bloom, sharpen, colour, vignette
     int shadow=0;                    // Shadow smoothing (gfx_options.h rr_shadow_*)
+    int hdr=0;                       // HDR (gfx_options.h rr_hdr_*)
     int performance=0; };            // [system] performance: 0 off, 1 FPS + frame times, 2 + graph (stall_hunter.cpp)
 bool cycle_performance();
 void big_world_tick();   // more road loaded ahead ([display] road_ahead), every VBlank
@@ -24,7 +25,7 @@ void steady_size();
 uint16_t intro_skip_filter(uint16_t buttons);
 // Display rows: 0 render, 1 filter, 2 window, 3 texture correction, 4 aspect,
 // 5 frame rate, 6 anti-aliasing, 7 scanlines, 8 draw distance, 9-12 post
-// effects (bloom, sharpening, colour, vignette), 13 shadow smoothing.
+// effects (bloom, sharpening, colour, vignette), 13 shadow smoothing, 14 HDR.
 // dir: +1 next value, -1 previous (multi-value rows).
 bool change_graphics(int item, int dir=1);
 void pc_tick(bool racing, bool paused);

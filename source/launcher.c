@@ -68,7 +68,8 @@ static int model_detail;   /* level of detail: step index into the tuned steps (
  * low_latency / scanlines / draw_distance. Anti-aliasing, scanlines and draw
  * distance also change live in game. */
 #include "gfx_options.h"
-static int aa_mode,vsync_on=1,low_latency=1,scanline_mode,draw_mode,post_fx[4],shadow_mode;   /* post_fx: bloom, sharpen, colour, vignette (gfx_options.h) */
+#include "hdr_screen.h"
+static int aa_mode,vsync_on=1,low_latency=1,scanline_mode,draw_mode,post_fx[4],shadow_mode,hdr_mode;   /* post_fx: bloom, sharpen, colour, vignette (gfx_options.h) */
 static int orig_steps(int k){return k==ORIG_RES?5:k==ORIG_FILTER?rr_filter_steps:k==ORIG_ASPECT||k==ORIG_RATE?3:2;}
 /* tuning.ini (tuning.h): the saved menus, labels and level-of-detail steps.
  * The Developer page (dev_editor.h) edits a draft and saves on request. */
@@ -151,17 +152,66 @@ static void mod_reload(void){
 #define RR_KEY_ACTIONS 18
 static const wchar_t *control_names[]={L"Accelerate",L"Brake",L"Steer left",L"Steer right",L"Primary attack",L"Alternate attack",L"Kick",L"Pause",L"Change camera",
     L"Menu up",L"Nitro / menu down",L"Look back",L"Cycle weapon",L"Taunt",L"L3",L"R3",L"PC menu",L"Import music (Jukebox)"};
+/* On the keyboard the game's D-pad Up / Down are only for menus and moves, and the game never uses R3: its row is the
+   Nitro key (controls_screen.cpp nitro_word). */
+static const wchar_t *action_name(int i,int pad){return pad?control_names[i]:i==9?L"Menu up / super move":i==10?L"Menu down / super move":i==15?L"Nitro":control_names[i];}
+/* keybinds.ini and the game name a key by its place, with the letter a US keyboard has there: scan codes 0x02 to 0x35
+   (a space: no such key; the comma has none either, keybinds.ini reads one as "or"). */
+static const char key_pos[]="1234567890-=  QWERTYUIOP[]  ASDFGHJKL;'` \\ZXCVBNM ./";
+/* What the player's own keyboard has on that key (0: nothing plain, so the US letter is shown). */
+#ifdef _WIN32
+static unsigned key_label(unsigned sc){return MapVirtualKeyW(MapVirtualKeyW(sc,MAPVK_VSC_TO_VK),MAPVK_VK_TO_CHAR)&0xFFFF;}
+#else
+unsigned rr_linux_key_label(unsigned sc);
+#define key_label rr_linux_key_label
+#endif
+/* A key as the launcher shows it (keybinds.ini and the game keep SDL's names). */
+static const wchar_t *key_shown(const wchar_t *name){
+    if(name[0]>'9'||(name[0]&&name[0]<'0'))if(!name[1])for(unsigned i=0;key_pos[i];i++)if(key_pos[i]!=' '&&(wchar_t)key_pos[i]==towupper(name[0])){
+        static wchar_t own[2];unsigned c=key_label(i+2);if((c>='a'&&c<='z')||(c>=0xE0&&c<=0xFE&&c!=0xF7))c-=0x20;if((c>0x20&&c<0x7F)||(c>0xA0&&c<0x100)){own[0]=(wchar_t)c;return own;}break;}
+    static const wchar_t *const n[][2]={{L"Up",L"Up arrow"},{L"Down",L"Down arrow"},{L"Left",L"Left arrow"},{L"Right",L"Right arrow"},{L"Return",L"Enter"},{L"PageUp",L"Page Up"},{L"PageDown",L"Page Down"},{L"CapsLock",L"Caps Lock"}};
+    for(int i=0;i<(int)(sizeof n/sizeof*n);i++)if(!_wcsicmp(name,n[i][0]))return n[i][1];return name;}
+/* The keys page's help: what the action does, then how to change it. */
+static const wchar_t *keys_help(int k,wchar_t *out,size_t cap){
+    static const wchar_t *const what[RR_KEY_ACTIONS]={L"Speeds up while you hold it.",L"Slows the bike down while you hold it.",L"Steers left. In menus it moves left.",L"Steers right. In menus it moves right.",
+        L"Hits with your fist, or with the weapon in your hand.",L"Your second attack, with your fist or your weapon.",L"Kicks the rider next to you.",L"Pauses the race.",L"Changes the camera view.",
+        L"Moves up in menus. In a race, hold it and attack for a super move.",NULL,L"Shows what is behind you.",L"Swaps between the weapons you carry.",L"Taunts the other riders.",
+        L"Not used in Digital; the game's Analog setups use it.",NULL,L"Opens or closes the PC menu, on the main menu or while paused.",L"Adds a music file while the game's Jukebox is open."};
+    const wchar_t *w=what[k];
+    if(k==10)w=gamepad_map?L"Hold it and tap Accelerate twice for a nitro, on bikes that have them. In menus it moves down.":L"Moves down in menus. In a race, hold it and attack for a super move.";
+    if(k==15)w=gamepad_map?L"The game does not use this button.":L"Uses one nitro with a single press, if your bike has any.";
+    if(gamepad_map&&k==9)w=L"Moves up in menus. In a race, hold it and attack for a super move.";
+    swprintf(out,cap,L"%ls\n%ls",w,gamepad_map?L"Left / Right picks its button. Applies next time you play.":L"Select it, then press the new key. If another action has that key, the two swap. Applies next time you play.");return out;}
 static const char *control_buttons[]={"cross","square","left","right","r1","l1","r2","start","select","up","down","circle","triangle","l2","l3","r3"};
 static wchar_t controls[RR_KEY_ACTIONS][40]={L"X",L"Z",L"Left",L"Right",L"W",L"Q",L"R",L"Return",L"Right Shift",L"Up",L"Down",L"S",L"A",L"E",L"T",L"Y",L"F6",L"F7"};
 /* Key layouts (GitHub issue, 15 Dec: one recommended scheme on the arrow keys, one on WASD, each
-   playing races and menus without a clash). Arrow keys = the defaults above. In menus the arrows,
-   Enter and Esc always work too (controls_screen.cpp menu keys). */
-static const wchar_t *key_layouts[2][RR_KEY_ACTIONS]={
+   playing races and menus without a clash). In menus the arrows, Enter and Esc always work too
+   (controls_screen.cpp menu keys). 1.4.0: Up / Down or W / S go and brake, one key is the nitro.
+   A new install starts on the first; the two from before 1.4.0 are Classic, and the defaults above
+   stay the first of those, for an install that has never saved a key (owner, 29 Dec: no change for
+   people already playing). keys_v 2: one of the new two was chosen; the game's menus follow it. */
+#define KEY_LAYOUTS 4
+static int keys_v=1;
+static const wchar_t *key_layouts[KEY_LAYOUTS][RR_KEY_ACTIONS]={
+    {L"Up",L"Down",L"Left",L"Right",L"A",L"S",L"D",L"Return",L"C",L"Z",L"X",L"Q",L"W",L"E",L"T",L"Space",L"F6",L"F7"},
+    {L"W",L"S",L"A",L"D",L"J",L"K",L"L",L"Return",L"C",L"I",L"M",L"Q",L"E",L"R",L"1",L"Space",L"F6",L"F7"},
     {L"X",L"Z",L"Left",L"Right",L"W",L"Q",L"R",L"Return",L"Right Shift",L"Up",L"Down",L"S",L"A",L"E",L"T",L"Y",L"F6",L"F7"},
     {L"Space",L"Left Shift",L"A",L"D",L"J",L"K",L"L",L"Return",L"C",L"W",L"S",L"Q",L"E",L"R",L"1",L"2",L"F6",L"F7"}};
-static const wchar_t *key_layout_names[]={L"Arrow keys",L"WASD",L"Custom"};
-static int key_layout(void){for(int l=0;l<2;l++){int same=1;for(int i=0;i<RR_KEY_ACTIONS&&same;i++)same=!_wcsicmp(controls[i],key_layouts[l][i]);if(same)return l;}return 2;}
-static void key_layout_apply(int l){for(int i=0;i<RR_KEY_ACTIONS;i++)wcscpy(controls[i],key_layouts[l][i]);}
+static const wchar_t *key_layout_names[]={L"Arrow keys",L"WASD",L"Classic arrows",L"Classic WASD",L"Custom"};
+static int key_layout(void){for(int l=0;l<KEY_LAYOUTS;l++){int same=1;for(int i=0;i<RR_KEY_ACTIONS&&same;i++)same=!_wcsicmp(controls[i],key_layouts[l][i]);if(same)return l;}return KEY_LAYOUTS;}
+static void key_layout_apply(int l){for(int i=0;i<RR_KEY_ACTIONS;i++)wcscpy(controls[i],key_layouts[l][i]);keys_v=l<2?2:1;}
+/* Keys of the player's own (Custom) are kept while they try the presets: Custom comes round again after the last one. */
+static wchar_t own_keys[RR_KEY_ACTIONS][40];static int own_keys_v;   /* 0: none */
+static void key_preset_step(int dir){
+    int l=key_layout();if(l==KEY_LAYOUTS){memcpy(own_keys,controls,sizeof own_keys);own_keys_v=keys_v;}
+    const int n=KEY_LAYOUTS+(own_keys_v!=0);l=(l+(dir<0?n-1:1))%n;
+    if(l==KEY_LAYOUTS){memcpy(controls,own_keys,sizeof own_keys);keys_v=own_keys_v;}else key_layout_apply(l);}
+static void load_own_keys(void){own_keys_v=GetPrivateProfileIntW(L"controls",L"own_keys_v",0,ini);if(own_keys_v<0||own_keys_v>2)own_keys_v=0;
+    for(int i=0;i<RR_KEY_ACTIONS;i++){wchar_t key[12];swprintf(key,12,L"own_key%d",i);GetPrivateProfileStringW(L"controls",key,L"",own_keys[i],40,ini);}}
+static void save_keys(void){wchar_t key[12],value[12];
+    if(own_keys_v){for(int i=0;i<RR_KEY_ACTIONS;i++){swprintf(key,12,L"own_key%d",i);WritePrivateProfileStringW(L"controls",key,own_keys[i],ini);}swprintf(value,12,L"%d",own_keys_v);WritePrivateProfileStringW(L"controls",L"own_keys_v",value,ini);}
+    for(int i=0;i<RR_KEY_ACTIONS;i++){swprintf(key,12,L"key%d",i);WritePrivateProfileStringW(L"controls",key,controls[i],ini);}
+    swprintf(value,12,L"%d",keys_v);WritePrivateProfileStringW(L"controls",L"keys_v",value,ini);}
 static __attribute__((unused)) int key_bound(const wchar_t *name){   /* public release: config.ini */for(int i=0;i<RR_KEY_ACTIONS;i++)if(controls[i][0]&&!_wcsicmp(controls[i],name))return 1;return 0;}
 static wchar_t padcontrols[RR_PAD_ACTIONS][40]={L"a",L"x",L"dpleft",L"dpright",L"rightshoulder",L"leftshoulder",L"righttrigger",L"start",L"back",L"dpup",L"dpdown",L"b",L"y",L"lefttrigger",L"leftstick",L"rightstick"};
 static const wchar_t *resolution_names[]={L"Native",L"720p",L"1080p",L"1440p",L"4K"};
@@ -236,6 +286,7 @@ static void settings(void){
      for(int i=0;i<3;i++){*vals[i]=GetPrivateProfileIntW(L"display",keys[i],0,ini);if(*vals[i]<0||*vals[i]>=steps[i])*vals[i]=0;}}
     for(int e=0;e<rr_post_effects;e++){wchar_t key[16];swprintf(key,16,L"%hs",rr_post_key(e));post_fx[e]=GetPrivateProfileIntW(L"display",key,0,ini);if(post_fx[e]<0||post_fx[e]>=rr_post_steps)post_fx[e]=0;}
     shadow_mode=GetPrivateProfileIntW(L"display",L"shadow",0,ini);if(shadow_mode<0||shadow_mode>=rr_shadow_steps)shadow_mode=0;
+    hdr_mode=GetPrivateProfileIntW(L"display",L"hdr",0,ini);if(hdr_mode<0||hdr_mode>=rr_hdr_steps)hdr_mode=0;
     vsync_on=GetPrivateProfileIntW(L"display",L"vsync",1,ini)!=0;low_latency=GetPrivateProfileIntW(L"display",L"low_latency",1,ini)!=0;
 #ifdef RR_PUBLIC_RELEASE
     dev_unlocked=0;
@@ -269,6 +320,10 @@ static void settings(void){
      WideCharToMultiByte(CP_UTF8,0,fp,-1,online_fp,65,NULL,NULL);online_runtime=dir;online_ready=1;lobby_ready=1;}
     slowdown_mode=GetPrivateProfileIntW(L"performance",L"slowdown_reduction",0,ini);if(slowdown_mode<0||slowdown_mode>1)slowdown_mode=0;
     for(int k=0;k<ORIG_COUNT;k++){orig[k]=GetPrivateProfileIntW(L"original",orig_keys[k],0,ini);if(orig[k]<0||orig[k]>=orig_steps(k))orig[k]=0;}
+    /* A new install: no game imported yet, no first-run page, no saved key. Saved at once, so
+       that closing the launcher half way through the setup keeps it. */
+    {wchar_t k[4];GetPrivateProfileStringW(L"controls",L"key0",L"",k,4,ini);if(!k[0]&&!preset_chosen&&!exists(discfile)){key_layout_apply(0);save_keys();}}
+    keys_v=GetPrivateProfileIntW(L"controls",L"keys_v",keys_v,ini)>=2?2:1;load_own_keys();
     for(int i=0;i<RR_KEY_ACTIONS;i++){wchar_t key[12];swprintf(key,12,L"key%d",i);GetPrivateProfileStringW(L"controls",key,controls[i],controls[i],40,ini);if(i<RR_PAD_ACTIONS){swprintf(key,12,L"pad%d",i);GetPrivateProfileStringW(L"controls",key,padcontrols[i],padcontrols[i],40,ini);}}
     /* Rows added after 1.2.4 (Up / Down to R3, the PC keys) start on the keys that
        used to be fixed; one the player has since given to an earlier action stays
@@ -282,6 +337,7 @@ static void save_settings(void){
      for(int i=0;i<5;i++){wchar_t value[8];swprintf(value,8,L"%d",vals[i]);WritePrivateProfileStringW(L"display",keys[i],value,ini);}}
     for(int e=0;e<rr_post_effects;e++){wchar_t key[16],value[8];swprintf(key,16,L"%hs",rr_post_key(e));swprintf(value,8,L"%d",post_fx[e]);WritePrivateProfileStringW(L"display",key,value,ini);}
     {wchar_t value[8];swprintf(value,8,L"%d",shadow_mode);WritePrivateProfileStringW(L"display",L"shadow",value,ini);}
+    {wchar_t value[8];swprintf(value,8,L"%d",hdr_mode);WritePrivateProfileStringW(L"display",L"hdr",value,ini);}
     {wchar_t value[8];swprintf(value,8,L"%d",aspect);WritePrivateProfileStringW(L"display",L"aspect",value,ini);}
     WritePrivateProfileStringW(L"display",L"hd_ui",hd_ui?L"1":L"0",ini);WritePrivateProfileStringW(L"display",L"fmv_wide",fmv_wide?L"1":L"0",ini);
     /* Retired keys: HD text follows HD UI; Enhanced always skips the boot animation. */
@@ -306,7 +362,7 @@ static void save_settings(void){
     for(int k=0;k<ORIG_COUNT;k++){swprintf(value,12,L"%d",orig[k]);WritePrivateProfileStringW(L"original",orig_keys[k],value,ini);}
     WritePrivateProfileStringW(L"online",L"address",online_address,ini);swprintf(value,12,L"%d",online_port);WritePrivateProfileStringW(L"online",L"port",value,ini);
     swprintf(value,12,L"%d",online_delay);WritePrivateProfileStringW(L"online",L"delay",value,ini);
-    for(int i=0;i<RR_KEY_ACTIONS;i++){wchar_t key[12];swprintf(key,12,L"key%d",i);WritePrivateProfileStringW(L"controls",key,controls[i],ini);if(i<RR_PAD_ACTIONS){swprintf(key,12,L"pad%d",i);WritePrivateProfileStringW(L"controls",key,padcontrols[i],ini);}}
+    save_keys();for(int i=0;i<RR_PAD_ACTIONS;i++){wchar_t key[12];swprintf(key,12,L"pad%d",i);WritePrivateProfileStringW(L"controls",key,padcontrols[i],ini);}
 }
 /* Display presets (Options > Display > Preset, and the first-run page): each
  * sets the picture and performance settings below; the window choice, audio,
@@ -327,8 +383,8 @@ static void save_settings(void);
 static void apply_preset(int p){if(p<0||p>2)return;for(int k=0;k<PRESET_FIELDS;k++)*preset_field(k)=preset_value(p,k);save_settings();}
 /* A new install (this is its first-run page) starts on the game's Digital 1 controls: A / Cross accelerates, the left stick
    still steers (owner, 20 Dec; the US game's own start is Analog 1, right stick up). The game's Controllers screen still
-   switches, and an existing install keeps what it has. */
-static void default_controls(void){const wchar_t*k[]={L"p1_pad_config",L"p2_pad_config"};
+   switches, and an existing install keeps what it has. Its keys (settings) are saved here with it. */
+static void default_controls(void){const wchar_t*k[]={L"p1_pad_config",L"p2_pad_config"};if(keys_v==2)save_keys();
     for(int i=0;i<2;i++)if((int)GetPrivateProfileIntW(L"controls",k[i],-1,ini)<0)WritePrivateProfileStringW(L"controls",k[i],L"0",ini);}
 static void mark_preset_chosen(void){if(!preset_chosen)default_controls();preset_chosen=1;WritePrivateProfileStringW(L"launcher",L"preset_chosen",L"1",ini);}
 /* Why a file is not the supported disc, in the player's words. */
@@ -402,10 +458,15 @@ static int write_runtime_settings(void){
        race-gated fast timing, which a second cycle scale would distort. */
     int ok=!ferror(f);if(fclose(f))ok=0;
     join(path,runtime,L"keybinds.ini");f=_wfopen(path,L"wb");if(f){
-        /* A keyboard Player 2 takes the launcher's key map (Player 1 is then on
-           a controller); without a [player2] section the runtime would fall
-           back to its stock layout. */
-        for(int p=1;p<=(p2_device==2?2:1);p++){fprintf(f,"[player%d]\n",p);
+        /* One player has the keyboard: Player 2 if they chose it (Player 1 is then
+           on a controller), else Player 1; online it is always the first seat's.
+           The runtime reads keys for every seat, a controller's too, and gives one
+           without keys here its stock layout, so the others get a section of their
+           own with none (R3, which the game never uses, on a key no keyboard has:
+           a section with nothing at all counts as missing). */
+        const int keyboard_seat=p2_device==2&&!online_launch?2:1;
+        for(int p=1;p<=4;p++){fprintf(f,"[player%d]\n",p);
+        if(p!=keyboard_seat){for(int i=0;i<RR_PAD_ACTIONS;i++)fprintf(f,"%s=%s\n",control_buttons[i],i==15?"F24":"");fputs("rs_up=\nrs_down=\nls_left=\nls_right=\nls_up=\nls_down=\n",f);continue;}
         for(int i=0;i<RR_PAD_ACTIONS;i++){fprintf(f,"%s=",control_buttons[i]);utf8(f,controls[i]);fputc('\n',f);}
         /* The sticks follow the same keys: right stick up / down = Accelerate / Brake, left stick = steering and Up / Down. */
         const char*axes[]={"rs_up","rs_down","ls_left","ls_right"};for(int i=0;i<4;i++){fprintf(f,"%s=",axes[i]);utf8(f,controls[i]);fputc('\n',f);}
@@ -441,6 +502,7 @@ static int write_runtime_settings(void){
 /* Each game gets a private environment. Stray developer/engine overrides must
  * not enable an enhancement in Original, or override saved launcher choices.
  * The explicit local test save remains supported; the parent is unchanged. */
+static const char *launcher_version(void);   /* launcher_update.h */
 static wchar_t *game_environment(void){
     wchar_t *old=GetEnvironmentStringsW();if(!old)return NULL;size_t n=0;
     for(wchar_t*p=old;*p;p+=wcslen(p)+1)n+=wcslen(p)+1;
@@ -451,6 +513,7 @@ static wchar_t *game_environment(void){
         size_t len=wcslen(p)+1;memcpy(dest,p,len*sizeof(wchar_t));dest+=len;
     }if(!added){memcpy(dest,owned,sizeof(owned));dest+=sizeof(owned)/sizeof(wchar_t);}
     /* Saves > Quick resume: the runtime loads this player slot once it starts. */
+    dest+=swprintf(dest,40,L"RR_GAME_VERSION=%hs",launcher_version())+1;   /* recomp_launcher.cpp */
     if(resume_slot>0&&!online_launch){dest+=swprintf(dest,24,L"RR_QUICK_RESUME=%d",resume_slot)+1;resume_slot=0;}
     /* Level of detail: the chosen step of tuning.ini's steps, as the switch
        distance in percent (pc_services.cpp lod_percent reads RR_LOD_SCALE). */
@@ -1045,13 +1108,13 @@ static void native_action(void){
     if(page==11){if(selected==0)return;if(selected==1){fast_loading=!fast_loading;save_settings();}else if(selected==2){skip_intro=!skip_intro;save_settings();}else if(selected==3)open_page(1);else{start_game_directly=!start_game_directly;save_settings();if(start_game_directly)notice(L"NEXT TIME THE GAME STARTS STRAIGHT AWAY — HOLD SHIFT WHILE OPENING FOR THE LAUNCHER");}InvalidateRect(mainwindow,NULL,FALSE);return;}
     if(page==SETUP_PAGE){apply_preset(selected);mark_preset_chosen();page=selected=list_first=nav_depth=0;notice(L"PRESET APPLIED — CHANGE IT ANY TIME IN OPTIONS > DISPLAY");InvalidateRect(mainwindow,NULL,FALSE);return;}
     if(page==10){if(selected>=RR_ACH_COUNT)ach_reset();InvalidateRect(mainwindow,NULL,FALSE);return;}
-    if(page==1){if(selected==0){device=!device;if(!device&&p2_device==2)p2_device=1;}else if(selected==1)p2_cycle(1);else if(selected==2)p3_device=!p3_device;else if(selected==3)p4_device=!p4_device;else if(selected==4)gamepad_map=!gamepad_map;else if(!gamepad_map&&selected==5+RR_KEY_ACTIONS)key_layout_apply(key_layout()==0?1:0);else if(gamepad_map){int row=selected-5,index=0;if(row>=RR_PAD_ACTIONS)return;while(index<16&&wcscmp(pad_sources[index],padcontrols[row]))index++;wcscpy(padcontrols[row],pad_sources[(index+1)%16]);}else binding=selected-5;save_settings();}
+    if(page==1){if(selected==0){device=!device;if(!device&&p2_device==2)p2_device=1;}else if(selected==1)p2_cycle(1);else if(selected==2)p3_device=!p3_device;else if(selected==3)p4_device=!p4_device;else if(selected==4)gamepad_map=!gamepad_map;else if(selected==5+RR_KEY_ACTIONS)key_preset_step(1);else if(selected==6+RR_KEY_ACTIONS||selected==7+RR_KEY_ACTIONS){gamepad_map=selected==7+RR_KEY_ACTIONS;open_page(KEYS_PAGE);return;}else if(gamepad_map){int row=selected-5,index=0;if(row>=RR_PAD_ACTIONS)return;while(index<16&&wcscmp(pad_sources[index],padcontrols[row]))index++;wcscpy(padcontrols[row],pad_sources[(index+1)%16]);}else binding=selected-5;save_settings();}
     if(page==2&&selected>=21&&selected<=24){open_page(DISPLAY_GROUP_FIRST+selected-21);return;}   /* Screen, Picture, Detail, Effects */
     if(page==2&&selected==15){int p=current_preset();apply_preset(p==PRESET_CUSTOM?0:(p+1)%3);InvalidateRect(mainwindow,NULL,FALSE);return;}
     if(page==2){if(selected==0)resolution=(resolution+1)%5;else if(selected==1)filter=(filter+1)%rr_filter_steps;else if(selected==2)fullscreen_mode=!fullscreen_mode;else if(selected==3)texture_correction=(texture_correction+1)%rr_tc_offered;else if(selected==4)hd_ui=!hd_ui;else if(selected==5)larger_text=!larger_text;else if(selected==6)aspect=(aspect+1)%3;else if(selected==7)smooth_motion=(smooth_motion+1)%3;else if(selected==8)fmv_wide=!fmv_wide;else if(selected==9)model_detail=(model_detail+1)%tn_live.lod_n;
         else if(selected==10)aa_mode=(aa_mode+1)%rr_aa_steps;else if(selected==11)vsync_on=!vsync_on;else if(selected==12)low_latency=!low_latency;
         else if(selected==13)scanline_mode=(scanline_mode+1)%rr_scanline_steps;else if(selected==14)draw_mode=(draw_mode+1)%rr_draw_steps;
-        else if(selected>=16&&selected<20)post_fx[selected-16]=(post_fx[selected-16]+1)%rr_post_steps;else if(selected==20)shadow_mode=(shadow_mode+1)%rr_shadow_steps;save_settings();}
+        else if(selected>=16&&selected<20)post_fx[selected-16]=(post_fx[selected-16]+1)%rr_post_steps;else if(selected==20)shadow_mode=(shadow_mode+1)%rr_shadow_steps;else if(selected==25)hdr_mode=(hdr_mode+1)%rr_hdr_steps;save_settings();}
     if(page==3){if(selected==0)import_mod();else if(selected==1){wchar_t path[32768];join(path,store,L"mods");ensure(path);ShellExecuteW(mainwindow,L"open",path,NULL,NULL,SW_SHOWNORMAL);}else if(selected==2)run_mod(L"dump",NULL);else if(selected-3<mod_count)run_mod(L"toggle",mod_ids[selected-3]);}
     if(page==4){if(selected==0)import_disc();else if(selected==1)ShellExecuteW(mainwindow,L"open",store,NULL,NULL,SW_SHOWNORMAL);else if(selected==2)run_setup_again();else if(selected==3)report_problem();else if(selected==4){if(update_version[0])update_install();else update_check(1);}else if(selected==5)folder_change(1);else if(selected==6)make_android();else if(selected==7)un_open();else if(selected==8)rr3d_disc_pick();}
     if(page==6){if(selected==0){rename_riders=!rename_riders;save_settings();}else edit_rider_name(selected-1);}
@@ -1078,6 +1141,9 @@ static void native_adjust(int dir);
 static void adjust(int dir){
     if(busy||binding>=0||!row_count())return;
     if(IS_DEV(page)){dev_adjust(dir);InvalidateRect(mainwindow,NULL,FALSE);return;}
+    /* The keys page has two columns: Left / Right crosses to the row level with this one. (A controller's rows change instead.) */
+    if(page==KEYS_PAGE&&!gamepad_map){int best=-1;for(int i=0;i<row_count();i++)if(keys_right(i)==(dir>0)&&keys_right(selected)!=(dir>0)&&(best<0||fabs(list_row_y(i)-list_row_y(selected))<fabs(list_row_y(best)-list_row_y(selected))))best=i;
+        if(best>=0)selected=best;InvalidateRect(mainwindow,NULL,FALSE);return;}
     int np;if(DYN_PAGE(page)||!nat_enter(selected,&np)){if(DYN_PAGE(page))native_adjust(dir);return;}
     native_adjust(dir);nat_leave(np);
 }
@@ -1091,10 +1157,12 @@ static void native_adjust(int dir){
     else if(page==ORIGINAL_PAGE&&selected>=1&&selected<=ORIG_COUNT){int k=selected-1,n=orig_steps(k);orig[k]=(orig[k]+(dir>0?1:n-1))%n;save_settings();}
     else if(page==2&&(selected==0||selected==6||selected==7)){if(selected==0)resolution=(resolution+(dir>0?1:4))%5;else if(selected==6)aspect=(aspect+(dir>0?1:2))%3;else smooth_motion=(smooth_motion+(dir>0?1:2))%3;save_settings();}
     else if(page==2&&selected==9){int next=model_detail+(dir>0?1:-1);if(next>=0&&next<tn_live.lod_n){model_detail=next;save_settings();}}
-    else if(page==2&&(selected==1||selected==3||selected==10||selected==13||selected==14||(selected>=16&&selected<=20))){int*v=selected==1?&filter:selected==3?&texture_correction:selected==10?&aa_mode:selected==13?&scanline_mode:selected==14?&draw_mode:selected==20?&shadow_mode:&post_fx[selected-16];
-        int n=selected==1?rr_filter_steps:selected==3?rr_tc_offered:selected==10?rr_aa_steps:selected==13?rr_scanline_steps:selected==14?rr_draw_steps:selected==20?rr_shadow_steps:rr_post_steps;*v=selected==3?rr_tc_step(*v):(*v+(dir>0?1:n-1))%n;save_settings();}
+    else if(page==2&&(selected==1||selected==3||selected==10||selected==13||selected==14||(selected>=16&&selected<=20)||selected==25)){int*v=selected==25?&hdr_mode:selected==1?&filter:selected==3?&texture_correction:selected==10?&aa_mode:selected==13?&scanline_mode:selected==14?&draw_mode:selected==20?&shadow_mode:&post_fx[selected-16];
+        int n=selected==25?rr_hdr_steps:selected==1?rr_filter_steps:selected==3?rr_tc_offered:selected==10?rr_aa_steps:selected==13?rr_scanline_steps:selected==14?rr_draw_steps:selected==20?rr_shadow_steps:rr_post_steps;*v=selected==3?rr_tc_step(*v):(*v+(dir>0?1:n-1))%n;save_settings();}
     else if(page==11&&(selected==1||selected==2||selected==4)){int*v=selected==1?&fast_loading:selected==2?&skip_intro:&start_game_directly;*v=!*v;save_settings();}
     else if(page==1&&selected==1){p2_cycle(dir);save_settings();}
+    else if(page==1&&gamepad_map&&selected>=5&&selected<5+RR_PAD_ACTIONS){int row=selected-5,index=0;while(index<16&&wcscmp(pad_sources[index],padcontrols[row]))index++;wcscpy(padcontrols[row],pad_sources[index>15?0:(index+(dir>0?1:15))%16]);save_settings();}
+    else if(page==1&&selected==5+RR_KEY_ACTIONS){key_preset_step(dir);save_settings();}
     else if(page==1&&(selected==2||selected==3)){if(selected==2)p3_device=!p3_device;else p4_device=!p4_device;save_settings();}
     else if(page==13&&selected==1){if(music_count){music_index=(music_index+(dir>0?1:music_count-1))%music_count;save_settings();}}
     else if(page==14&&selected<2){voices[selected]=rr_owner_voice_step(discfile,voices[selected],selected,dir);voice_preview(voices[selected],selected);save_settings();}
@@ -1106,19 +1174,17 @@ static int mouse_tracking;
 static int mouse_hit(LPARAM lp,int*row){RECT r;GetClientRect(mainwindow,&r);ui_layout(r.right,r.bottom);return ui_hit((short)LOWORD(lp),(short)HIWORD(lp),row);}
 /* The pressed key under SDL's scancode name (what keybinds.ini and the game read):
    left / right Shift, Ctrl and Alt apart, the keypad (with Num Lock on or off),
-   punctuation by its position (not the comma: keybinds.ini reads one as "or").
-   Letters and digits keep the key's own letter. */
+   letters, digits and punctuation by their place (key_pos), as the game reads them. */
 static int binding_name(WPARAM key,LPARAM lp,wchar_t name[40]){
     const unsigned sc=(unsigned)(lp>>16)&0xFF;const int ext=(int)(lp>>24)&1;name[0]=0;
-    if((key>='A'&&key<='Z')||(key>='0'&&key<='9')){name[0]=(wchar_t)key;name[1]=0;return 1;}
+    if(!ext&&sc>=2&&sc-2<sizeof key_pos-1&&key_pos[sc-2]!=' '){name[0]=(wchar_t)key_pos[sc-2];name[1]=0;return 1;}
+    if((key>='A'&&key<='Z')||(key>='0'&&key<='9')){if(sc)return 0;name[0]=(wchar_t)key;name[1]=0;return 1;}
     if(key>=VK_F1&&key<=VK_F12){swprintf(name,40,L"F%u",(unsigned)key-VK_F1+1);return 1;}
     if(key>=VK_NUMPAD0&&key<=VK_NUMPAD9){swprintf(name,40,L"Keypad %u",(unsigned)(key-VK_NUMPAD0));return 1;}
     /* Navigation keys without the extended bit are the keypad's, Num Lock off. */
     static const struct{WPARAM vk;const wchar_t*name,*keypad;}nav[]={{VK_LEFT,L"Left",L"Keypad 4"},{VK_RIGHT,L"Right",L"Keypad 6"},{VK_UP,L"Up",L"Keypad 8"},{VK_DOWN,L"Down",L"Keypad 2"},
         {VK_HOME,L"Home",L"Keypad 7"},{VK_END,L"End",L"Keypad 1"},{VK_PRIOR,L"PageUp",L"Keypad 9"},{VK_NEXT,L"PageDown",L"Keypad 3"},{VK_INSERT,L"Insert",L"Keypad 0"},{VK_DELETE,L"Delete",L"Keypad ."},{VK_CLEAR,L"Keypad 5",L"Keypad 5"}};
     for(int i=0;i<(int)(sizeof nav/sizeof nav[0]);i++)if(key==nav[i].vk){wcscpy(name,ext?nav[i].name:nav[i].keypad);return 1;}
-    static const struct{unsigned sc;const wchar_t*name;}oem[]={{0x0C,L"-"},{0x0D,L"="},{0x1A,L"["},{0x1B,L"]"},{0x27,L";"},{0x28,L"'"},{0x29,L"`"},{0x2B,L"\\"},{0x34,L"."},{0x35,L"/"}};
-    if(key>=VK_OEM_1&&key<=VK_OEM_8)for(int i=0;i<(int)(sizeof oem/sizeof oem[0]);i++)if(sc==oem[i].sc){wcscpy(name,oem[i].name);return 1;}
     switch(key){
     case VK_SHIFT:wcscpy(name,sc==0x36?L"Right Shift":L"Left Shift");return 1;
     case VK_CONTROL:wcscpy(name,ext?L"Right Ctrl":L"Left Ctrl");return 1;
@@ -1211,15 +1277,15 @@ static LRESULT CALLBACK proc(HWND window,UINT msg,WPARAM wp,LPARAM lp){
 #endif
         if(busy==5&&wp==VK_ESCAPE){online_cancel();return 0;}   /* hosting / joining */
         if(installed&&binding<0&&lb_chat_key(wp)){InvalidateRect(window,NULL,FALSE);return 0;}   /* room chat box (lobby_page.h) */
-        if(!installed){if(wp==VK_RETURN||wp==VK_SPACE)action();}
-        else if(binding>=0)capture_binding(wp,lp);
+        if(!installed){if((wp==VK_RETURN||wp==VK_SPACE)&&!(lp&0x40000000))action();}
+        else if(binding>=0){if(!(lp&0x40000000))capture_binding(wp,lp);}   /* not a key still held from before */
         else if(wp==VK_ESCAPE||wp==VK_BACK)go_back();
         else if((wp==VK_UP||wp==VK_DOWN)&&count)selected=(selected+(wp==VK_DOWN?1:count-1))%count;
         else if(wp==VK_HOME||wp==VK_END)selected=wp==VK_HOME||!count?0:count-1;
         else if(wp==VK_PRIOR||wp==VK_NEXT){selected+=wp==VK_NEXT?list_visible():-list_visible();if(selected>=count)selected=count-1;if(selected<0)selected=0;}
         else if(wp==VK_LEFT||wp==VK_RIGHT)adjust(wp==VK_RIGHT?1:-1);
         else if(wp==VK_DELETE){if(!sb_delete()&&!cp_delete())remove_mod_prompt();}
-        else if(wp==VK_RETURN||wp==VK_SPACE)action();
+        else if((wp==VK_RETURN||wp==VK_SPACE)&&!(lp&0x40000000))action();   /* once a press: held, it would go on in the page it opens */
         InvalidateRect(window,NULL,FALSE);return 0;
     }
     if(msg==WM_MOUSEMOVE){
@@ -1275,8 +1341,8 @@ static const char cli_help[]=
     "                      opens instead if the game isn't set up yet, or if you hold Shift.\n"
     "                      It closes again when the game does.\n"
     "  --launcher          Always open the launcher (even with Start-up: Straight to game).\n"
-    "  --fullscreen        Play full screen. Saved, like Options > Display > Window.\n"
-    "  --windowed          Play in a window. Saved, like Options > Display > Window.\n"
+    "  --fullscreen        Play full screen. Saved, like Options > Display > Screen > Window.\n"
+    "  --windowed          Play in a window. Saved, like Options > Display > Screen > Window.\n"
     "  --no-update-check   Don't check GitHub for a new version this time.\n"
     "  --version           Show the version.\n"
     "  --help              Show this list.\n\n"

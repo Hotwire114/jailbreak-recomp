@@ -19,6 +19,7 @@
 // grey unpaced; the white line is the budget). A panel at the window's top left, in the game's
 // HD font (hd_font_data.h), drawn here and shown by gpu_presentation.py's swap hook
 // (rr_perf_overlay, the render thread) from three buffers.
+#include "ram_range.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include <vector>
 #include <SDL3/SDL.h>
 #include "showroom.h"
+#include "render_thread.h"
 #ifndef RR_PUBLIC_RELEASE   // the low-end lane's thread CPU clock
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -66,6 +68,14 @@
         setenv("PSX_DISPLAY_RING", "0", 0);
 #endif
     }
+    // The same for the small copy of every shown picture (present_image_ring.c; tests set it to 1).
+    if (!std::getenv("PSX_PRESENT_IMAGE_RING")) {
+#ifdef _WIN32
+        _putenv_s("PSX_PRESENT_IMAGE_RING", "0");
+#else
+        setenv("PSX_PRESENT_IMAGE_RING", "0", 0);
+#endif
+    }
     return 0;
 }();
 
@@ -90,8 +100,8 @@ uint64_t log_window=0;int log_lines=0,log_dropped=0;
 uint64_t min_start=0;int min_stalls=0,min_cause[3]={0,0,0};double min_worst=0;
 
 bool racing(){
-    auto*r=memory_get_ram_ptr();if(!r)return false;uint32_t p;std::memcpy(&p,r+(0x8005B2F8&0x1fffff),4);
-    if((p&0xffe00000u)!=0x80000000u)return false;uint32_t flag;std::memcpy(&flag,r+(p&0x1fffff),4);return flag==1||flag==3;
+    auto*r=memory_get_ram_ptr();if(!r)return false;uint32_t p;std::memcpy(&p,r+(0x8005B2F8&RR_RAM_MASK),4);
+    if((p&0xffe00000u)!=0x80000000u)return false;uint32_t flag;std::memcpy(&flag,r+(p&RR_RAM_MASK),4);return flag==1||flag==3;
 }
 // Counters that changed this frame after kQuiet quiet frames; ours (rr.stall.*) and the
 // per-frame ones never qualify.
@@ -204,8 +214,8 @@ void low_end_tick(double dt,double wait,double queue,double sync,double busy,dou
     if(!le.start)le.start=now_ms;
     if(now_ms-le.start<1000)return;
     double g[18]={0};const int n=gl_renderer_perf_aggregate(-1,g);
-    int32_t x=0,z=0;auto*r=memory_get_ram_ptr();uint32_t a;std::memcpy(&a,r+(0x8005B3A0&0x1fffff),4);
-    if((a&0xffe00000u)==0x80000000u){std::memcpy(&x,r+((a+0x0C)&0x1fffff),4);std::memcpy(&z,r+((a+0x14)&0x1fffff),4);}
+    int32_t x=0,z=0;auto*r=memory_get_ram_ptr();uint32_t a;std::memcpy(&a,r+(0x8005B3A0&RR_RAM_MASK),4);
+    if((a&0xffe00000u)==0x80000000u){std::memcpy(&x,r+((a+0x0C)&RR_RAM_MASK),4);std::memcpy(&z,r+((a+0x14)&RR_RAM_MASK),4);}
     const double k=1.0/le.frames;
     std::fprintf(stdout,"rr-lowend: frame %llu: %d frames, %d over budget, worst %.1f ms; cpu x%.1f: game avg %.1f max %.1f, waiting for graphics %.1f, sync %.1f, render busy %.1f ms; gpu scene %.2f max %.2f, present %.2f max %.2f ms (%d) prims %.0f; P1 at %d,%d; cpu work %.2f ms; draw list %.2f ms; ab dc=%d\n",
         frame,le.frames,le.over,le.worst,low_slow,le.game*k,le.game_max,le.queue*k,le.sync*k,le.busy*k,g[5],g[6],g[7],g[8],n,g[9],(int)x,(int)z,le.cpu*k,shown_walk,g_rr_dc_on);
@@ -214,7 +224,10 @@ void low_end_tick(double dt,double wait,double queue,double sync,double busy,dou
     std::fflush(stdout);
     le.start=now_ms;le.frames=le.over=0;le.worst=le.game=le.game_max=le.queue=le.sync=le.busy=le.cpu=0;
 }
+// The game thread presents some pictures itself (rt_slow_spin then runs on it): the two spins fed each other, 250 ms a frame (28 Dec).
+thread_local bool game_thread=false;
 void low_end_spin(int unpaced){
+    game_thread=true;
     if(!slow_factor()||low_slow<=1.0||unpaced){last_spin_ms=0;return;}
     const double ms=(low_slow-1.0)*game_raw;last_spin_ms=std::min(ms,250.0);spin_ms(last_spin_ms);
 }
@@ -229,6 +242,7 @@ double thread_cpu_ms(){   // this thread's CPU time (user + kernel)
 // Render thread, at each swap: (x-1) times its CPU time since the last swap, less the last spin
 // (subtracted, not re-read, so a coarse thread clock cannot feed the spin back into itself).
 void rt_slow_spin(){
+    if(game_thread)return;
     static double prev=-1,spun=0;
     if(!slow_factor()||low_slow<=1.0){prev=-1;return;}
     const double now=thread_cpu_ms();
@@ -378,8 +392,10 @@ extern "C" void rr_stall_tick(uint64_t now,uint64_t freq,uint64_t pacer,uint64_t
         const double parts[3]={game,queue,sync};int c=0;for(int i=1;i<3;i++)if(parts[i]>parts[c])c=i;
         min_cause[c]++;last_cause=causes[c];last_stall_ms=dt;
         char text[512];
-        std::snprintf(text,sizeof text,"rr-stall: frame %llu took %.1f ms (budget %.1f) %s: %s. game %.1f, graphics queue %.1f, graphics sync %.1f, render thread busy %.1f, pacer %.1f, draw list %.1f ms%s%s%s\n",
-            frame,dt,budget,racing()?"in a race":"outside races",causes[c],game,queue,sync,busy,wait,walk,under?", audio ran dry":"",events[0]?"; rare events: ":"",events);
+        RtAcquireEvent why{},ev[8];   // the longest wait of this frame
+        if(sync>0.5){double left=sync;const int n=rt_acquire_events(ev,8);for(int i=0;i<n&&left>0.05;i++){left-=ev[i].wait_ns*1e-6;if(ev[i].wait_ns>why.wait_ns)why=ev[i];}}
+        std::snprintf(text,sizeof text,"rr-stall: frame %llu took %.1f ms (budget %.1f) %s: %s%s%s. game %.1f, graphics queue %.1f, graphics sync %.1f, render thread busy %.1f, pacer %.1f, draw list %.1f ms%s%s%s\n",
+            frame,dt,budget,racing()?"in a race":"outside races",causes[c],why.reason?", ":"",why.reason?why.reason:"",game,queue,sync,busy,wait,walk,under?", audio ran dry":"",events[0]?"; rare events: ":"",events);
         log_line(now_ms,text);
     }
     if(now_ms-min_start>=60000){
@@ -410,8 +426,8 @@ extern "C" void rr_path_trace(void){
     static FILE*f=nullptr;static bool asked=false;if(!asked){asked=true;if(const char*e=std::getenv("RR_PATH_TRACE"))f=std::fopen(e,"wb");}
     if(!f)return;auto*r=memory_get_ram_ptr();if(!r)return;
     auto w=[&](uint32_t a){uint32_t v;std::memcpy(&v,r+(a&0x1ffffc),4);return v;};
-    const uint32_t cfg=w(0x8005B2F8);if((cfg>>21)!=(0x80000000u>>21)||r[cfg&0x1fffff]!=1)return;
+    const uint32_t cfg=w(0x8005B2F8);if((cfg>>21)!=(0x80000000u>>21)||r[cfg&RR_RAM_MASK]!=1)return;
     const uint32_t a=w(0x8005B3A0),v=w(a+0x354);if((a>>21)!=(0x80000000u>>21)||(v>>21)!=(0x80000000u>>21))return;
     const uint32_t head[4]={w(0x8005B46C),w(cfg+0xC),w(0x8005B470),(uint32_t)(SDL_GetTicksNS()/1000)};
-    std::fwrite(head,4,4,f);std::fwrite(r+(a&0x1fffff),1,0x448,f);std::fwrite(r+(v&0x1fffff),1,0x260,f);std::fwrite(r+0xCD898,1,0x46C,f);std::fwrite(r+(w(0x8005AEC0)&0x1fffff),1,0x80,f);
+    std::fwrite(head,4,4,f);std::fwrite(r+(a&RR_RAM_MASK),1,0x448,f);std::fwrite(r+(v&RR_RAM_MASK),1,0x260,f);std::fwrite(r+0xCD898,1,0x46C,f);std::fwrite(r+(w(0x8005AEC0)&RR_RAM_MASK),1,0x80,f);
 }

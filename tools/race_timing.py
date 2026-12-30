@@ -355,20 +355,26 @@ static int rr_fast_want(void) {
     g_rr_fast_mul = rr_fast_guard() && !rr_guard_stock ? 2u : 1u;
     return (rr_fast_race_vblanks >= 10u || rr_fast_menu_vblanks >= 10u) && (!rr_guard_stock || !rr_fast_guard());
 }
+/* The pause menu of Thrash's big races (thrash_field.cpp): the race flag is 3 there, as in loading, but nothing loads
+ * while the game's own byte at gp+0x22C is set (0x8002D2F4 sets it, and clears it as soon as Quit or Restart is
+ * confirmed). The pack is still drawn: at PS1 speed 100 riders took 14 VBlanks a picture and the menu missed presses. */
+extern int g_rr_big;
+static int rr_big_paused(uint32_t ctx) { return g_rr_big && g_psx_ram[ctx & g_psx_ram_mask] == 3 && g_psx_ram[0x8005AEB8u & g_psx_ram_mask] != 0; }
 static void rr_fast_gate_vblank(void) {
+    { static uint32_t n; extern void rr_text_settle(void); if ((++n & 63u) == 0u) rr_text_settle(); }   /* memory_fast.py */
     if (rr_fast_mode != 1) { rr_hz2_set(0); return; }
-    int racing = 0;
+    int racing = 0, held = 0;
     if (g_psx_ram) {
         uint32_t ctx;
         memcpy(&ctx, g_psx_ram + (0x8005B2F8u & g_psx_ram_mask), 4);
-        if (ctx >= 0x80010000u && ctx < 0x80200000u)
-            racing = g_psx_ram[ctx & g_psx_ram_mask] == 1;
+        if (ctx >= 0x80010000u && ctx < 0x80200000u) {
+            racing = g_psx_ram[ctx & g_psx_ram_mask] == 1; held = rr_big_paused(ctx); }
     }
     rr_fast_race_vblanks = racing ? rr_fast_race_vblanks + 1u : 0u;
     if (!racing) rr_fast_wait = 0;
     /* Without the main.cpp recipe the host would keep 59.94 Hz pacing and a 120 Hz race would run at half speed. */
     rr_hz2_set(rr_hz2_admit(rr_fps120 && g_rr_pace_ack && rr_fast_race_vblanks >= 10u));   /* 120 Hz VBlank: races only */
-    rr_fast_menu_vblanks = !racing && rr_menu_fast_ok() ? rr_fast_menu_vblanks + 1u : 0u;
+    rr_fast_menu_vblanks = !racing && (held || rr_menu_fast_ok()) ? rr_fast_menu_vblanks + 1u : 0u;
     rr_fast_masked = g_rr_perf && (i_mask & 1u) == 0u;   /* also after savestate loads */
     if (g_psx_ram) {   /* resync the background-list guard (savestate loads) */
         uint32_t s; memcpy(&s, g_psx_ram + (RR_BG_STATE & g_psx_ram_mask), 4);
@@ -435,6 +441,12 @@ void rr_fast_note_wait(int waiting) {
  * g_rr_fast_raw; publish whole guest cycles here. */
 void rr_fast_flush(void) {
     if (g_rr_fast_mul != 1u) { uint32_t c = g_rr_fast_raw * g_rr_fast_mul; g_rr_fast_raw = 0u; psx_cyc_charge(c); return; }   /* guard window */
+    if (g_rr_fast_div == 8u) {   /* always, but for the RR_FAST_DIV test setting: no division */
+        const uint32_t e = g_rr_fast_raw >> 3;
+        g_rr_fast_raw &= 7u;
+        if (e) psx_cyc_charge(e);
+        return;
+    }
     uint32_t q = g_rr_fast_raw / g_rr_fast_div;
     g_rr_fast_raw -= q * g_rr_fast_div;
     if (q) psx_cyc_charge(q);
@@ -450,6 +462,7 @@ void rr_cyc_observe_watch(uint32_t pc) {
 static inline uint64_t rr_idle_frac(void) {
     uint64_t f = (uint64_t)(g_psx_gcs_frac & 0xFFFFu);
     if (g_rr_fast_mul != 1u) f += ((uint64_t)g_rr_fast_raw * g_rr_fast_mul) << 16;
+    else if (g_rr_fast_div == 8u) f += (uint64_t)g_rr_fast_raw << 13;   /* the line below, without the division */
     else if (g_rr_fast_div > 1u) f += ((uint64_t)g_rr_fast_raw << 16) / g_rr_fast_div;
     return f;
 }
@@ -464,6 +477,33 @@ def extend(src):
         "static void rr_fast_gate_vblank(void);\n"
         "void psx_guest_cycle_scale_vblank(void) {\n"
         "    rr_fast_gate_vblank();\n")
+    # Speed: nearly every check is at another place than the last one, or after a store. Those need no comparison and no saved registers.
+    src = _sub(src, "void psx_idle_note_check(CPUState *cpu, uint32_t check_pc) {\n#ifdef PSX_COSIM\n",
+        "static __attribute__((noinline)) void rr_idle_note_full(CPUState *cpu, uint32_t check_pc);\n"
+        "int rr_idle_note_quick(uint32_t check_pc) {   /* 1: noted, no time passed (interrupt_edges.py asks too) */\n"
+        "#ifndef PSX_COSIM\n"
+        "    extern int g_psx_call_bail, g_precise_mode, g_ls_mode, g_ls_replay_active;\n"
+        "    extern int psx_get_in_exception(void);\n"
+        "    extern uint64_t g_rr_store_changes, g_mmio_access_count;\n"
+        "    if (g_idle_skip_enabled > 0 && check_pc != 0u &&\n"
+        "        !(g_ls_replay_active | g_idle_note_suppress | g_psx_call_bail | g_precise_mode | g_ls_mode | psx_get_in_exception()) &&\n"
+        "        (check_pc != s_idle_pc || g_rr_store_changes != s_idle_last_stores || g_mmio_access_count != s_idle_last_mmio)) {\n"
+        "        s_idle_pc = check_pc;\n"
+        "        s_idle_streak = 0;\n"
+        "        s_idle_quantum = 0;\n"
+        "        s_idle_progress_reg = -2;\n"
+        "        s_idle_progress_delta = 0;\n"
+        "        s_idle_have_snap = 0;\n"
+        "        s_idle_last_cycle  = (psx_cycle_count << 16) + rr_idle_frac();\n"
+        "        s_idle_last_stores = g_rr_store_changes;\n"
+        "        s_idle_last_mmio   = g_mmio_access_count;\n"
+        "        return 1;\n"
+        "    }\n"
+        "#endif\n"
+        "    return 0;\n"
+        "}\n"
+        "void psx_idle_note_check(CPUState *cpu, uint32_t check_pc) { if (!rr_idle_note_quick(check_pc)) rr_idle_note_full(cpu, check_pc); }\n"
+        "static __attribute__((noinline)) void rr_idle_note_full(CPUState *cpu, uint32_t check_pc) {\n#ifdef PSX_COSIM\n")
     src = _sub(src,
         "    uint64_t cyc = psx_cycle_count;\n    if (check_pc == s_idle_pc && s_idle_have_snap &&",
         "    /* Q16 guest clock: whole cycles plus the scale/fast-timing carry. */\n"
@@ -532,7 +572,7 @@ def extend(src):
     # Same-value stores are not side effects (memory_fast.py STORE_CHANGES):
     # the detector's 'no stores' gates read g_rr_store_changes, the guest
     # stores that changed memory, inside psx_idle_note_check only.
-    head = 'void psx_idle_note_check(CPUState *cpu, uint32_t check_pc) {\n'
+    head = 'static __attribute__((noinline)) void rr_idle_note_full(CPUState *cpu, uint32_t check_pc) {\n'   # psx_idle_note_check's body
     if src.count(head) != 1:
         raise RuntimeError('race_timing: expected one psx_idle_note_check')
     a = src.index(head); b = src.index('#endif\n}', a)

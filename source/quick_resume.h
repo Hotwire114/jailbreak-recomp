@@ -14,6 +14,8 @@ const char* quick_save(int slot);
 const char* quick_load(int slot);
 // True while a quick save / load is staged or running.
 bool quick_busy();
+// Loads that went through.
+int quick_loads();
 // One-line slot summary for the pause menu ("Downtown 14:05" / "Empty").
 void quick_label(int slot, char* out, size_t cap);
 // Every VBlank (pc_tick): runs staged requests, restores the developer slot
